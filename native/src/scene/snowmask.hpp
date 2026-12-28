@@ -7,22 +7,33 @@ namespace aa {
 /* SnowMask: CPU-only world-space snow stamp mask (no GL). Boot prints and
    scrape trails are stamped into two float density buffers covering a
    coverageMeters x coverageMeters square centred on (originX, originZ);
-   the snow/ground shaders will sample image() by world XZ so stamps conform
+   the snow/ground shaders sample image() by world XZ so stamps conform
    to terrain and read as true grooves in the surface. This module only owns
    the CPU buffers + the lazily rebuilt Image; texture upload / shader
-   uniforms are wired by the renderer later.
+   uniforms are wired by the renderer.
 
    Buffers: dep_[iy*res+ix] = depression density 0..1, rim_[] = pushed-up
-   snow rim density 0..peak (0.45 prints, 0.15 scrapes). Both start at 0.
+   snow rim density 0..peak (0.98 prints, 0.05 scrapes). Both start at 0.
    Texel (ix,iy) centre world = origin - coverage/2 + (i+0.5)*texel,
    texel = coverage/res. Stamps sample texel centres and clip to the grid.
 
-   Image format (ONE format, chosen): RGBA8 = (dep*255, rim*255, 0, 255).
+   Image format (ONE format, unchanged): RGBA8 = (dep*255, rim*255, 0, 255).
    R = depression density, G = rim density, B unused (0), A = 255 always.
-   The shader tints: e.g. mix albedo toward the footprint depression colour
-   (62,84,118) by R*0.62 (darkens + blues), then mix toward the bright rim
-   colour (210,222,236) by G*0.18 (print G peaks at 0.45 ~0.08 effective;
-   scrape G peaks at 0.15 ~0.03, depression-dominant so trails read dark).
+   progSolid (renderer.cpp:244-253) composites:
+     albedo *= mix(vec3(1), vec3(0.30,0.42,0.66), dep);
+     albedo  = mix(albedo, vec3(0.50,0.60,0.75), rim*0.22);
+   Depression is relative/multiplicative (darkens + blues); rim is a
+   restrained absolute mix (brightens dark ground, softly lifts the snow
+   surround relative to the hollow). To keep boot prints legible as
+   discrete sole imprints beside the continuous scrape the world stamps
+   every frame:
+     - print depression peaks at R=1.0 with a sharp ~0.03 m edge;
+     - print rim is a thin ~0.066 m raised ridge peaking G=0.98;
+     - scrape depression is capped at R=0.18 (soft shallow scuff) and
+       its rim at G=0.05, so the ground scrape stays a faint backdrop
+       and never merges the 0.55 m-spaced boot prints into a ribbon;
+     - rim is only written where dep < 0.5, so a raised rim never
+       paints inside a neighbouring boot hollow.
 
    Row convention: Image row 0 is the SOUTH edge (iy=0, z = originZ -
    coverage/2), rows increase toward +Z; px(ix,iy) matches worldToUV:
@@ -34,11 +45,6 @@ namespace aa {
    would read the mask mirrored in Z. Sample vec2(u, 1.0-v), or pre-flip
    in the uploader. (This corrects the draft note "flips so v matches".)
 
-   Shader wiring expectation (next round, not implemented here): bind
-   image() as uSnowMask (linear, clamp) plus uniforms uMaskOrigin (vec2:
-   originX, originZ) and uMaskCoverage (float); guard uv outside [0,1)
-   to a no-op sample, and apply only to snow/ground materials.
-
    Dirty semantics (mirrors FootprintTrail::mesh()): stamps/decay/
    recenter/clear set dirty() when they change a cell by > ~1e-6
    (decay: accumulated > 0.004 since the last rebuild, see update()).
@@ -47,7 +53,7 @@ namespace aa {
    if (dirty()) upload(image());). Note image() is the upload trigger --
    peeking via image() consumes the dirty flag. */
 struct SnowMask {
-  static constexpr float kTau = 45.f; /* decay time constant, seconds */
+  static constexpr float kTau = 60.f; /* decay time constant, seconds (was 45) */
 
   void init(float coverageMeters = 14.f, int res = 256); /* res x res texels, coverage square centred origin (0,0) */
   void clear(); /* zero both buffers (origin/coverage/res kept), marks dirty */
@@ -61,22 +67,30 @@ struct SnowMask {
      origin+coverage/2) on either axis (half-open: u==1 is outside). */
   bool worldToUV(float x, float z, float& u, float& v) const;
 
-  /* Stamp one boot print: ellipse pair (forefoot+heel) aligned yaw,
-     front = (-sin yaw, -cos yaw). side -1/1 shifts the print centre along
-     right = (cos yaw, -sin yaw) by side*0.11 (same lateral as footprints).
-     Shapes (metres, in (side, along) frame about the shifted centre):
-     forefoot centre along +0.07, radii (0.055 side, 0.10 along); heel
-     centre along -0.09, radii (0.045 side, 0.07 along) -- total length
-     ~0.33 m, matching the 0.14x0.34 m footprint quad. Depression: 1 for
-     normalized ellipse distance d<=0.6, smoothstep to 0 at d=1.15. Rim:
-     ring for d in (1.15,1.6), sin^2 profile peaking 0.45 mid-ring. */
+  /* Stamp one boot sole: signed-distance union of three ellipses in the
+     (side, along) frame about the laterally shifted centre, front =
+     (-sin yaw, -cos yaw), right = (cos yaw, -sin yaw), side -1/1 shifts
+     along right by side*0.11 (same lateral as footprints). Ellipses
+     (centre along, side radius, along radius, metres):
+       forefoot (+0.080, 0.070, 0.110), arch (-0.040, 0.042, 0.045),
+       heel    (-0.120, 0.052, 0.068)
+     -> ~0.37 m long, 0.14 m wide with a pinched arch between heel and
+     ball, matching the 0.14x0.34 m footprint quad outline.
+     Depression: 1.0 for signed distance sd<=-0.014 m, smoothstep to 0
+     at sd>=+0.016 m (sharp ~0.03 m sole edge at 0.0547 m/texel).
+     Rim: sin^2 ring on sd in (0.016, 0.082] m (~0.066 m wide pushed
+     ridge), peak G=0.98, written only where dep < 0.5 so no rim paints
+     inside a neighbouring print. Max-merge on both channels: a stamp
+     never shallows existing snow work. */
   void stampPrint(float x, float z, float yaw, int side);
 
-  /* Scrape trail: capsule from (x0,z0) to (x1,z1), width w metres.
-     Depression-dominant (v7 white-ribbon fix): depression by normalized
-     distance dist/(w/2): 1 at <=0.95, smoothstep to 0 at 1.05. Rim: thin
-     sin^2 ring on normalized (1.05, 1.3] peaking 0.15 (was 0.6 in a fixed
-     0.05 m band, which read as a bright ribbon at screenshot scale). */
+  /* Ground scrape: capsule from (x0,z0) to (x1,z1), nominal width w
+     metres scaled by 0.72 (effective half-width 0.36*w; w=0.24 -> 0.086 m).
+     Deliberately distinct from boot prints: soft depression peaking
+     R=0.18 at the centreline, smoothstep to 0 at normalized 1.15, plus a
+     negligible rim (G peak 0.05). World calls this every movement frame,
+     so keeping it shallow prevents the trail turning into one continuous
+     dark bar that swallows the discrete prints. */
   void stampScrape(float x0, float z0, float x1, float z1, float width);
 
   /* Decay stamps (snow fills back): density *= exp(-dt/kTau) on both
@@ -88,9 +102,10 @@ struct SnowMask {
   /* Recenter mask origin near (x,z): target snapped to the texel grid
      relative to the current origin (integer texel steps), buffers shifted
      by whole texels with zero fill (content leaving coverage is lost,
-     world texel centres stay aligned). Returns false if already snapped
-     there. Caller guidance: recenter when the hero drifts past roughly
-     coverage/4 from the origin. */
+     world texel centres stay aligned, so recentering introduces no seams
+     or wrap artifacts). Returns false if already snapped there. Caller
+     guidance: recenter when the hero drifts past roughly coverage/4 from
+     the origin. */
   bool recenter(float x, float z);
 
   bool dirty() const { return dirty_; }

@@ -22,7 +22,7 @@ namespace aa {
    with no per-foot mirroring. Mesh verts are world space, normals +Y,
    UV toe edge v=1 / heel v=0, u 0..1 across. */
 struct FootprintTrail {
-  static constexpr float kLifetime = 40.f; /* seconds a print stays alive */
+  static constexpr float kLifetime = 60.f; /* seconds a print stays alive (matches SnowMask::kTau) */
   static constexpr int kMaxPrints = 176;
 
   FootprintTrail(); /* builds the deterministic footprint texture once */

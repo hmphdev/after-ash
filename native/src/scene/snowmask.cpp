@@ -6,24 +6,42 @@
 namespace aa {
 namespace {
 
+constexpr float kPi = 3.14159265f;
 constexpr float kLatOffset = 0.11f; /* lateral foot offset (footprints parity) */
 
-/* Print falloff on normalized distance d: plateau then smoothstep.
-   d<=0.6 -> 1, d>=1.15 -> 0. (Print apex hits 1 near forefoot/heel centres.) */
-constexpr float kDepLo = 0.6f;
-constexpr float kDepHi = 1.15f;
-constexpr float kRimHi = 1.6f;         /* print rim ring outer edge (normalized) */
-constexpr float kPrintRimPeak = 0.45f; /* print rim density peak */
-/* Scrape falloff (depression-dominant; fixes the v7 bright-white ribbon:
-   the old profile shared the print rim peak 0.6 in a 0.05m band just
-   outside half-width, so at screenshot scale the trail read as rim).
-   Depression: 1 until normalized 0.95, smoothstep to 0 at 1.05 (R=0.5 at
-   the w/2 edge; plateau 0.85 would give R=0.156 there).
-   Rim: sin^2 ring on (1.05, 1.3], peak 0.15. */
-constexpr float kScrapeDepLo = 0.95f;
-constexpr float kScrapeDepHi = 1.05f;
-constexpr float kScrapeRimHi = 1.3f;       /* normalized outer rim edge */
-constexpr float kScrapeRimPeak = 0.15f;    /* scrape rim density peak */
+/* Boot sole lobes in (side, along) metres about the shifted centre, front
+   = +along. Union of a ball/toe ellipse, narrow arch bridge and heel
+   ellipse gives an elongated heel+ball silhouette with a pinched waist
+   instead of the old overlapping-oval smudge. */
+struct Ellipse { float cs, ca, rs, ra; };
+constexpr Ellipse kFore = {0.f,  0.080f, 0.070f, 0.110f};
+constexpr Ellipse kArch = {0.f, -0.040f, 0.042f, 0.045f};
+constexpr Ellipse kHeel = {0.f, -0.120f, 0.052f, 0.068f};
+
+/* Print depression + raised rim profile, in metres of signed distance sd
+   to the sole outline (sd<0 inside, sd>0 outside). Sharp ~0.03 m edge
+   resolves at the 14 m / 256 = 0.0547 m texel pitch; the ~0.066 m rim
+   band covers ~1.2 texels around the hollow. */
+constexpr float kDepCore = -0.014f;
+constexpr float kDepEdge =  0.016f;
+constexpr float kRimIn   =  0.016f;
+constexpr float kRimOut  =  0.082f;
+constexpr float kPrintRimPeak = 0.98f;
+/* Max world-axis reach of (side,along) bounds (±0.152, [-0.265, 0.267])
+   over all yaw = hypot(0.152,0.267) = 0.307 m; 0.32 covers the full rim. */
+constexpr float kPrintBound = 0.32f;
+
+/* Scrape (depression-dominant, shallow ground scuff so boot prints read as
+   discrete dark impressions on top of it): effective half-width =
+   0.5*width*kScrapeWidthScale (width 0.24 -> 0.0864 m). Soft peaked
+   depression (centre -> 0 at 1.15 half-widths) capped at 0.18, with a
+   negligible rim (0.05) so the scrape never makes a bright or dark ribbon. */
+constexpr float kScrapeWidthScale = 0.72f;
+constexpr float kScrapeDepLo = 0.35f;
+constexpr float kScrapeDepHi = 1.15f;
+constexpr float kScrapeDepPeak = 0.18f;
+constexpr float kScrapeRimHi = 1.45f;
+constexpr float kScrapeRimPeak = 0.05f;
 constexpr float kDecayEps = 0.004f;  /* accumulated max decay that re-dirties */
 
 float sstep(float t) {
@@ -31,16 +49,35 @@ float sstep(float t) {
   return t * t * (3.f - 2.f * t);
 }
 
-float depProfile(float d) { return 1.f - sstep((d - kDepLo) / (kDepHi - kDepLo)); }
+/* Approximate signed distance in metres to an ellipse: (d_norm-1)*rEff,
+   where rEff is the harmonic-mean radius (accurate along the minor axis,
+   slightly conservative along the major axis). Continuous and deterministic. */
+float ellipseSD(float s, float a, const Ellipse& e) {
+  const float du = (s - e.cs) / e.rs;
+  const float dv = (a - e.ca) / e.ra;
+  const float dn = std::sqrt(du * du + dv * dv);
+  const float rEff = 2.f * e.rs * e.ra / (e.rs + e.ra);
+  return (dn - 1.f) * rEff;
+}
+
+float soleSD(float s, float a) {
+  return std::min(ellipseSD(s, a, kFore),
+                  std::min(ellipseSD(s, a, kArch), ellipseSD(s, a, kHeel)));
+}
+
+float printDepProfile(float sd) {
+  return 1.f - sstep((sd - kDepCore) / (kDepEdge - kDepCore));
+}
 
 float scrapeDepProfile(float d) {
-  return 1.f - sstep((d - kScrapeDepLo) / (kScrapeDepHi - kScrapeDepLo));
+  return (1.f - sstep((d - kScrapeDepLo) / (kScrapeDepHi - kScrapeDepLo)))
+         * kScrapeDepPeak;
 }
 
 /* Squared-sine ring: 0 at both ends, 1 mid-ring. */
 float rimRing(float d, float lo, float hi) {
   if (d <= lo || d >= hi) return 0.f;
-  const float s = std::sin((d - lo) / (hi - lo) * 3.14159265f);
+  const float s = std::sin((d - lo) / (hi - lo) * kPi);
   return s * s;
 }
 
@@ -119,19 +156,13 @@ void SnowMask::stampPrint(float x, float z, float yaw, int side) {
   const float cx = x + rx * (s * kLatOffset);
   const float cz = z + rz * (s * kLatOffset);
 
-  /* Bounding radius: heel centre -0.09 - 1.6*0.07 = -0.202 along,
-     toe +0.07 + 1.6*0.10 = +0.23 along; lateral max 1.6*0.055 = 0.088. */
-  const float rad = 0.24f;
   int x0, x1, y0, y1;
-  if (!texelRange(cx - rad, cx + rad, cz - rad, cz + rad, x0, x1, y0, y1)) return;
+  if (!texelRange(cx - kPrintBound, cx + kPrintBound,
+                  cz - kPrintBound, cz + kPrintBound, x0, x1, y0, y1)) return;
 
   const float texel = coverage_ / (float)res_;
   const float loX = originX_ - coverage_ * 0.5f;
   const float loZ = originZ_ - coverage_ * 0.5f;
-
-  /* Ellipse centres/radii in (side, along) metres, about the shifted centre. */
-  constexpr float kForeAlong = 0.07f, kForeSideR = 0.055f, kForeAlongR = 0.10f;
-  constexpr float kHeelAlong = -0.09f, kHeelSideR = 0.045f, kHeelAlongR = 0.07f;
 
   bool changed = false;
   for (int iy = y0; iy <= y1; ++iy) {
@@ -141,23 +172,21 @@ void SnowMask::stampPrint(float x, float z, float yaw, int side) {
       const float dx = wx - cx, dz = wz - cz;
       const float along = dx * fx + dz * fz;
       const float sideD = dx * rx + dz * rz;
-
-      const float dfx = sideD / kForeSideR, dfz = (along - kForeAlong) / kForeAlongR;
-      const float dFore = std::sqrt(dfx * dfx + dfz * dfz);
-      const float dhx = sideD / kHeelSideR, dhz = (along - kHeelAlong) / kHeelAlongR;
-      const float dHeel = std::sqrt(dhx * dhx + dhz * dhz);
-      const float d = std::min(dFore, dHeel);
+      const float sd = soleSD(sideD, along);
+      if (sd >= kRimOut) continue;
 
       const size_t i = (size_t)iy * (size_t)res_ + (size_t)ix;
-      if (d < kDepHi) {
-        const float v = depProfile(d);
+      if (sd < kDepEdge) {
+        const float v = printDepProfile(sd);
         if (v > dep_[i]) {
           if (v - dep_[i] > 1e-6f) changed = true;
           dep_[i] = v; /* max-merge: a stamp never shallows old snow work */
         }
       }
-      if (d > kDepHi && d <= kRimHi) {
-        const float v = rimRing(d, kDepHi, kRimHi) * kPrintRimPeak;
+      /* Raised ridge only on undisturbed snow around the hollow: never
+         brighten the core of a neighbouring boot print. */
+      if (sd > kRimIn && dep_[i] < 0.5f) {
+        const float v = rimRing(sd, kRimIn, kRimOut) * kPrintRimPeak;
         if (v > rim_[i]) {
           if (v - rim_[i] > 1e-6f) changed = true;
           rim_[i] = v;
@@ -170,7 +199,7 @@ void SnowMask::stampPrint(float x, float z, float yaw, int side) {
 
 void SnowMask::stampScrape(float x0, float z0, float x1, float z1, float width) {
   if (res_ <= 0 || coverage_ <= 0.f) return;
-  const float half = width * 0.5f;
+  const float half = width * 0.5f * kScrapeWidthScale;
   if (!(half > 0.f)) return; /* zero/NaN width stamps nothing */
 
   int ix0, ix1, iy0, iy1;
@@ -191,17 +220,18 @@ void SnowMask::stampScrape(float x0, float z0, float x1, float z1, float width) 
     for (int ix = ix0; ix <= ix1; ++ix) {
       const float wx = loX + ((float)ix + 0.5f) * texel;
       const float dist = distToSegment(wx, wz, x0, z0, dx, dz, len2);
+      const float dn = dist / half;
+      if (dn >= kScrapeRimHi) continue;
       const size_t i = (size_t)iy * (size_t)res_ + (size_t)ix;
 
-      const float dn = dist / half;
-      if (dist < half * kScrapeDepHi) {
+      if (dn < kScrapeDepHi) {
         const float v = scrapeDepProfile(dn);
         if (v > dep_[i]) {
           if (v - dep_[i] > 1e-6f) changed = true;
           dep_[i] = v;
         }
       }
-      if (dn > kScrapeDepHi && dn <= kScrapeRimHi) {
+      if (dn > kScrapeDepHi && dep_[i] < 0.5f) {
         const float v = rimRing(dn, kScrapeDepHi, kScrapeRimHi) * kScrapeRimPeak;
         if (v > rim_[i]) {
           if (v - rim_[i] > 1e-6f) changed = true;
