@@ -191,41 +191,54 @@ Mesh makeGrassTuft(Rng& rng, float h, float spread) {
   return merged(blades);
 }
 
-/* v21: soften makeTatteredBanner's uniform sawtooth hem. Uses
-   makeTatteredBanner's wind-waved drape (resampled 8x10 -> 16x10) and
-   replaces the alternating parity teeth with an irregular torn hem:
-   a handful of rounded tear bays of varied width/depth plus narrow
-   asymmetric slits and shallow frayed intervals. No regular triangle
-   teeth anywhere. The top edge stays exactly at y=+h/2 (topPos error
-   0.0000) and dy/dv = h - 1.6*hem > 0 everywhere (no folded triangles).
+/* v23: tall, narrow draped cloth with deep vertical folds, weathered
+   stains and a soft rounded irregular hem. The 24x16 grid carries
+   sinusoidal + low-frequency-noise pleats in X/Z (with smooth accumulated
+   normals) so firelight breaks the cream face into vertical light/shadow
+   bands instead of a flat sheet. UVs sample the clean outer strips of
+   tex.banner (u 0.01..0.23 and 0.76..0.98, v 0.25..0.97), avoiding both
+   the dark central sigil circle and the zero-alpha sawtooth bottom tears
+   while keeping the woven fold shading, water drips and weather stains.
+   Hem = 3 rounded tear bays + 2 shallow rounded fray bays, all with smooth
+   cosine shoulders (no repeated triangles); the top edge stays exactly
+   y=+h/2 so topPos error is 0.0000, and dy/dv = h - 1.6*hem > 0.
    Local Rng only. */
 Mesh makeSoftTatteredBanner(Rng& rng, float w, float h) {
-  constexpr int kCols = 16, kRows = 10;
-  constexpr int bCols = 8, bRows = 10, bStride = bCols + 1;
-  Mesh base = makeTatteredBanner(rng, w, h);
+  constexpr int kCols = 24, kRows = 16;
   struct Tear { float c, hw, d, pow; };
   Tear tears[5];
-  /* 3 broad ragged bays + 2 narrow slits, all with independent widths,
-     depths and shoulder profiles (never alternating by column parity). */
   for (int i = 0; i < 3; ++i) {
-    tears[i] = {rng.range(.10f, .90f), rng.range(.065f, .145f),
-                rng.range(.055f, .145f), rng.range(1.0f, 1.6f)};
+    tears[i] = {rng.range(.12f, .88f), rng.range(.075f, .155f),
+                rng.range(.065f, .150f), rng.range(1.25f, 1.9f)};
   }
   for (int i = 3; i < 5; ++i) {
-    tears[i] = {rng.range(.12f, .88f), rng.range(.022f, .045f),
-                rng.range(.085f, .165f), rng.range(1.1f, 1.8f)};
+    tears[i] = {rng.range(.14f, .86f), rng.range(.032f, .058f),
+                rng.range(.055f, .105f), rng.range(1.40f, 2.0f)};
   }
   const float pA = rng.range(0.f, kPi * 2.f);
   const float pB = rng.range(0.f, kPi * 2.f);
-  const float liftL = rng.range(.025f, .060f);
-  const float liftR = rng.range(.025f, .060f);
+  const float liftL = rng.range(.020f, .048f);
+  const float liftR = rng.range(.020f, .048f);
+
+  /* Deep vertical drape: ~3 pleats across the width, deepening toward
+     the loose hem, with gentle v-waver and smoothed per-column noise so
+     the fold spacing and depth are never mechanically periodic. */
+  const float folds = rng.range(2.65f, 3.35f);
+  const float fPhase = rng.range(0.f, kPi * 2.f);
+  const float fPhase2 = rng.range(0.f, kPi * 2.f);
+  const float foldAmp = w * rng.range(.095f, .120f);
+  float colNoise[kCols + 1], smoothNoise[kCols + 1];
+  for (int ix = 0; ix <= kCols; ++ix) colNoise[ix] = rng.range(-1.f, 1.f);
+  for (int ix = 0; ix <= kCols; ++ix) {
+    const int a = std::max(0, ix - 1), b = std::min(kCols, ix + 1);
+    smoothNoise[ix] = (colNoise[a] + 2.f * colNoise[ix] + colNoise[b]) * .25f;
+  }
 
   auto hemAt = [&](float u) {
-    float lift = .016f + .010f * std::sin(u * 7.3f + pA)
-                       + .007f * std::sin(u * 15.1f + pB);
-    /* gently frayed corners */
-    lift += liftL * std::pow(std::max(0.f, 1.f - u / .13f), 2.f);
-    lift += liftR * std::pow(std::max(0.f, 1.f - (1.f - u) / .13f), 2.f);
+    float lift = .018f + .012f * std::sin(u * 7.3f + pA)
+                       + .008f * std::sin(u * 15.1f + pB);
+    lift += liftL * std::pow(std::max(0.f, 1.f - u / .14f), 2.f);
+    lift += liftR * std::pow(std::max(0.f, 1.f - (1.f - u) / .14f), 2.f);
     for (const Tear& t : tears) {
       float q = std::fabs(u - t.c) / t.hw;
       if (q < 1.f) {
@@ -233,23 +246,7 @@ Mesh makeSoftTatteredBanner(Rng& rng, float w, float h) {
         lift += t.d * shoulder;
       }
     }
-    return std::min(lift, .235f) * h;
-  };
-
-  auto sampleBase = [&](int ix, int iy, int comp) {
-    float u = (float)ix / (float)kCols;
-    float v = (float)iy / (float)kRows;
-    float fx = u * (float)bCols;
-    float fy = v * (float)bRows;
-    int x0 = std::min(bCols - 1, (int)std::floor(fx));
-    int y0 = std::min(bRows - 1, (int)std::floor(fy));
-    float tx = fx - (float)x0, ty = fy - (float)y0;
-    auto get = [&](int bx, int by) {
-      const Vec3& p = base.pos[(size_t)(by * bStride + bx)];
-      return comp == 0 ? p.x : p.z;
-    };
-    return lerpf(lerpf(get(x0, y0), get(x0 + 1, y0), tx),
-                 lerpf(get(x0, y0 + 1), get(x0 + 1, y0 + 1), tx), ty);
+    return std::min(lift, .225f) * h;
   };
 
   Mesh m;
@@ -261,14 +258,26 @@ Mesh makeSoftTatteredBanner(Rng& rng, float w, float h) {
   for (int iy = 0; iy <= kRows; ++iy) {
     float v = (float)iy / (float)kRows;
     float hang = 1.f - v;
+    float pleatEnv = .30f + .70f * hang; /* gathered at bar, deep at hem */
     for (int ix = 0; ix <= kCols; ++ix) {
       float u = (float)ix / (float)kCols;
-      float x = sampleBase(ix, iy, 0);
+      float ang = u * folds * kPi * 2.f + fPhase
+                + .35f * std::sin(v * 3.2f + fPhase2);
+      float pleat = std::sin(ang)
+                  + .28f * std::sin(2.f * ang + fPhase2 - v * 2.1f)
+                  + .40f * smoothNoise[ix];
+      float x = (u - .5f) * w * (1.f - .055f * std::cos(ang))
+              + .022f * w * hang * hang * std::sin(v * 5.0f + fPhase2);
       float y = (v - .5f) * h + hemAt(u) * std::pow(hang, 1.6f);
-      float z = sampleBase(ix, iy, 2);
+      float z = foldAmp * pleatEnv * pleat;
       m.pos.push_back({x, y, z});
+      /* Continuous wrap through 1.0->0.0 at the centre column keeps both
+         half-strips clean (no dark sigil, no black torn triangles). */
+      float ut = (ix <= kCols / 2)
+               ? (.76f + .22f * (2.f * u))
+               : (.01f + .22f * (2.f * (u - .5f)));
       m.nrm.push_back({0, 0, 1});
-      m.uv.push_back({u, v});
+      m.uv.push_back({ut, .25f + .72f * v});
     }
   }
   for (int iy = 0; iy < kRows; ++iy) {
@@ -281,6 +290,12 @@ Mesh makeSoftTatteredBanner(Rng& rng, float w, float h) {
       m.idx.push_back(b); m.idx.push_back(d); m.idx.push_back(c);
     }
   }
+  /* Centre the pinned top row on local (0,+h/2,0) so the recorded
+     banner topPos matches the cloth top centroid to 0.0000 m. */
+  Vec3 topSum{0, 0, 0};
+  for (int ix = 0; ix <= kCols; ++ix) topSum += m.pos[(size_t)(kRows * stride + ix)];
+  topSum = topSum / (float)(kCols + 1);
+  for (Vec3& p : m.pos) { p.x -= topSum.x; p.z -= topSum.z; }
   std::vector<Vec3> acc(m.pos.size(), Vec3{0, 0, 0});
   for (size_t i = 0; i + 2 < m.idx.size(); i += 3) {
     const Vec3& p0 = m.pos[m.idx[i]];
@@ -1535,17 +1550,19 @@ Environment buildEnvironment(Rng& rng) {
      Rng (0xACED0Dxx / 0xACED0Exx), so the main rng stream, all baseline
      items, all 32 colliders, firePos and the two original banners stay
      bit-identical. No new colliders.
-     Three tall poles with wide, soft-hemmed makeTatteredBanner cloth (mat8)
+     Three tall poles with narrow, deep-folded, rounded-hem cloth (mat8)
      hang from slender crossbars IN FRONT of / ABOVE the palisade pickets,
-     clear of both misty arch openings and of hero/fire. v21 widens the
-     cloth ~1.8x and lengthens ~1.15x, and moves the poles forward so the
-     cream cloth is no longer cut by palisade stakes. */
+     clear of both misty arch openings and of hero/fire. v23 narrows each
+     cloth ~20-22%, adds deep vertical drape folds, moves UVs to the clean
+     weathered cloth strips (no dark sigil rings, no sawtooth tears), and
+     shifts the group slightly right/down so blue-grey arch mist reads
+     above and behind the left banner. */
   {
     struct Pole { float x, z, topY, w, h, yaw; };
     const Pole poles[3] = {
-        {-1.52f, -0.85f, 2.62f, .88f, 1.50f,  .20f},
-        {-1.05f, -1.20f, 2.82f, .92f, 1.58f,  .13f},
-        {-0.55f, -1.65f, 2.66f, .86f, 1.45f,  .07f},
+        {-1.36f, -0.85f, 2.54f, .70f, 1.48f,  .20f},
+        {-0.91f, -1.20f, 2.74f, .73f, 1.56f,  .13f},
+        {-0.45f, -1.65f, 2.58f, .69f, 1.44f,  .07f},
     };
     Rng poleRng(0xACED0D01ull);
     std::vector<Mesh> wood;
@@ -1774,6 +1791,81 @@ Environment buildEnvironment(Rng& rng) {
       addItem(env, merged(seamParts), {0, 0, 0}, {0, 0, 0}, {1, 1, 1},
               kMatStoneDark, false);
     }
+  }
+
+  /* ---- v23 ground craft: cold snow caught in flagstone crevices, extra
+     dark pebble chips and dry grass tufts in the cool blue shadow areas.
+     Purely additive at the END of buildEnvironment: local Rng seeds only,
+     3 merged world-baked items, zero colliders and castShadow=false so the
+     32 colliders, radial fire-shadow fan and warm pool stay unchanged. */
+  {
+    /* 16 thin feathered mat24 snow slivers along the flagstone seams around
+       the fire pool and the arch-base approach (p4_ground / ref1). Placed
+       so the camera looks across their length (yaw ~pi/2 in world XZ) and
+       their bright cold flecks read in the lower half of the courtyard. */
+    struct Crev { float x, z, len, wid, yaw; };
+    const Crev crev[16] = {
+        {-1.42f,  1.10f, .34f, .060f, 1.22f}, {-1.05f,   .95f, .26f, .052f, 1.37f},
+        {  .30f,  2.05f, .36f, .062f, 1.02f}, {  .78f,  1.78f, .26f, .052f, 1.18f},
+        { 1.18f,  1.52f, .30f, .058f,  .80f}, { 1.62f,   .12f, .32f, .058f, -.25f},
+        {-1.72f,  1.52f, .30f, .058f, -1.10f}, {-2.01f,  1.02f, .26f, .052f, -1.10f},
+        {-2.44f,   .34f, .28f, .056f,  .45f}, { 1.18f,  -.82f, .34f, .060f, 1.40f},
+        {-1.25f,  -.85f, .32f, .058f, 1.65f}, {  .35f,  -1.45f, .30f, .056f, 1.25f},
+        {-2.15f, -2.80f, .46f, .072f,  .35f}, {-3.05f, -3.90f, .42f, .068f, -.45f},
+        {  .85f, -3.55f, .44f, .070f,  .70f}, { 1.85f, -4.40f, .40f, .064f, -.30f},
+    };
+    std::vector<Mesh> snowParts;
+    snowParts.reserve(16);
+    for (int i = 0; i < 16; ++i) {
+      Rng sr(0xACED1401ull + (uint64_t)i * 977ull);
+      snowParts.push_back(transformed(
+          makeRock(1.f, sr),
+          {crev[i].x, groundHeight(crev[i].x, crev[i].z) + .018f, crev[i].z},
+          {0, crev[i].yaw + sr.range(-.10f, .10f), 0},
+          {crev[i].len * .5f, .048f, crev[i].wid * .5f}));
+    }
+    addItem(env, merged(snowParts), {0, 0, 0}, {0, 0, 0}, {1, 1, 1},
+            kMatSnowPatch, false);
+
+    /* 10 more small dark pebble chips in the cool shadowed flagstones. */
+    const float peb[10][3] = {
+        {-2.75f, -2.25f, .034f}, {-2.25f, -3.35f, .040f},
+        {-1.65f, -3.75f, .032f}, {-3.35f, -3.15f, .046f},
+        { 1.25f, -3.85f, .038f}, { 2.05f, -3.25f, .042f},
+        { 2.65f, -1.85f, .036f}, {-2.85f,  2.95f, .040f},
+        { 2.35f,  2.65f, .036f}, {  .15f, -4.25f, .034f},
+    };
+    std::vector<Mesh> pebParts;
+    pebParts.reserve(10);
+    for (int i = 0; i < 10; ++i) {
+      Rng pr(0xACED1501ull + (uint64_t)i * 977ull);
+      const float r = peb[i][2];
+      pebParts.push_back(transformed(
+          makeRock(r, pr), {peb[i][0], groundHeight(peb[i][0], peb[i][1]) + r * .08f,
+                            peb[i][1]},
+          {0, pr.range(0.f, kPi), 0}, {1.15f, .55f, .95f}));
+    }
+    addItem(env, merged(pebParts), {0, 0, 0}, {0, 0, 0}, {1, 1, 1},
+            kMatRock, false);
+
+    /* 8 dry grass tufts along the cool blue shadow edges (mat6). */
+    const float tuft[8][4] = {
+        {-2.85f, -2.95f, .26f, .14f}, {-3.40f, -2.15f, .24f, .13f},
+        {-2.35f, -4.25f, .27f, .14f}, {-1.35f, -4.45f, .25f, .13f},
+        { 1.95f, -3.75f, .26f, .14f}, { 2.65f, -2.45f, .24f, .13f},
+        { 2.55f,  1.85f, .25f, .13f}, {-2.65f,  2.45f, .24f, .13f},
+    };
+    std::vector<Mesh> tuftParts;
+    tuftParts.reserve(8 * 6);
+    for (int i = 0; i < 8; ++i) {
+      Rng gr(0xACED1601ull + (uint64_t)i * 977ull);
+      tuftParts.push_back(transformed(
+          makeGrassTuft(gr, tuft[i][2], tuft[i][3]),
+          {tuft[i][0], groundHeight(tuft[i][0], tuft[i][1]), tuft[i][1]},
+          {0, gr.range(0.f, kPi), 0}, {1, 1, 1}));
+    }
+    addItem(env, merged(tuftParts), {0, 0, 0}, {0, 0, 0}, {1, 1, 1},
+            kMatWoodDark, false);
   }
 
   return env;

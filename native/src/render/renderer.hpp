@@ -194,6 +194,11 @@ struct Renderer {
   bool beginFireShadowPass(const Mat4& fireVP);
   void endFireShadowPass();
   void drawDepth(const GpuMesh& gm, const Mat4& model);
+  /* v23: derives per-draw uSkinShade (untextured smooth dielectric, e.g.
+     figure skin) and uCoatDark (untextured cool-tinted dark cloth, e.g.
+     charcoal coat) from Material properties to damp orange fire specular/
+     diffuse on skin and add a cool slate-blue moon rim on the coat without
+     touching textured ground, stone, banners or ridge ice. */
   void drawSolid(const GpuMesh& gm, const Mat4& model, const Material& mat);
   void drawFlat(const GpuMesh& gm, const Mat4& model, const Vec3& color);
   /* Sphere-vs-frustum test using gm bounds + model. True if no planes yet
@@ -217,7 +222,10 @@ struct Renderer {
       When godRayStrength>0 (setGodRays) and both half-res ray programs and
       FBOs are complete, two cheap fullscreen passes build occlusion and
       14-tap radial shafts from godRayScreenU/V and drawPost adds them with
-      godRayTint, gated to lum<0.45 (no extra geometry or depth prepass). */
+      godRayTint, gated to lum<0.45 (no extra geometry or depth prepass).
+      v23: in the courtyard dark navy sky only (godRayStrength > .60 and
+      b/r > 2.25..2.60), dark-sky stipple and sparse 3x2 px drifting dash
+      contrast are gently raised; ground and ridge are untouched. */
   void drawPost(float time, float vignette = 0.30f, float grain = 0.045f,
                 float bloom = 0.30f, float stipple = 0.020f);
   /* Internal helper called by drawPost after postTex has received the

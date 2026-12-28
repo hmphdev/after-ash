@@ -101,6 +101,12 @@ uniform float uColdMix;
 uniform float uSoftFeather;
 uniform float uSoftPlanar;
 uniform float uTime;
+/* v23 per-draw gates: untextured smooth dielectric skin (mat12) and dark
+   cool-tinted untextured cloth (figure charcoal coat / dark trim). Both are
+   derived from material properties, not hard-coded material indices, so
+   textured ground/stone/banners and ridge ice stay byte-identical. */
+uniform float uSkinShade;
+uniform float uCoatDark;
 uniform vec3 uPointPos[4];
 uniform vec3 uPointColor[4];
 uniform float uPointIntensity[4];
@@ -500,9 +506,16 @@ void main(){
     float fireSpecUp = smoothstep(0.05, 0.65, N.y);
     float fireSpecAlb = smoothstep(0.012, 0.034, dot(albedo, vec3(0.2126, 0.7152, 0.0722)));
     float fireSpecMul = (i == 0) ? mix(1.0, mix(0.30, 1.0, fireSpecUp), 1.0 - fireSpecAlb) : 1.0;
-    col += directLight(Lp/d, uPointColor[i]*att*PI,
-                       N, V, albedo, roughness, metallic, F0,
-                       (i == 0) ? fireSpecMul : 1.0) * vis;
+    /* v23: roughness- and material-aware fire damping on skin only. The
+       orange GGX glint + diffuse from fire slots 0/1 pushed the face to
+       122/76/56 (B/R .46) vs p3's neutral-warm 78/67/70 (B/R .89). Moon
+       directional and cool point slot 2 are untouched so skin cools. */
+    if(i <= 1) fireSpecMul *= 1.0 - 0.75 * uSkinShade;
+    vec3 ptDirect = directLight(Lp/d, uPointColor[i]*att*PI,
+                                N, V, albedo, roughness, metallic, F0,
+                                fireSpecMul) * vis;
+    if(i <= 1) ptDirect *= 1.0 - 0.30 * uSkinShade;
+    col += ptDirect;
     /* v21 upward-ground-only warm fire bounce: adds 2.0x the fire's diffuse
        term on ground/rock/timber faces (smoothstep(0.55,0.92,N.y)), keeping
        the same fire-shadow visibility vis so the radial shadow fan stays
@@ -531,8 +544,8 @@ void main(){
     float fireWidePool = 1.0 - smoothstep(1.55, 4.20, d);
     if(i == 0)
       col += uPointColor[i] * att
-           * (mix(0.008 * vis * mix(0.35, 1.0, fireHazeAlb),
-                  0.018, max(fireHazeUp, fireHazePool))
+           * (mix(0.008 * vis * mix(0.35, 1.0, fireHazeAlb) * (1.0 - 0.30*uSkinShade),
+                  0.018 * (1.0 - 0.35*uSkinShade), max(fireHazeUp, fireHazePool))
               + 0.020 * fireGroundUp * fireWidePool);
   }
   /* Spotlights (headlamp cones): point attenuation + cone falloff.
@@ -638,6 +651,21 @@ void main(){
                        * charcoalMoon * (0.40 + 0.60 * charcoalFres);
     col += uSkyAmbient * uAmbientIntensity * 2.0
          * vec3(0.50, 0.78, 1.45) * charcoalFill;
+    /* v23 additive cool slate-blue moon rim on the charcoal coat's moon-
+       facing/shaded side (p3 body 56/64/74 B/R 1.32 vs v22 76/64/58 B/R .76).
+       The v20 fill above is left untouched so dark ground/stone/timber keep
+       their exact v22 shading; uCoatDark restricts this term to the figure. */
+    float coatMoon = smoothstep(-0.50, 0.60, dot(N, uMoonDir));
+    float coatFres = pow(1.0 - clamp(dot(N, V), 0.0, 1.0), 2.0);
+    float coatRim = uCoatDark * (1.0 - smoothstep(0.15, 0.75, N.y))
+                  * coatMoon * (0.30 + 0.70 * coatFres);
+    col += uSkyAmbient * uAmbientIntensity * 3.4
+         * vec3(0.22, 0.58, 1.80) * coatRim;
+    /* v23 restrained cool moon rim on skin so the damped face keeps p3's
+       neutral-warm cast instead of turning orange-only. */
+    col += uSkyAmbient * uAmbientIntensity * 2.2
+         * vec3(0.32, 0.78, 1.65) * uSkinShade * coatMoon
+         * (0.35 + 0.65 * coatFres);
   }
   float dist = length(uCamPos - vWorldPos);
   float ff = fogFactorExp2(uFogDensity, dist);
@@ -879,13 +907,25 @@ void main(){
                       * smoothstep(0.18, 0.30, lumS);
     vec2 sPx = floor(vUv*uRes*0.5); /* 2x2 px stipple cells */
     float hS = hash12(sPx + vec2(frame*3.71, frame*11.3));
+    /* v23: courtyard-only navy-sky snow stipple/dash contrast. Courtyard
+       god-ray strength is .80 (ridge is 0..0.45), and its clear sky has
+       b/r ~2.83 vs ridge blizzard sky ~2.0; gate to upper dark navy sky so
+       the ridge blizzard, midtones and ground stay byte-identical. */
+    float courtSky = step(0.60, uGodRay)
+                   * smoothstep(2.25, 2.60, col.b/max(col.r, 1e-3))
+                   * smoothstep(0.52, 0.70, vUv.y);
     float darkSpeck = step(0.78, hS) * ((hS - 0.78)/0.22)
-                    * uStipple * 0.60 * blueSky * cyanGuard;
+                    * uStipple * (0.60 + 0.35*courtSky) * blueSky * cyanGuard;
+    /* Sparse 3x2 px drifting dashes (~10-20 display L) in dark upper sky. */
+    vec2 dPx = floor(vUv*uRes / vec2(3.0, 2.0));
+    float hD = hash12(dPx + vec2(frame*5.17, frame*9.31) + vec2(31.7, 17.3));
+    float darkDash = step(0.994, hD) * ((hD - 0.994)/0.006)
+                   * (uStipple*5.0) * courtSky * blueSky * cyanGuard;
     /* hash12 mean ~0.374 on this coordinate range (bias of the sin-free
        hash), so subtract its measured mean to keep midtone dither zero-mean. */
     float midDither = (hash12(sPx + vec2(frame*13.7, frame*5.3)) - 0.374)
                     * (uStipple*1.5) * midBand * cyanGuard;
-    col += vec3(darkSpeck + midDither);
+    col += vec3(darkSpeck + midDither) + vec3(0.86, 0.93, 1.0) * darkDash;
   }
   vec2 px = floor(vUv*uRes);
   col.r += (grainChannel(px, frame, 0.0)-0.5)*uGrain;
@@ -1108,6 +1148,7 @@ struct SolidLocs {
   GLint parallaxScale=-1;
   GLint snowMask=-1, maskOrigin=-1, maskCoverage=-1, maskOn=-1, useSnowMask=-1, iceSheen=-1;
   GLint softEdge=-1, coldMix=-1, softFeather=-1, softPlanar=-1, time=-1;
+  GLint skinShade=-1, coatDark=-1;
 };
 struct DepthLocs {
   GLint shadowVP=-1, model=-1;
@@ -1605,6 +1646,8 @@ bool Renderer::init(std::string* err){
   S.softFeather = uloc(progSolid, "uSoftFeather");
   S.softPlanar = uloc(progSolid, "uSoftPlanar");
   S.time = uloc(progSolid, "uTime");
+  S.skinShade = uloc(progSolid, "uSkinShade");
+  S.coatDark = uloc(progSolid, "uCoatDark");
 
   if(progDepth){
     gDepthLocs.shadowVP = uloc(progDepth, "uShadowVP");
@@ -1942,6 +1985,20 @@ void Renderer::drawSolid(const GpuMesh& gm, const Mat4& model, const Material& m
   glUniform1f(S.coldMix, mat.coldMix);
   glUniform1f(S.softFeather, mat.softFeather);
   glUniform1f(S.softPlanar, mat.softPlanar ? 1.f : 0.f);
+  /* v23 material-property gates (no hard-coded material indices):
+     skin = untextured smooth-ish dielectric (figure skin, roughness .68);
+     coat = untextured cool-tinted dark cloth with cloth normal map and
+     roughness >= .85 (figure mat9/mat11 charcoal coat/trim). All environment
+     materials have albedo maps or are metallic, so these isolate the figure. */
+  float skinLike = (!mat.hasMap && !mat.hasNormal && !mat.hasRough
+                    && mat.metallic < 0.1f
+                    && mat.roughness >= 0.55f && mat.roughness <= 0.80f) ? 1.f : 0.f;
+  glUniform1f(S.skinShade, skinLike);
+  float darkCloth = (!mat.hasMap && !mat.hasRough && mat.hasNormal
+                     && mat.metallic < 0.1f && mat.roughness >= 0.85f
+                     && mat.albedoTint.z > mat.albedoTint.x
+                     && mat.albedoTint.x < 0.02f) ? 1.f : 0.f;
+  glUniform1f(S.coatDark, darkCloth);
   /* Snow mask: per-draw gate (material opt-in AND a valid mask published),
      frame uniforms from the last setSnowMask call. Black fallback on
      unit 4 when invalid so the (gated-off) sampler never sees white. */
