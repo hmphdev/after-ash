@@ -191,17 +191,19 @@ Mesh makeGrassTuft(Rng& rng, float h, float spread) {
   return merged(blades);
 }
 
-/* v23: tall, narrow draped cloth with deep vertical folds, weathered
-   stains and a soft rounded irregular hem. The 24x16 grid carries
-   sinusoidal + low-frequency-noise pleats in X/Z (with smooth accumulated
-   normals) so firelight breaks the cream face into vertical light/shadow
-   bands instead of a flat sheet. UVs sample the clean outer strips of
-   tex.banner (u 0.01..0.23 and 0.76..0.98, v 0.25..0.97), avoiding both
-   the dark central sigil circle and the zero-alpha sawtooth bottom tears
-   while keeping the woven fold shading, water drips and weather stains.
-   Hem = 3 rounded tear bays + 2 shallow rounded fray bays, all with smooth
-   cosine shoulders (no repeated triangles); the top edge stays exactly
-   y=+h/2 so topPos error is 0.0000, and dy/dv = h - 1.6*hem > 0.
+/* v25: tall, narrow draped cloth with deep vertical folds, weathered
+   stains, a soft rounded irregular hem and a gently sagging top edge.
+   The 24x16 grid carries warped sinusoidal + low-frequency-noise pleats
+   in X/Z (with smooth accumulated normals) so firelight breaks the cream
+   face into irregular vertical light/shadow bands instead of even strips.
+   UVs sample the clean outer strips of tex.banner (u 0.01..0.23 and
+   0.76..0.98, v 0.25..0.97), avoiding both the dark central sigil circle
+   and the zero-alpha sawtooth bottom tears while keeping the woven fold
+   shading, water drips and weather stains. Hem = 3 rounded tear bays +
+   2 shallow rounded fray bays, all with smooth cosine shoulders; the two
+   pole attachment corners stay at y=+h/2 while the top edge sags in a
+   shallow catenary with small varied notches between them, so topPos error
+   remains 0.0000 and dy/dv = h - 1.6*hem - 5*topDrop > 0.
    Local Rng only. */
 Mesh makeSoftTatteredBanner(Rng& rng, float w, float h) {
   constexpr int kCols = 24, kRows = 16;
@@ -220,18 +222,46 @@ Mesh makeSoftTatteredBanner(Rng& rng, float w, float h) {
   const float liftL = rng.range(.020f, .048f);
   const float liftR = rng.range(.020f, .048f);
 
-  /* Deep vertical drape: ~3 pleats across the width, deepening toward
-     the loose hem, with gentle v-waver and smoothed per-column noise so
-     the fold spacing and depth are never mechanically periodic. */
-  const float folds = rng.range(2.65f, 3.35f);
+  /* Slight asymmetric catenary sag between the two pole attachment rings
+     plus 3 small varied top-edge notches (all interior, so corners stay
+     exactly pinned at y=+h/2). */
+  const float sag = h * rng.range(.028f, .042f);
+  const float sagSkew = rng.range(-.22f, .22f);
+  struct Notch { float c, hw, d; };
+  Notch notches[3];
+  for (int i = 0; i < 3; ++i) {
+    notches[i] = {rng.range(.20f, .80f), rng.range(.040f, .075f),
+                  h * rng.range(.006f, .015f)};
+  }
+  auto topDropAt = [&](float u) {
+    float drop = sag * std::pow(std::max(0.f, std::sin(u * kPi)), 1.35f)
+               * (1.f + sagSkew * (u - .5f));
+    for (const Notch& n : notches) {
+      const float q = std::fabs(u - n.c) / n.hw;
+      if (q < 1.f) drop += n.d * std::pow(.5f + .5f * std::cos(q * kPi), 1.5f);
+    }
+    return drop;
+  };
+
+  /* Deep vertical drape: ~2.3-3.6 pleats across the width, with warped
+     u-phase and smoothed per-column noise/amplitude so neither fold
+     spacing nor fold depth is mechanically periodic. */
+  const float folds = rng.range(2.35f, 3.55f);
   const float fPhase = rng.range(0.f, kPi * 2.f);
   const float fPhase2 = rng.range(0.f, kPi * 2.f);
-  const float foldAmp = w * rng.range(.072f, .092f);
+  const float wPhase = rng.range(0.f, kPi * 2.f);
+  const float warpA = rng.range(.030f, .060f);
+  const float foldAmp = w * rng.range(.072f, .094f);
   float colNoise[kCols + 1], smoothNoise[kCols + 1];
-  for (int ix = 0; ix <= kCols; ++ix) colNoise[ix] = rng.range(-1.f, 1.f);
+  float colAmp[kCols + 1], smoothAmp[kCols + 1];
+  for (int ix = 0; ix <= kCols; ++ix) {
+    colNoise[ix] = rng.range(-1.f, 1.f);
+    colAmp[ix] = rng.range(.72f, 1.28f);
+  }
   for (int ix = 0; ix <= kCols; ++ix) {
     const int a = std::max(0, ix - 1), b = std::min(kCols, ix + 1);
     smoothNoise[ix] = (colNoise[a] + 2.f * colNoise[ix] + colNoise[b]) * .25f;
+    smoothAmp[ix] = (colAmp[a] + 2.f * colAmp[ix] + colAmp[b]) * .25f;
   }
 
   auto hemAt = [&](float u) {
@@ -261,15 +291,20 @@ Mesh makeSoftTatteredBanner(Rng& rng, float w, float h) {
     float pleatEnv = .30f + .70f * hang; /* gathered at bar, deep at hem */
     for (int ix = 0; ix <= kCols; ++ix) {
       float u = (float)ix / (float)kCols;
-      float ang = u * folds * kPi * 2.f + fPhase
+      float uw = u + warpA * std::sin(u * kPi * 2.f + wPhase)
+                   + .018f * std::sin(u * kPi * 4.f + fPhase2);
+      float ang = uw * folds * kPi * 2.f + fPhase
                 + .35f * std::sin(v * 3.2f + fPhase2);
       float pleat = std::sin(ang)
                   + .28f * std::sin(2.f * ang + fPhase2 - v * 2.1f)
                   + .40f * smoothNoise[ix];
+      float amp = foldAmp * smoothAmp[ix]
+                * (.88f + .12f * std::sin(u * 5.1f + fPhase));
       float x = (u - .5f) * w * (1.f - .055f * std::cos(ang))
               + .022f * w * hang * hang * std::sin(v * 5.0f + fPhase2);
-      float y = (v - .5f) * h + hemAt(u) * std::pow(hang, 1.6f);
-      float z = foldAmp * pleatEnv * pleat;
+      float y = (v - .5f) * h + hemAt(u) * std::pow(hang, 1.6f)
+              - topDropAt(u) * std::pow(v, 5.f);
+      float z = amp * pleatEnv * pleat;
       m.pos.push_back({x, y, z});
       /* Continuous wrap through 1.0->0.0 at the centre column keeps both
          half-strips clean (no dark sigil, no black torn triangles). */
@@ -290,11 +325,16 @@ Mesh makeSoftTatteredBanner(Rng& rng, float w, float h) {
       m.idx.push_back(b); m.idx.push_back(d); m.idx.push_back(c);
     }
   }
-  /* Centre the pinned top row on local (0,+h/2,0) so the recorded
-     banner topPos matches the cloth top centroid to 0.0000 m. */
+  /* Centre the pinned attachment corners (max-y row) on local (0,+h/2,0)
+     so the recorded banner topPos matches the cloth top to 0.0000 m. */
+  float maxY = -1e9f;
+  for (const Vec3& p : m.pos) maxY = std::max(maxY, p.y);
   Vec3 topSum{0, 0, 0};
-  for (int ix = 0; ix <= kCols; ++ix) topSum += m.pos[(size_t)(kRows * stride + ix)];
-  topSum = topSum / (float)(kCols + 1);
+  int nTop = 0;
+  for (const Vec3& p : m.pos) {
+    if (std::fabs(p.y - maxY) < 1e-5f) { topSum += p; ++nTop; }
+  }
+  topSum = topSum / (float)std::max(1, nTop);
   for (Vec3& p : m.pos) { p.x -= topSum.x; p.z -= topSum.z; }
   std::vector<Vec3> acc(m.pos.size(), Vec3{0, 0, 0});
   for (size_t i = 0; i + 2 < m.idx.size(); i += 3) {
@@ -1794,18 +1834,20 @@ Environment buildEnvironment(Rng& rng) {
     }
   }
 
-  /* ---- v23 ground craft: cold snow caught in flagstone crevices, extra
+  /* ---- v23/v25 ground craft: cold snow caught in flagstone crevices, extra
      dark pebble chips and dry grass tufts in the cool blue shadow areas.
      Purely additive at the END of buildEnvironment: local Rng seeds only,
      3 merged world-baked items, zero colliders and castShadow=false so the
      32 colliders, radial fire-shadow fan and warm pool stay unchanged. */
   {
-    /* 16 thin feathered mat24 snow slivers along the flagstone seams around
-       the fire pool and the arch-base approach (p4_ground / ref1). Placed
-       so the camera looks across their length (yaw ~pi/2 in world XZ) and
-       their bright cold flecks read in the lower half of the courtyard. */
+    /* 38 thin feathered mat24 snow slivers along the flagstone seams around
+       the fire perimeter and the arch-base approach (p4_ground / ref1).
+       v25 adds 22 more cool-shadow seam slivers (indices 16..37) outside
+       the radial warm fire pool; each follows a flagstone joint so the
+       camera reads bright cold snow caught in cracks rather than a smooth
+       warm-tan slab. */
     struct Crev { float x, z, len, wid, yaw; };
-    const Crev crev[16] = {
+    const Crev crev[38] = {
         {-1.42f,  1.10f, .34f, .060f, 1.22f}, {-1.05f,   .95f, .26f, .052f, 1.37f},
         {  .30f,  2.05f, .36f, .062f, 1.02f}, {  .78f,  1.78f, .26f, .052f, 1.18f},
         { 1.18f,  1.52f, .30f, .058f,  .80f}, { 1.62f,   .12f, .32f, .058f, -.25f},
@@ -1814,10 +1856,23 @@ Environment buildEnvironment(Rng& rng) {
         {-1.25f,  -.85f, .32f, .058f, 1.65f}, {  .35f,  -1.45f, .30f, .056f, 1.25f},
         {-2.15f, -2.80f, .46f, .072f,  .35f}, {-3.05f, -3.90f, .42f, .068f, -.45f},
         {  .85f, -3.55f, .44f, .070f,  .70f}, { 1.85f, -4.40f, .40f, .064f, -.30f},
+        /* v25: fire-perimeter cool seams, left + right shadowed flagstones */
+        {-1.85f,  1.95f, .34f, .052f, 1.10f}, {-1.95f,  2.35f, .30f, .050f, 1.35f},
+        {-2.25f,  1.55f, .32f, .054f,  .85f}, {-2.55f,  1.15f, .30f, .052f, 1.20f},
+        {-2.80f,   .55f, .32f, .054f,  .40f}, { 1.35f,  2.25f, .32f, .052f, 1.05f},
+        { 1.75f,  1.65f, .34f, .054f,  .75f}, { 2.05f,  1.05f, .30f, .050f, 1.25f},
+        { 2.30f,   .45f, .32f, .054f, -.35f}, { 1.95f,  -.45f, .30f, .052f, 1.35f},
+        { 2.45f,  -.85f, .32f, .054f,  .55f}, {-1.85f,  -.25f, .32f, .052f, 1.30f},
+        {-2.35f,  -.65f, .34f, .054f,  .90f}, {-2.85f, -1.05f, .32f, .052f, 1.50f},
+        {-3.15f, -2.35f, .40f, .060f,  .55f}, {-2.65f, -3.35f, .42f, .062f, 1.15f},
+        /* v25: arch-foot approach seams at the three column bases */
+        {-3.45f, -4.75f, .46f, .064f,  .35f}, { 2.85f, -2.25f, .38f, .058f, 1.25f},
+        {-2.34f, -6.38f, .44f, .060f,  .28f}, { 1.18f, -6.00f, .44f, .060f,  .15f},
+        {-3.45f, -1.75f, .38f, .058f, 1.10f}, { 2.90f, -1.35f, .40f, .060f,  .45f},
     };
     std::vector<Mesh> snowParts;
-    snowParts.reserve(16);
-    for (int i = 0; i < 16; ++i) {
+    snowParts.reserve(38);
+    for (int i = 0; i < 38; ++i) {
       Rng sr(0xACED1401ull + (uint64_t)i * 977ull);
       snowParts.push_back(transformed(
           makeRock(1.f, sr),
@@ -1828,17 +1883,21 @@ Environment buildEnvironment(Rng& rng) {
     addItem(env, merged(snowParts), {0, 0, 0}, {0, 0, 0}, {1, 1, 1},
             kMatSnowPatch, false);
 
-    /* 10 more small dark pebble chips in the cool shadowed flagstones. */
-    const float peb[10][3] = {
+    /* 16 small dark pebble chips in the cool shadowed flagstones, clustered
+       along the new snow seams around the fire perimeter and arch approach. */
+    const float peb[16][3] = {
         {-2.75f, -2.25f, .034f}, {-2.25f, -3.35f, .040f},
         {-1.65f, -3.75f, .032f}, {-3.35f, -3.15f, .046f},
         { 1.25f, -3.85f, .038f}, { 2.05f, -3.25f, .042f},
         { 2.65f, -1.85f, .036f}, {-2.85f,  2.95f, .040f},
         { 2.35f,  2.65f, .036f}, {  .15f, -4.25f, .034f},
+        {-1.75f,  2.05f, .032f}, { 1.55f,  1.85f, .036f},
+        {-2.65f,   .90f, .038f}, { 2.55f,   .70f, .034f},
+        {-2.55f, -2.65f, .040f}, { 1.95f, -3.15f, .036f},
     };
     std::vector<Mesh> pebParts;
-    pebParts.reserve(10);
-    for (int i = 0; i < 10; ++i) {
+    pebParts.reserve(16);
+    for (int i = 0; i < 16; ++i) {
       Rng pr(0xACED1501ull + (uint64_t)i * 977ull);
       const float r = peb[i][2];
       pebParts.push_back(transformed(

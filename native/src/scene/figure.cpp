@@ -55,6 +55,8 @@
  * and mat26 irises/lashes/brows with higher dark-vs-white contrast, plus a
  * slimmer cranium and a forward-projecting tapered cone jaw/cheek plane that
  * turns the lower face into a pale V-oval instead of a square block.
+ * v25 sharpens the expression: brows trimmed ~18% and tilted steeper
+ * inner-to-outer, plus a slightly slimmer V jaw/cheekbone taper.
  * Sole 0.0000, height 1.70-1.74, zero hair-vs-eye occlusion, dark torso
  * >=65%, scarf aspect/dy, contrapposto rest pose and determinism preserved.
  */
@@ -370,12 +372,14 @@ Figure buildFigure(int coatMat, int darkMat, int skinMat, int hairMat, int leath
       /* slimmer cranium */
       PES(makeSphere(.115f, 16, 12), {0.f, .101f, 0.f}, kZero, {.73f, 1.02f, .95f}),
       /* tapered V jaw / cheek plane (proud of the cranium below y=.085,
-         narrowing to a pointed chin at y=-.035; top stays below eyes) */
-      PES(makeCone(.054f, .120f, 12), {0.f, .025f, -.078f}, {0.f, 0.f, kPi}, {1.00f, 1.f, .78f}),
+         narrowing to a pointed chin at y=-.035; top stays below eyes).
+         v25 trims the jaw radius and cheekbone width ~7-9% for a slimmer
+         cheek taper without disturbing the proud eye plane above. */
+      PES(makeCone(.050f, .120f, 12), {0.f, .025f, -.078f}, {0.f, 0.f, kPi}, {1.00f, 1.f, .78f}),
       PES(makeSphere(.019f, 10, 8), {0.f, -.032f, -.045f}, kZero, {1.00f, .85f, 1.10f}),
       /* subtle cheekbone planes, narrowed for a V-oval read */
-      PES(makeSphere(.024f, 10, 8), {-.042f, .060f, -.056f}, kZero, {.88f, .66f, .50f}),
-      PES(makeSphere(.024f, 10, 8), {.042f, .060f, -.056f}, kZero, {.88f, .66f, .50f}),
+      PES(makeSphere(.022f, 10, 8), {-.039f, .060f, -.056f}, kZero, {.84f, .68f, .52f}),
+      PES(makeSphere(.022f, 10, 8), {.039f, .060f, -.056f}, kZero, {.84f, .68f, .52f}),
       /* chin highlight facet (slightly up-tilted catchlight plane) */
       PE(makeBox(.020f, .012f, .008f), {0.f, -.012f, -.086f}, {.32f, 0.f, 0.f}),
       /* ears at x +/- .098 with slight outward cant */
@@ -400,36 +404,40 @@ Figure buildFigure(int coatMat, int darkMat, int skinMat, int hairMat, int leath
    * upper lash + lower lash, strong angled arched brows for a readable
    * expression at 4-5px/eye, and tiny nostril shadows. */
   add("faceDark", merged({
-      /* rounded irises (dark ellipsoid, proud of the sclera) */
-      PES(makeSphere(.0110f, 8, 6), {-.0370f, .1130f, -.1135f}, kZero, {.95f, 1.00f, .45f}),
-      PES(makeSphere(.0110f, 8, 6), {.0370f, .1130f, -.1135f}, kZero, {.95f, 1.00f, .45f}),
+      /* rounded irises (dark ellipsoid, proud of the sclera); v25 +2.0%
+         plus slightly bolder lashes preserve the eye's dark mass while the
+         brows themselves are trimmed ~16% */
+      PES(makeSphere(.01122f, 8, 6), {-.0370f, .1130f, -.1135f}, kZero, {.95f, 1.00f, .45f}),
+      PES(makeSphere(.01122f, 8, 6), {.0370f, .1130f, -.1135f}, kZero, {.95f, 1.00f, .45f}),
       /* upper lash / lid line: inner -> outer, bold and winged upward */
-      makeRibbon({{-.015f, .1275f, -.1140f, .0029f, .0038f, 1},
-                  {-.036f, .1300f, -.1160f, .0036f, .0043f, 1},
-                  {-.056f, .1320f, -.1095f, .0029f, .0036f, 1},
-                  {-.066f, .1345f, -.1015f, .0010f, .0019f, 1}}),
-      makeRibbon({{.015f, .1275f, -.1140f, .0029f, .0038f, 1},
-                  {.036f, .1300f, -.1160f, .0036f, .0043f, 1},
-                  {.056f, .1320f, -.1095f, .0029f, .0036f, 1},
-                  {.066f, .1345f, -.1015f, .0010f, .0019f, 1}}),
+      makeRibbon({{-.015f, .1275f, -.1140f, .0031f, .0038f, 1},
+                  {-.036f, .1300f, -.1160f, .0039f, .0043f, 1},
+                  {-.056f, .1320f, -.1095f, .0031f, .0036f, 1},
+                  {-.066f, .1345f, -.1015f, .0011f, .0019f, 1}}),
+      makeRibbon({{.015f, .1275f, -.1140f, .0031f, .0038f, 1},
+                  {.036f, .1300f, -.1160f, .0039f, .0043f, 1},
+                  {.056f, .1320f, -.1095f, .0031f, .0036f, 1},
+                  {.066f, .1345f, -.1015f, .0011f, .0019f, 1}}),
       /* lower lash line */
-      makeRibbon({{-.018f, .1000f, -.1100f, .0013f, .0024f, 1},
-                  {-.036f, .0990f, -.1125f, .0017f, .0026f, 1},
-                  {-.057f, .1005f, -.1065f, .0012f, .0022f, 1}}),
-      makeRibbon({{.018f, .1000f, -.1100f, .0013f, .0024f, 1},
-                  {.036f, .0990f, -.1125f, .0017f, .0026f, 1},
-                  {.057f, .1005f, -.1065f, .0012f, .0022f, 1}}),
-      /* bold angled brows (~.020m above the lash line) */
-      makeRibbon({{-.009f, .1425f, -.1030f, .0024f, .0036f, 1},
-                  {-.028f, .1465f, -.1010f, .0038f, .0043f, 1},
-                  {-.049f, .1490f, -.0960f, .0038f, .0043f, 1},
-                  {-.061f, .1480f, -.0900f, .0026f, .0034f, 1},
-                  {-.068f, .1440f, -.0850f, .0010f, .0019f, 1}}),
-      makeRibbon({{.009f, .1425f, -.1030f, .0024f, .0036f, 1},
-                  {.028f, .1465f, -.1010f, .0038f, .0043f, 1},
-                  {.049f, .1490f, -.0960f, .0038f, .0043f, 1},
-                  {.061f, .1480f, -.0900f, .0026f, .0034f, 1},
-                  {.068f, .1440f, -.0850f, .0010f, .0019f, 1}}),
+      makeRibbon({{-.018f, .1000f, -.1100f, .0014f, .0024f, 1},
+                  {-.036f, .0990f, -.1125f, .0018f, .0026f, 1},
+                  {-.057f, .1005f, -.1065f, .0013f, .0022f, 1}}),
+      makeRibbon({{.018f, .1000f, -.1100f, .0014f, .0024f, 1},
+                  {.036f, .0990f, -.1125f, .0018f, .0026f, 1},
+                  {.057f, .1005f, -.1065f, .0013f, .0022f, 1}}),
+      /* v25 slimmer, more sharply angled brows (~16% thinner, steeper
+         inner-to-outer lift with a slightly lifted outer tip) for a
+         focused p3 expression; seated above the lash line, hairVsEye=0 */
+      makeRibbon({{-.009f, .1405f, -.1030f, .0020f, .0032f, 1},
+                  {-.028f, .1450f, -.1010f, .0032f, .0038f, 1},
+                  {-.049f, .1490f, -.0960f, .0032f, .0038f, 1},
+                  {-.061f, .1490f, -.0900f, .0022f, .0030f, 1},
+                  {-.068f, .1450f, -.0850f, .00085f, .0017f, 1}}),
+      makeRibbon({{.009f, .1405f, -.1030f, .0020f, .0032f, 1},
+                  {.028f, .1450f, -.1010f, .0032f, .0038f, 1},
+                  {.049f, .1490f, -.0960f, .0032f, .0038f, 1},
+                  {.061f, .1490f, -.0900f, .0022f, .0030f, 1},
+                  {.068f, .1450f, -.0850f, .00085f, .0017f, 1}}),
       /* tiny nostril shadows under the nose tip */
       P(makeBox(.006f, .0035f, .003f), {-.007f, .071f, -.117f}),
       P(makeBox(.006f, .0035f, .003f), {.007f, .071f, -.117f})}),
