@@ -139,9 +139,10 @@ struct Renderer {
      unavailable or vpW/vpH unset. Caller must setViewport() first
      (world already does). bloom is display-referred (post-tonemap)
      cheap bloom: weighted 17-tap bright-pass blur (soft outer halo)
-     added with weight bloom (0 = off). Grade: shadow-floor crush +
-     blue-cast neutralization + warm highlights / navy shadows. */
-  void drawPost(float time, float vignette = 0.30f, float grain = 0.045f, float bloom = 0.40f);
+     added with weight bloom (0 = off). Grade: softened shadow-floor toe
+     + neutral shadow pedestal + blue-cast neutralization + warm highlights
+     / navy shadows. */
+  void drawPost(float time, float vignette = 0.30f, float grain = 0.045f, float bloom = 0.30f);
   /* Billboarded sprite: center + sizeXZ world units, yaw-locked to camera. */
   void drawSprite(const GpuMesh& quad, const Vec3& center, float sizeX, float sizeY,
                   const Vec3& tint, float opacity, unsigned tex);
