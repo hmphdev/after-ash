@@ -1234,6 +1234,12 @@ void destroyShadowTarget(unsigned& tex, unsigned& fbo){
    Caller disables god rays gracefully if the FBO is incomplete. */
 bool makeColorTarget(unsigned& texOut, unsigned& fboOut, int w, int h){
   texOut = 0; fboOut = 0;
+  /* Preserve the caller's FBO + active-unit texture bindings: this helper
+     can be called lazily from inside drawPost while the caller's FBO is
+     bound as both READ and DRAW. */
+  GLint savedFBO = 0, savedTex = 0;
+  glGetIntegerv(GL_FRAMEBUFFER_BINDING, &savedFBO);
+  glGetIntegerv(GL_TEXTURE_BINDING_2D, &savedTex);
   GLuint tex = 0, fbo = 0;
   glGenTextures(1, &tex);
   if(!tex) return false;
@@ -1245,12 +1251,16 @@ bool makeColorTarget(unsigned& texOut, unsigned& fboOut, int w, int h){
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
   glGenFramebuffers(1, &fbo);
-  if(!fbo){ glDeleteTextures(1, &tex); glBindTexture(GL_TEXTURE_2D, 0); return false; }
+  if(!fbo){
+    glDeleteTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, (GLuint)savedTex);
+    return false;
+  }
   glBindFramebuffer(GL_FRAMEBUFFER, fbo);
   glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
   bool ok = (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
-  glBindFramebuffer(GL_FRAMEBUFFER, 0);
-  glBindTexture(GL_TEXTURE_2D, 0);
+  glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)savedFBO);
+  glBindTexture(GL_TEXTURE_2D, (GLuint)savedTex);
   if(!ok){ glDeleteTextures(1, &tex); glDeleteFramebuffers(1, &fbo); return false; }
   texOut = tex; fboOut = fbo;
   return true;
@@ -1459,7 +1469,6 @@ bool Renderer::init(std::string* err){
     progGodOcc  = compileProgram(kPostVS, kGodRayOccFS,  log, "progGodOcc");
     progGodBlur = compileProgram(kPostVS, kGodRayBlurFS, log, "progGodBlur");
   }
-  if(!progGodOcc || !progGodBlur) godRaysDisabled = true;
   if(!progSolid || !progFlat || !progSprite){
     if(err) *err = log;
     shutdown();
@@ -1617,6 +1626,12 @@ bool Renderer::init(std::string* err){
     glGenVertexArrays(1, &postVao);
     if(postVao){ glBindVertexArray(postVao); glBindVertexArray(0); }
   }
+  /* v18: programs + fullscreen VAO are valid here, so god rays are ready;
+     the two half-res FBOs are allocated lazily on first drawGodRays() call.
+     Any missing program/VAO or incomplete FBO clears godRaysReady below /
+     in drawGodRays() and latches godRaysDisabled for a clean fallback. */
+  godRaysReady = (progGodOcc != 0 && progGodBlur != 0 && postVao != 0);
+  godRaysDisabled = !godRaysReady;
   glUseProgram(0);
   return true;
 }
@@ -2004,6 +2019,9 @@ void Renderer::drawFlat(const GpuMesh& gm, const Mat4& model, const Vec3& color)
 
 void Renderer::drawGodRays(int W, int H){
   if(godRayStrength <= 0.f || godRaysDisabled || !progGodOcc || !progGodBlur || !postVao || !postTex) return;
+  int savedFBO = 0, savedVP[4] = {0,0,0,0};
+  glGetIntegerv(GL_FRAMEBUFFER_BINDING, &savedFBO);
+  glGetIntegerv(GL_VIEWPORT, savedVP);
   int gw = W / 2, gh = H / 2;
   if(gw < 1) gw = 1;
   if(gh < 1) gh = 1;
@@ -2018,13 +2036,11 @@ void Renderer::drawGodRays(int W, int H){
       destroyShadowTarget(godBlurTex, godBlurFBO);
       godW = godH = 0;
       godRaysDisabled = true; /* graceful permanent fallback */
+      glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)savedFBO);
       return;
     }
     godW = gw; godH = gh; godRaysReady = true;
   }
-  int savedFBO = 0, savedVP[4] = {0,0,0,0};
-  glGetIntegerv(GL_FRAMEBUFFER_BINDING, &savedFBO);
-  glGetIntegerv(GL_VIEWPORT, savedVP);
   glDisable(GL_DEPTH_TEST);
   glDisable(GL_BLEND);
   glDisable(GL_CULL_FACE);
@@ -2091,11 +2107,16 @@ void Renderer::drawPost(float time, float vignette, float grain, float bloom, fl
   glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, W, H);
   glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)savedFBO);
   /* v18: half-res god-ray passes read the postTex copy and restore our FBO
-     and viewport before the main post triangle runs. */
-  bool godOn = godRayStrength > 0.f && godRaysReady && !godRaysDisabled
-            && progGodOcc && progGodBlur;
-  if(godOn) drawGodRays(W, H);
-  if(!godRaysReady) godOn = false;
+     and viewport before the main post triangle runs. Do NOT require
+     godRaysReady before calling drawGodRays: on the first frame (including
+     single-frame shot mode) that helper lazily creates the half-res FBOs and
+     sets godRaysReady, so shafts composite on frame 1, not frame 2. */
+  bool godOn = godRayStrength > 0.f && !godRaysDisabled
+            && progGodOcc && progGodBlur && postVao && postTex;
+  if(godOn){
+    drawGodRays(W, H);
+    godOn = godRaysReady; /* false if the half-res FBOs were incomplete */
+  }
   /* Fullscreen triangle: no depth/blend/cull issues, no depth writes. */
   glDisable(GL_DEPTH_TEST);
   glDisable(GL_BLEND);

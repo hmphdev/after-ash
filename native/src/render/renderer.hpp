@@ -137,7 +137,7 @@ struct Renderer {
   unsigned godOccTex = 0, godOccFBO = 0;
   unsigned godBlurTex = 0, godBlurFBO = 0;
   int godW = 0, godH = 0;
-  bool godRaysReady = false;
+  bool godRaysReady = false;    /* programs+VAO valid (init); half-res FBOs lazily allocated in drawGodRays */
   bool godRaysDisabled = false; /* FBO/program unavailable: never retry */
   unsigned postTex = 0;
   unsigned postVao = 0;
