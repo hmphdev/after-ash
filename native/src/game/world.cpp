@@ -978,6 +978,9 @@ void World::stepAndDraw(float dt){
   }
 
   renderer.setViewport(W,H);
+  /* v20: lift the far sky/void through the arch above the near fog without
+     touching the ridge dark abyss (all-zero disables the override). */
+  renderer.setSkyClearColor(ridgeMode ? Vec3{0,0,0} : Vec3{0.024f,0.035f,0.052f});
   renderer.clear({lights.fogColor.x, lights.fogColor.y, lights.fogColor.z}, lights.exposure);
   Mat4 view, proj;
   /* bias target toward the fire so hero+fire both sit in frame (Ref 1) */
