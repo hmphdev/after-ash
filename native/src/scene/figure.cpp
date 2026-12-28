@@ -82,14 +82,17 @@ Figure buildFigure(int coatMat, int darkMat, int skinMat, int hairMat, int leath
           PE(makeBox(.052f, .28f, .018f), {0.f, -.16f, -.132f}, {.13f, 0.f, 0.f})}),
       coatMat, torsoPiv);
 
-  /* Belt: slim torus hugging the elliptical waist, plus two small hip
-   * pouches. The torus ring already lies in XZ (flat, axis +Y), so no
-   * X rotation — only an elliptical squash. All leather; the brass
-   * buckle is its own part. */
+  /* Belt: slim dark-leather torus hugging the elliptical waist, two side
+   * hip pouches and one small forward-left pouch with a flap to break up
+   * the flat tan coat front. The torus ring already lies in XZ (flat,
+   * axis +Y), so no X rotation — only an elliptical squash. All leather;
+   * the brass buckle is its own part. */
   add("belt", merged({
-          PES(makeTorus(.115f, .02f, 16, 6), {0.f, .045f, 0.f}, kZero, {1.07f, 1.f, .76f}),
+          PES(makeTorus(.115f, .022f, 16, 6), {0.f, .045f, 0.f}, kZero, {1.07f, 1.f, .76f}),
           P(makeBox(.07f, .09f, .05f), {-.14f, .02f, -.005f}),
-          P(makeBox(.07f, .09f, .05f), {.14f, .02f, -.005f})}),
+          P(makeBox(.07f, .09f, .05f), {.14f, .02f, -.005f}),
+          P(makeBox(.058f, .078f, .046f), {-.105f, -.005f, -.082f}),
+          P(makeBox(.062f, .018f, .050f), {-.105f, .034f, -.086f})}),
       leatherMat, torsoPiv);
 
   /* Buckle sits proud of the belt front (belt front surface z ~ -.089,
@@ -112,6 +115,21 @@ Figure buildFigure(int coatMat, int darkMat, int skinMat, int hairMat, int leath
           P(makeCylinder(.035f, .04f, .11f, 10), {.185f, -.06f, .12f}),
           P(makeCylinder(.015f, .015f, .03f, 8), {.185f, .005f, .12f})}),
       metalMat, packPiv);
+
+  /* Dark cloak/cape panel (dark cloth) from the shoulders down to mid-calf
+   * behind the torso, tapering slightly outward (.39 shoulder band -> .46
+   * hem) and draping back over the pack (+Z). Built from three closed thin
+   * slabs so it reads from any yaw with single-sided dark cloth: a shoulder
+   * yoke, an angled upper fall clearing the bedroll, and a gently flared
+   * lower fall. Every vertex stays at figure z >= +.04 (behind torso/hair/
+   * face, so no occlusion from a front-low camera) and figure y >= .40
+   * (well clear of the boots and ground). Shares torsoPiv: static with the
+   * coat. One part, darkMat. */
+  add("cloak", merged({
+          P(makeBox(.39f, .055f, .18f), {0.f, .43f, .13f}),
+          PE(makeBox(.38f, .24f, .026f), {0.f, .30f, .29f}, {-.55f, 0.f, 0.f}),
+          PE(makeBox(.46f, .78f, .024f), {0.f, -.19f, .37f}, {-.05f, 0.f, 0.f})}),
+      darkMat, torsoPiv);
 
   /* Head group shares pivot (0,1.50,0): skin (with a tiny nose wedge
    * proud of the face front), hair mass, coat hood cape.
@@ -149,6 +167,12 @@ Figure buildFigure(int coatMat, int darkMat, int skinMat, int hairMat, int leath
    * thin dark brow bar (.11x.014x.010 at 0, +.123, -.095) sits proud
    * of the forehead just above the eye zone (lower edge y +.116; at
    * y +.095 it would violate eye zone y +.07..+.115 |x|<.06).
+   * v12: three thin dark strand locks frame the cheeks/jaw — two long
+   * .018x.24x.022 cheek strands at x +/-0.079 (Rx +.06, Rz +/-0.08,
+   * front z ~-.081, y -.205..+.035, inner |x| >= .0604) and one short
+   * .016x.16x.018 right jaw wisp at (+.078, -.145, -.080) (Rx +.08,
+   * Rz -.09, inner |x| >= .0628). They stop below y +.07 so the eye
+   * zone is untouched, and stay outside |x| .058 in the lower face.
    * No hair is proud in the eye zone nor the central lower face
    * (y < +0.07, |x| < 0.058). Back panel unchanged. One part, head
    * pivot. */
@@ -170,6 +194,9 @@ Figure buildFigure(int coatMat, int darkMat, int skinMat, int hairMat, int leath
           PE(makeBox(.045f, .235f, .045f), {.086f, -.062f, -.044f}, {-.06f, 0.f, 0.f}),
           PES(makeSphere(.030f, 10, 8), {-.086f, -.215f, -.008f}, kZero, {.85f, 1.f, .9f}),
           PES(makeSphere(.030f, 10, 8), {.086f, -.215f, -.008f}, kZero, {.85f, 1.f, .9f}),
+          PE(makeBox(.018f, .240f, .022f), {-.079f, -.085f, -.070f}, {.06f, 0.f, .08f}),
+          PE(makeBox(.018f, .240f, .022f), {.079f, -.085f, -.070f}, {.06f, 0.f, -.08f}),
+          PE(makeBox(.016f, .160f, .018f), {.078f, -.145f, -.080f}, {.08f, 0.f, -.09f}),
           PE(makeBox(.15f, .10f, .045f), {0.f, .050f, .088f}, {.12f, 0.f, 0.f}),
           PE(makeBox(.15f, .095f, .042f), {.008f, -.045f, .098f}, {.20f, 0.f, .04f}),
           PE(makeBox(.15f, .09f, .04f), {-.006f, -.148f, .104f}, {.28f, 0.f, -.03f}),
@@ -192,22 +219,22 @@ Figure buildFigure(int coatMat, int darkMat, int skinMat, int hairMat, int leath
           PE(makeBox(.075f, .26f, .024f), {.032f, -.205f, -.112f}, {-.05f, 0.f, .02f})}),
       scarfMat, headPiv);
 
-  /* Scarf tail: three-segment tapered ribbon sweeping from the neck
-   * around the figure's RIGHT side (+X, since facing -Z) and down its
-   * front-right, so at hero courtyard yaw 2.85 the red streams LEFT
-   * and down on screen (v10's back-left tail read as a short right-
-   * pointing stub). Widths .09/.075/.055 kept; droop Rx and yaw Ry
-   * twists (.55/1.84, .80/2.49, 1.20/-3.00) bend smoothly around the
-   * shoulder (joint corner gaps ~0) and end at local tip
-   * (+.284,-.352,-.186): horiz .339, dy -.352. At yaw 2.85 that is
-   * screen (-.339,-.313), ~43deg down-left; at ridge yaw 1.06 it is
-   * screen (+.177,-.110), a down-right diagonal with world dy -.352
-   * (the two cameras see the horizontal sweep from opposite sides).
-   * `scarfSway` still adds Rx. */
+  /* Scarf tail: two ends of the wrapped scarf in one mesh, widths kept
+   * .09/.075/.055 and joint corner gaps <=.001. Box 0 is the short
+   * back-hanging end (+Z, Rx .71/Ry .53) so the ridge companion still
+   * shows red down the back; boxes 1-2 are the long streaming end
+   * sweeping around the figure's RIGHT side (+X, since facing -Z) and
+   * down its front-right, so at hero courtyard yaw 2.85 the red
+   * streams LEFT and down on screen (v10's back-left tip read as a
+   * short right-pointing stub). Tip local (+.219,-.354,-.215):
+   * horiz .307, dy -.354; screen (-.296,-.344) ~49deg down-left at
+   * yaw 2.85 and (+.106,-.112) ~43deg down-right at ridge yaw 1.06
+   * (best vertical compromise across the two ~80deg-apart camera
+   * baselines). `scarfSway` still adds Rx. */
   f.scarfTail = add("scarfTail", merged({
-                      PE(makeBox(.09f, .02f, .2829f), {.146f, -.0707f, .0659f}, {.4238f, 1.0121f, 0.f}),
-                      PE(makeBox(.075f, .02f, .1359f), {.2415f, -.1658f, .1136f}, {.7885f, 2.4627f, 0.f}),
-                      PE(makeBox(.055f, .02f, .2574f), {.2834f, -.2858f, -.0541f}, {.5209f, 3.0782f, 0.f})}),
+                      PE(makeBox(.09f, .02f, .211f), {.0811f, -.0897f, .0828f}, {.7078f, .5308f, 0.f}),
+                      PE(makeBox(.075f, .02f, .2525f), {.175f, -.0918f, -.0562f}, {.7455f, 2.4503f, 0.f}),
+                      PE(makeBox(.055f, .02f, .1815f), {.224f, -.2717f, -.178f}, {1.1438f, -3.0008f, 0.f})}),
                     scarfMat, {-.10f, 1.465f, .10f});
 
   /* Arms: slim coat sleeves + small shoulder pads; elbow group adds
@@ -264,7 +291,11 @@ Figure buildFigure(int coatMat, int darkMat, int skinMat, int hairMat, int leath
         P(makeBox(.078f, .055f, .235f), {0.f, -.4225f, -.045f}),
         PES(makeSphere(.038f, 10, 8), {0.f, -.43f, -.135f}, kZero, {.98f, .62f, 1.f}),
         P(makeBox(.082f, .025f, .20f), {0.f, -.4475f, -.06f}),
-        P(makeBox(.07f, .045f, .055f), {0.f, -.4375f, .058f})});
+        P(makeBox(.07f, .045f, .055f), {0.f, -.4375f, .058f}),
+        /* dark-leather boot cuff: flared torus ring just below the knee
+         * plus a short front strap tab to break up the straight shaft */
+        P(makeTorus(.054f, .012f, 14, 6), {0.f, -.048f, 0.f}),
+        P(makeBox(.022f, .042f, .012f), {0.f, -.066f, -.054f})});
   };
   f.legL = add("legL", legMesh(), darkMat, legLP);
   f.legR = add("legR", legMesh(), darkMat, legRP);
