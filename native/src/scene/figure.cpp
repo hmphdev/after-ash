@@ -649,22 +649,25 @@ Figure buildFigure(int coatMat, int darkMat, int skinMat, int hairMat, int leath
       PE(makeBox(.038f, .016f, .012f), {-.028f, -.076f, -.092f}, {.10f, -.08f, -.06f})}),
       scarfMat, headPiv);
 
-  /* 13. Two thin tapered wind-streaming red ribbons (scarfMat), ~40% slimmer
-   * than v17 and pointed at the tips, flying LEFT (figure +X -> screen left
-   * at courtyard yaw 2.85). Upper tail nearly horizontal (.415m reach),
-   * lower tail forks down to dy = -.326; roots sit inside scarfWrap. */
+  /* 13. Two thin tapered wind-streaming red ribbons (scarfMat), ~45-50%
+   * slimmer than v20 and pointed at the tips, flying LEFT (figure +X ->
+   * screen left at courtyard yaw 2.85). The upper tail streams nearly
+   * horizontally with a gentle S-wave to .415m reach; the lower tail drops
+   * away from a lower root with a varied wavy droop to dy = -.328. Both
+   * roots sit inside scarfWrap while a wide dark gap separates the tails. */
   const Vec3 scarfPiv{0.075f, 1.462f, -0.025f};
   f.scarfTail = add("scarfTail", merged({
-      makeRibbon({{.000f, -.020f, .000f, .031f, .008f, 1},
-                  {.115f, -.036f, -.035f, .029f, .008f, 1},
-                  {.255f, -.044f, -.075f, .025f, .006f, 1},
-                  {.385f, -.058f, -.100f, .014f, .004f, 1},
-                  {.415f, -.062f, -.108f, .003f, .0025f, 1}}),
-      makeRibbon({{.010f, -.036f, .005f, .029f, .008f, 1},
-                  {.105f, -.105f, -.035f, .027f, .008f, 1},
-                  {.225f, -.205f, -.080f, .023f, .006f, 1},
-                  {.335f, -.310f, -.115f, .012f, .004f, 1},
-                  {.360f, -.326f, -.125f, .003f, .0025f, 1}})}),
+      makeRibbon({{.000f, -.008f,  .000f, .017f, .005f, 1},
+                  {.105f, -.032f, -.028f, .016f, .005f, 1},
+                  {.225f, -.024f, -.062f, .013f, .004f, 1},
+                  {.330f, -.042f, -.090f, .009f, .003f, 1},
+                  {.415f, -.060f, -.108f, .0015f, .0015f, 1}}),
+      makeRibbon({{.008f, -.060f,  .006f, .016f, .005f, 1},
+                  {.105f, -.112f, -.028f, .015f, .005f, 1},
+                  {.205f, -.192f, -.064f, .012f, .004f, 1},
+                  {.285f, -.242f, -.096f, .009f, .003f, 1},
+                  {.330f, -.306f, -.116f, .005f, .0025f, 1},
+                  {.360f, -.328f, -.125f, .0015f, .0015f, 1}})}),
       scarfMat, scarfPiv);
 
   /* 14. Arms: tapered dark charcoal upper sleeves + coatMat forearm
