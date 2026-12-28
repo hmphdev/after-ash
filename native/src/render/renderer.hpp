@@ -127,6 +127,18 @@ struct Renderer {
   /* v17 opt-in procedural aurora borealis (post/sky stage, zero new geometry):
      0 = off (bit-identical to v16); coordinator sets ~0.5..1.0 for night sky. */
   float auroraStrength = 0.f;
+  /* v18 cheap god rays: half-res screen-space radial light shafts in drawPost.
+     0 = off (bit-identical to v17); coordinator sets ~0.45 (ridge lamp) ..
+     0.8 (courtyard fire) and projects the light position to screen UV. */
+  float godRayStrength = 0.f;
+  float godRayScreenU = 0.5f, godRayScreenV = 0.7f; /* GL UV: (0,0)=bottom-left */
+  Vec3 godRayTint{1.0f, 0.62f, 0.30f};              /* warm courtyard fire */
+  unsigned progGodOcc = 0, progGodBlur = 0;
+  unsigned godOccTex = 0, godOccFBO = 0;
+  unsigned godBlurTex = 0, godBlurFBO = 0;
+  int godW = 0, godH = 0;
+  bool godRaysReady = false;
+  bool godRaysDisabled = false; /* FBO/program unavailable: never retry */
   unsigned postTex = 0;
   unsigned postVao = 0;
   int postTexW = 0, postTexH = 0;
@@ -159,6 +171,12 @@ struct Renderer {
   /* Publish procedural aurora strength (0=off, ~0.5..1.0 = subtle night sky).
      No GL calls; read by drawPost() when uploading uAurora. */
   void setAurora(float strength);
+  /* Publish v18 god-ray strength (0=off, ~0.45..0.9), projected light-source
+     screen UV (default 0.5,0.7) and additive shaft tint (default warm fire
+     {1.0,0.62,0.30}; ridge lamp may use {1.0,0.82,0.55}). No GL calls. */
+  void setGodRays(float strength);
+  void setGodRayScreenPos(float u, float v);
+  void setGodRayTint(const Vec3& tint);
   void clear(const Vec3& color, float exposure = 1.25f) const;
   void beginFrame(const Mat4& viewProj, const Lights& lights);
   /* --- PCF shadow pass (moon directional light) --- */
@@ -191,9 +209,17 @@ struct Renderer {
      + neutral shadow pedestal + blue-cast neutralization + split-tone warm
      highlights (with strictly gated warm highlight boost) / navy shadows.
       When auroraStrength>0 (setAurora), adds a subtle procedural green/teal
-      sky curtain with violet upper fringe gated to lum<0.18 pixels first. */
+      sky curtain with violet upper fringe gated to lum<0.18 pixels first.
+      When godRayStrength>0 (setGodRays) and both half-res ray programs and
+      FBOs are complete, two cheap fullscreen passes build occlusion and
+      14-tap radial shafts from godRayScreenU/V and drawPost adds them with
+      godRayTint, gated to lum<0.45 (no extra geometry or depth prepass). */
   void drawPost(float time, float vignette = 0.30f, float grain = 0.045f,
                 float bloom = 0.30f, float stipple = 0.020f);
+  /* Internal helper called by drawPost after postTex has received the
+     full-res scene copy: builds the half-res occlusion and radial-blur
+     targets, restoring the caller's FBO and viewport. */
+  void drawGodRays(int W, int H);
   /* Billboarded sprite: center + sizeXZ world units, yaw-locked to camera. */
   void drawSprite(const GpuMesh& quad, const Vec3& center, float sizeX, float sizeY,
                   const Vec3& tint, float opacity, unsigned tex);
