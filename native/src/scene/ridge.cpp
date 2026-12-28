@@ -50,7 +50,10 @@ RidgeFrame ridgeFrame(float x, float z) {
    octaveSeed) with smooth (cubic) interpolation. latticeHash draws
    nothing from Rng; the grid is seeded by the caller's rng draws. */
 uint32_t latticeHash(int ix, int iz, uint32_t seed) {
-  uint32_t h = seed ^ (uint32_t)(ix * 374761393) ^ (uint32_t)(iz * 668265263);
+  /* Unsigned products: (uint32_t)ix * C wraps mod 2^32 identically to the
+     historical signed-wrap result, but without signed-overflow UB (which
+     let GCC -O2 elide loop bounds in callers such as hash01). */
+  uint32_t h = seed ^ ((uint32_t)ix * 374761393u) ^ ((uint32_t)iz * 668265263u);
   h = (h ^ (h >> 13)) * 1274126177u;
   h ^= h >> 16;
   return h;
@@ -160,6 +163,118 @@ void addItem(Environment& env, Mesh mesh, const Vec3& pos, const Vec3& euler,
   item.materialId = materialId;
   item.castShadow = castShadow;
   env.items.push_back(std::move(item));
+}
+
+/* ---- v12 deterministic edge shapes (no Rng draws anywhere here) ----
+   Cornice: s-coordinate sine roughening (0.04..0.06 m, tapered to 0 at
+   the inner edge s = -0.20 so the lip never sinks into the slope) plus
+   along-t outer-lip undulation (0.25 m peak amplitude, within 0.12..0.28)
+   and a squared-sine scalloped droop (up to 0.16 m, within 0.12..0.25). */
+float corniceRoughS(float s, float along) {
+  const float w = smoothstep01((s + 0.20f) / 0.30f);
+  return w * 0.06f * std::sin(s * (2.f * kPi / 1.4f) +
+                              along * (2.f * kPi / 7.0f) + 0.3f);
+}
+float corniceLipDelta(float along) {
+  const float und = 0.18f * std::sin(along * (2.f * kPi / 3.5f) + 0.7f) +
+                    0.07f * std::sin(along * (2.f * kPi / 1.6f) + 2.1f);
+  const float sc = 0.5f + 0.5f * std::sin(along * (2.f * kPi / 2.6f) + 1.3f);
+  return und - 0.16f * sc * sc;
+}
+float corniceDelta(float s, float along) {
+  return corniceRoughS(s, along) +
+         smoothstep01((s - 0.15f) / 0.40f) * corniceLipDelta(along);
+}
+
+/* v12 fractured ice shelf: outer edge tapers from s = 1.90 near the
+   camera-facing mid-crest (t <= 0.35, where the elevated camera sees the
+   broad teal ice cliff below the lip) back to s = 1.30 toward the far NW
+   end (t >= 0.75), matching the [0.25, 1.30] near-crest patch band.
+   In the cornice overlap (s <= 0.55) the shelf stays 0.60..0.68 m above
+   crestH (and >= 0.20 m above the actual undulating cornice lip); past
+   the lip it steps down to 0.25 m at the outer edge, so upward-
+   facing facets catch moonlight and iceSheen over the drop. */
+float shelfOuterS(float t) {
+  return 1.95f - 0.65f * smoothstep01((t - 0.35f) / 0.40f);
+}
+float shelfLift(float s, float s1) {
+  if (s <= 0.55f)
+    return 0.680f - 0.080f * clampf((s - 0.25f) / 0.30f, 0.f, 1.f);
+  return 0.600f - 0.350f * clampf((s - 0.55f) / (s1 - 0.55f), 0.f, 1.f);
+}
+float shelfJag(float along, float s) {
+  const float w = smoothstep01((s - 0.55f) / 0.35f);
+  return 0.03f * std::sin(along * (2.f * kPi / 1.3f) + s * 3.1f) +
+         w * (0.11f * std::sin(along * (2.f * kPi / 3.1f) + 1.2f) +
+              0.06f * std::sin(along * (2.f * kPi / 1.7f) + s * 2.4f));
+}
+float shelfHeight(float crest, float s, float s1, float along, float lipY) {
+  const float h = crest + shelfLift(s, s1) + shelfJag(along, s);
+  return (s <= 0.55f) ? std::max(h, lipY + 0.20f) : h;
+}
+float hash01(int i, int k) {
+  return (float)(latticeHash(i, k, 0x51a2c3d4u) & 0xFFFFu) / 65535.f;
+}
+
+/* Flat-shaded triangle appended to a Mesh; `upOnly` forces +Y winding
+   (used for the fractured shelf facets), otherwise `outwardRef` orients
+   the normal away from a shard's centroid. */
+void appendFlatTri(Mesh& m, const Vec3& a0, Vec3 b, Vec3 c,
+                   const Vec3& outwardRef, bool upOnly) {
+  Vec3 a = a0;
+  Vec3 n = (b - a).cross(c - a);
+  const float l = n.length();
+  if (l < 1e-8f) return;
+  n = n / l;
+  if (upOnly) {
+    if (n.y <= 0.f) { std::swap(b, c); n = -n; }
+  } else {
+    const Vec3 mid = (a + b + c) * (1.f / 3.f);
+    if (n.dot(mid - outwardRef) < 0.f) { std::swap(b, c); n = -n; }
+  }
+  const uint32_t base = (uint32_t)m.pos.size();
+  m.pos.push_back(a); m.pos.push_back(b); m.pos.push_back(c);
+  m.nrm.push_back(n); m.nrm.push_back(n); m.nrm.push_back(n);
+  m.uv.push_back({0.f, 0.f}); m.uv.push_back({1.f, 0.f}); m.uv.push_back({0.5f, 1.f});
+  m.idx.push_back(base); m.idx.push_back(base + 1u); m.idx.push_back(base + 2u);
+}
+
+/* A single faceted ice shard: buried base quad, tapered shoulder quad,
+   and a two-point apex ridge. `lean` tips the shard toward +v (downslope
+   s > 0), `skew` tilts it along the crest (u). All faces are flat-shaded
+   with outward normals so iceSheen's fresnel varies facet to facet. */
+void appendShard(Mesh& m, const Vec3& base, const Vec3& uDir, const Vec3& vDir,
+                 float w, float d, float h, float lean, float skew) {
+  const Vec3 up = (Vec3{0.f, 1.f, 0.f} + vDir * lean + uDir * skew).normalized();
+  const Vec3 uu = (uDir - up * uDir.dot(up)).normalized();
+  const Vec3 vv = (vDir - up * vDir.dot(up)).normalized();
+  const Vec3 centre = base + up * (h * 0.45f);
+  const Vec3 sunk = base - Vec3{0.f, 0.06f, 0.f};
+  Vec3 b[4], q[4];
+  b[0] = sunk - uu * (w * 0.5f) - vv * (d * 0.5f);
+  b[1] = sunk + uu * (w * 0.5f) - vv * (d * 0.5f);
+  b[2] = sunk + uu * (w * 0.5f) + vv * (d * 0.5f);
+  b[3] = sunk - uu * (w * 0.5f) + vv * (d * 0.5f);
+  const Vec3 qC = base + up * (h * 0.62f);
+  q[0] = qC - uu * (w * 0.34f) - vv * (d * 0.30f);
+  q[1] = qC + uu * (w * 0.34f) - vv * (d * 0.30f);
+  q[2] = qC + uu * (w * 0.34f) + vv * (d * 0.30f);
+  q[3] = qC - uu * (w * 0.34f) + vv * (d * 0.30f);
+  const Vec3 tC = base + up * h;
+  const Vec3 t[2] = {tC - uu * (w * 0.08f), tC + uu * (w * 0.08f)};
+  for (int i = 0; i < 4; ++i) {
+    const int j = (i + 1) & 3;
+    appendFlatTri(m, b[i], b[j], q[j], centre, false);
+    appendFlatTri(m, b[i], q[j], q[i], centre, false);
+  }
+  appendFlatTri(m, q[0], q[1], t[1], centre, false);
+  appendFlatTri(m, q[0], t[1], t[0], centre, false);
+  appendFlatTri(m, q[1], q[2], t[1], centre, false);
+  appendFlatTri(m, q[2], q[3], t[0], centre, false);
+  appendFlatTri(m, q[2], t[0], t[1], centre, false);
+  appendFlatTri(m, q[3], q[0], t[0], centre, false);
+  appendFlatTri(m, b[0], b[1], b[2], centre, false);
+  appendFlatTri(m, b[0], b[2], b[3], centre, false);
 }
 
 } /* namespace */
@@ -284,7 +399,10 @@ Environment buildRidge(Rng& rng) {
         Vec3 n{-(hx1 - hx0) / (2.f * eps), 1.f, -(hz1 - hz0) / (2.f * eps)};
         const float l = n.length();
         n = l > 1e-9f ? n / l : Vec3{0.f, 1.f, 0.f};
-        lip.pos.push_back({px + n.x * kOff, h0 + n.y * kOff, pz + n.z * kOff});
+        /* v12: deterministic s-sine roughness + along-t outer-lip
+           undulation/droop; zero at the inner edge, Ny stays > 0. */
+        const float d = corniceDelta(s, along);
+        lip.pos.push_back({px + n.x * kOff, h0 + n.y * kOff + d, pz + n.z * kOff});
         lip.nrm.push_back(n);
         lip.uv.push_back({px / 3.f, pz / 3.f});
       }
@@ -471,6 +589,112 @@ Environment buildRidge(Rng& rng) {
     }
   }
 
+  /* ---- v12: fractured ice shelf + crest teeth + overhang chunks ----
+     ONE new mat-23 DrawItem (items 11 -> 12); zero Rng draws, so the
+     entire noise/rock/spire/collider stream and all seating heights are
+     invariant. All geometry sits at s >= 0.20 (well past the sealed
+     |s| <= 1 walking band's figure positions at s = -0.17 / -0.28), so
+     it never occludes hero or companion (depth-tested behind them).
+       (a) fractured shelf: s in [0.25, 1.30] with a tapered outer wing
+           to s = 1.95 near t <= 0.35, flat upward-facing facets
+           (Ny > 0) lifted >= 0.20 m above the undulating cornice lip and
+           >= 0.15 m above the ice strip; moonlit teal facets overhang
+           the drop into frame-right / lower-right.
+       (b) 16 faceted ice teeth along the crest lip (s 0.20..0.65,
+           h 0.35..1.10, w 0.18..0.45), leaning toward +s so their tips
+           silhouette against the dark navy void.
+       (c) 4 small overhang ice chunks with irregular angles near the
+           lip (mat 23). */
+  {
+    Mesh extra;
+    const Vec3 uDir{kDirU.x, 0.f, kDirU.y};
+    const Vec3 vDir{kDirV.x, 0.f, kDirV.y};
+    constexpr float kShelfS0 = 0.25f;
+    const auto crestAt = [&](float along) {
+      return lerpf(0.8f, 2.6f, clampf(along / kSegLen, 0.f, 1.f));
+    };
+    const auto lipYAt = [&](float s, float along) {
+      return crestAt(along) + 0.045f + corniceDelta(s, along);
+    };
+    const auto shelfYAt = [&](float s, float t, float along) {
+      return shelfHeight(crestAt(along), s, shelfOuterS(t), along, lipYAt(s, along));
+    };
+    /* (a) fractured ice shelf */
+    {
+      constexpr int kNS = 9;    /* s .25 .. shelfOuterS(t) */
+      constexpr int kNT = 57;   /* t rows along the crest */
+      Mesh shelf;
+      shelf.pos.reserve((size_t)(kNT - 1) * (kNS - 1) * 6);
+      shelf.nrm.reserve((size_t)(kNT - 1) * (kNS - 1) * 6);
+      shelf.uv.reserve((size_t)(kNT - 1) * (kNS - 1) * 6);
+      shelf.idx.reserve((size_t)(kNT - 1) * (kNS - 1) * 6);
+      const auto corner = [&](int it, int is) -> Vec3 {
+        const float t = 0.050f + 0.900f * (float)it / (float)(kNT - 1);
+        const float along = t * kSegLen;
+        const float s = kShelfS0 + (shelfOuterS(t) - kShelfS0) * (float)is / (float)(kNS - 1);
+        const float px = kAx + kDirU.x * along + kDirV.x * s;
+        const float pz = kAz + kDirU.y * along + kDirV.y * s;
+        return {px, shelfYAt(s, t, along), pz};
+      };
+      for (int it = 0; it < kNT - 1; ++it) {
+        for (int is = 0; is < kNS - 1; ++is) {
+          const Vec3 a = corner(it, is), b = corner(it, is + 1);
+          const Vec3 c = corner(it + 1, is), d = corner(it + 1, is + 1);
+          appendFlatTri(shelf, a, c, b, Vec3{0.f, 0.f, 0.f}, true);
+          appendFlatTri(shelf, b, c, d, Vec3{0.f, 0.f, 0.f}, true);
+        }
+      }
+      appendMesh(extra, shelf);
+    }
+
+    /* (b) jagged ice teeth along the crest lip: 16 faceted shards */
+    {
+      Mesh teeth;
+      constexpr int kTeeth = 16;
+      for (int i = 0; i < kTeeth; ++i) {
+        const float r0 = hash01(i, 3), r1 = hash01(i, 11), r2 = hash01(i, 19);
+        const float r3 = hash01(i, 29), r4 = hash01(i, 37), r5 = hash01(i, 43);
+        const float t = 0.14f + 0.76f * ((float)i + 0.5f) / (float)kTeeth +
+                        (r0 - 0.5f) * 0.014f;
+        const float along = t * kSegLen;
+        const float s = 0.20f + 0.44f * r1;             /* 0.20 .. 0.64 */
+        const float px = kAx + kDirU.x * along + kDirV.x * s;
+        const float pz = kAz + kDirU.y * along + kDirV.y * s;
+        const float hgt = 0.35f + 0.75f * r2;           /* 0.35 .. 1.10 m */
+        const float w = 0.18f + 0.27f * r3;             /* 0.18 .. 0.45 m */
+        const float d = 0.16f + 0.14f * r4;
+        const float lean = 0.12f + 0.18f * r5;          /* downslope (+s) */
+        const float skew = (hash01(i, 53) - 0.5f) * 0.26f;
+        /* Near shards sit on the snow lip; outer shards rise from the
+           fractured ice shelf so every tip clears the shelf silhouette. */
+        const float baseY = (s <= 0.30f) ? lipYAt(s, along) : shelfYAt(s, t, along);
+        appendShard(teeth, {px, baseY, pz}, uDir, vDir, w, d, hgt, lean, skew);
+      }
+      appendMesh(extra, teeth);
+    }
+
+    /* (c) 4 small overhang chunks with irregular angles along the lip */
+    {
+      Mesh chunks;
+      const float ct[4] = {0.24f, 0.43f, 0.63f, 0.80f};
+      const float cs[4] = {0.54f, 0.68f, 0.62f, 0.84f};
+      for (int i = 0; i < 4; ++i) {
+        const float along = ct[i] * kSegLen;
+        const float s = cs[i];
+        const float px = kAx + kDirU.x * along + kDirV.x * s;
+        const float pz = kAz + kDirU.y * along + kDirV.y * s;
+        const float r0 = hash01(i + 100, 7), r1 = hash01(i + 100, 17);
+        const float baseY = shelfYAt(s, ct[i], along) - 0.08f;
+        appendShard(chunks, {px, baseY, pz}, uDir, vDir,
+                    0.28f + 0.20f * r0, 0.22f + 0.14f * r1,
+                    0.24f + 0.22f * r1, 0.35f + 0.30f * r0,
+                    (r0 - 0.5f) * 0.60f);
+      }
+      appendMesh(extra, chunks);
+    }
+    addItem(env, std::move(extra), {0.f, 0.f, 0.f}, {0.f, 0.f, 0.f},
+            {1.f, 1.f, 1.f}, kMatIce, false);
+  }
   return env;
 }
 
