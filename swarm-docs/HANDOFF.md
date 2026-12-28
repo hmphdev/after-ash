@@ -1,15 +1,18 @@
-# After Ash — HANDOFF (Dec 28, ~17:45, v24 checkpoint pushed)
+# After Ash — HANDOFF (Dec 28, ~18:55, v25 checkpoint pushed)
 
 ## TL;DR — where things stand
-- **Master HEAD `dff7366` = v24 checkpoint**, clean tree, pushed to
-  `https://github.com/hmphdev/after-ash` (`0f89710..dff7366`). `make -j4` builds clean
-  (562,432 B, 17.33 s; only pre-existing `image.hpp` indentation warnings).
-- **v24 shots / numeric + visual score** committed (`swarm-docs/v24-score.md`), JPGs in
-  `swarm-docs/refs/` and `/sdcard/After-Ash/`; determinism MD5 `976096cc5120a12454dd2ebb586f8c94`.
-- **Round 25 is IN FLIGHT** (3 disjoint branches off `dff7366`):
-  `w12-world` (kill electric-blue arch hotspot, smaller snow dashes, broader lamp beam),
-  `w12-ridge` (replace checkerboard snow tiles with connected wind-swept drifts + rock midtones),
-  `w12-geometry` (p4 flagstone crevices, banner top sag, slimmer heroine brows).
+- **Master HEAD `4827042` = v25 checkpoint**, clean tree, pushed to
+  `https://github.com/hmphdev/after-ash` (`dff7366..4827042`). `make -j4` builds clean
+  (562,504 B, 19.94 s; only pre-existing `image.hpp` indentation warnings).
+- **v25 shots / numeric + visual score** committed (`swarm-docs/v25-score.md`), JPGs
+  (`v25_court.jpg`, `v25_ridge_t2.jpg`, `ridge_lamp_walk25.jpg`, `v25_hero_close.jpg`) in
+  `swarm-docs/refs/` and `/sdcard/After-Ash/`; determinism MD5
+  `5e5c5908732d1a0b66fbf777c925cf6a`.
+- **Round 26 is IN FLIGHT** (4 disjoint branches off `4827042`):
+  `w12-geometry` (separate the 3 banners, cloth RGB toward 152/119/88),
+  `w12-world` (neutral slate stone, ruin depth, fire warm up-light on verticals),
+  `w12-ridge` (smooth sawtooth drift edges, lift black crevices, richer ice facets),
+  `w12-render` (ridge snow/dash highlight rolloff, stone cavity/face depth shading).
 - **Blender CI studio** `https://github.com/hmphdev/after-ash-studio` (public, `hmphdev`) is
   live on CC BY 4.0 Onizaki female base; latest run `52340043676` (49 s) closed ALL skin
   poke-through, added notched lapels/bandolier/zipper/fold ridges, tapered boots, layered scarf.
@@ -18,7 +21,7 @@
 ## Critical paths
 | Thing | Path |
 |---|---|
-| Main project | `/root/After-Ash` (git repo, master `dff7366`, pushed) |
+| Main project | `/root/After-Ash` (git repo, master `4827042`, pushed) |
 | Engine | `/root/After-Ash/native` (`make -j4`, incremental ~17–36 s) |
 | Docs / coordination | `/root/After-Ash/swarm-docs/` (`README.md`, `CANON.md`, `HANDOFF.md`) |
 | Refs | `/root/After-Ash/swarm-docs/refs/` (`ref1–3.jpg`, `p1–p11.jpg`, `v10–v24*.jpg`) |
@@ -29,24 +32,22 @@
 | Author's prior project | `/root/ashfall-native` (reusable CC BY 4.0 anime base + wardrobe) |
 
 ## Exact git state
-- v24 checkpoint `dff7366` merges `w12-geometry` `ed38b0a`, `w12-ridge` `120b907`,
-  `w12-world` `bbf940c` via 3 `--no-ff` merges (`c9d2d00`, `1fc1880`, `b1ec1a4`).
-- Round-25 branches (off `dff7366`, do not merge until their reports land):
-  `w12-world`, `w12-ridge`, `w12-geometry`.
+- v25 checkpoint `4827042` merges `w12-geometry` `8cdf299`, `w12-ridge` `8ab00c2`,
+  `w12-world` `949a582` into `ea491da` (after v24 `dff7366`), zero conflicts.
+- Round-26 branches (off `4827042`, do not merge until their reports land):
+  `w12-world`, `w12-ridge`, `w12-render`, `w12-geometry`.
 - Studio repo `/tmp/opencode/after-ash-studio`: clean at `ac7e2ac`, CI output from run
-  `52340043676` downloaded to `/tmp/opencode/after-ash-studio-out5/` (only repo subdir there;
-  final JPGs/GLB live in `/sdcard/After-Ash/`).
+  `52340043676`; final JPGs/GLB also in `/sdcard/After-Ash/`.
 
-## FIRST NEXT STEP when round 25 lands
-1. Collect the 3 reports (`swarm-docs/w25-*.md`), merge disjoint branches into master with
+## FIRST NEXT STEP when round 26 lands
+1. Collect the 4 reports (`swarm-docs/w26-*.md`), merge disjoint branches into master with
    `git merge --no-ff`, `cd /root/After-Ash/native && make -j4`.
-2. Shoot `v25_court_t6.png 6`, `AA_SCENE=ridge ... v25_ridge_t2.png 2`, lamp walk script
+2. Shoot `v26_court_t6.png 6`, `AA_SCENE=ridge ... v26_ridge_t2.png 2`, lamp walk script
    (`lamp on / wait 1 / walk -0.874 -0.486 3 / snap ...`), hero close (`wait 6; snap`),
-   determinism twin. Convert to JPG (`ffmpeg -v error -vf scale=768:-1 -q:v 3`), copy to
+   determinism twin. Convert JPG (`ffmpeg -v error -vf scale=768:-1 -q:v 3`), copy to
    `swarm-docs/refs/` + `/sdcard/After-Ash/`.
-3. Score with `swarm-docs/v24-score.md` formulas (`/tmp/opencode/v24_score.py` adapts cleanly),
-   write `swarm-docs/v25-score.md`, **view every frame with `read`**, commit v25 checkpoint,
-   dispatch round 26 from remaining gaps.
+3. Score with `v25-score.md` formulas (`/tmp/opencode/v25_score.py` adapts cleanly), write
+   `swarm-docs/v26-score.md`, **view every frame with `read`**, commit checkpoint, push, dispatch next.
 
 ## What each recent round achieved
 - **v21** (`21bbba7`): thin twin scarf ribbons; 2.6× cream banner coverage; ground-only warm
@@ -59,12 +60,17 @@
   ridge ice5 RGB 42.5/65.4/80.6, lamp p99 234.4 but clipped CC 206.
 - **v24** (`dff7366`): court B/R **1.34→1.07** (ref1 1.09), upper-sky median L 42.4→29.1,
   warm pool 8.92% / radEq **97.1** (ref1 97.3), banner cloth 10.51% RGB 168/127/90,
-  face eyes readable (eyeWhite 216→313, eyeIris 335→470, catchlight 13→17), ridge p90
-  **192→119.6** (p5 127.1) / snow **14.56→1.40%** (p5 4.44%), lamp clip CC **206→69px**
-  and cone R/B **1.206**. New artifacts spotted visually: electric-blue arch spotlight blob
-  and ridge black/white checkerboard snow tiles (both assigned to round 25).
+  eyes readable (eyeWhite 216→313, eyeIris 335→470, catchlight 13→17), ridge p90
+  **192→119.6** / snow **14.56→1.40%**, lamp clip CC **206→69px**, cone R/B **1.206**.
+- **v25** (`4827042`): electric-blue arch hotspot **7566→0 px** (max B/R among B>120 px
+  17.86→1.97), court global B/R 1.120, archFog B/R 1.222, warm pool 9.78% / radEq **101.6**,
+  banners +18% wider with catenary sag, smaller snow dashes, ridge connected wind-swept snow
+  drifts (snow 3.43% p5 4.44%, TR L 75.0 p5 80.8, TR blue-grey rock 7.49%), ridge rock tint
+  `{0.90,1.00,1.15}`, broader lamp cone (b170 **9.92%** p5 12.34%, p99 235.9, R/B 1.208),
+  lamp streak@12 5.61, brows slimmer/angled, eyeWhite 302 / eyeIris 458 / catchlight 16,
+  mat24 crevice slivers 38, colliders 32 unchanged, determinism MD5 `5e5c5908...`.
 
-## Numeric targets & v24 gaps (`swarm-docs/v24-score.md`, `NEW-REFS-NUMERIC.md`)
+## Numeric targets & v25 gaps (`swarm-docs/v25-score.md`, `NEW-REFS-NUMERIC.md`)
 - **ref1 court**: L 43.9, p10 15.1, %<12 5.46, B/R 1.09, warm 10.34%, cold 35.02%,
   warm pool radEq 97.3 / 8.96% / centroid (0.463,0.757), archFog RGB 40/46/55 L 45.3 B/R 1.39,
   upper-sky median L 25.5.
@@ -75,12 +81,14 @@
   strictTeal 13.58%, snow 4.44%, p90 127.1, TR L 80.8, lower band L 37.2 snow 0%;
   abyss lower band L 34–38 snow <1–3%; lamp p99 235–240, cone b170 12.34% (p5) / 37.51%
   (p6), cone R/B 1.08–1.24, clipped CC <20 px; streaks@12 ≥4.3 (p5) / 6.51 (p7), ≤7.5.
-- **v24 top 5 gaps**: (1) lamp burst too narrow/dim (cone b170 4.27% vs 12.34/37.51, p99
-  200.5) + oversized snow dashes (lamp streak@12 8.29, dash crossing fire); (2) ridge
-  checkerboard snow / under-snowed wall (snow 1.40%, TR L 61.6); (3) blue arch hotspot from
-  local `-Z` mist spot + banner fire up-light centroid low (0.882 vs 0.751); (4) archFog
-  L 60.1 vs ref1 45.3, heroBody L 81.0 / B/R 0.91 vs p3 63.1 / 1.32; (5) banner drape
-  still reads as vertical strips (10.51% vs 14.80%).
+- **v25 top gaps**: (1) 3 banners overlap into one wide strip-like sheet, cloth too bright/
+  orange (RGB ~175/135/98 vs p2 152/119/88), fire up-light centroid still low y=0.885 vs
+  p2 0.751; (2) ruins read as saturated blue flat-lit blocks, archFog L ~60 vs ref1 45.3,
+  stone_arch L high / dark25 low; (3) ridge drifts have 1-cell sawtooth boundaries + near-black
+  crevices, `ice5` strictTeal ~21% (p5 13.6%) and faceted ice cliff dark/low contrast vs p7;
+  (4) ridge bright clipping 0.201% / 73 px vs p5 0.001% / 2 px (blizzard dashes + snow facets)
+  and one dash grazes the brazier in `v25_hero_close.jpg`; (5) lamp burst still short of p6's
+  sweeping volumetric cone (cone b170 9.92% vs p5 12.34% / p6 37.51%).
 
 ## Canon & design constraints (DO NOT violate)
 - **Not post-apocalyptic, not turn-based GM, not snow-climbing, not fixed dioramas.** Snow is
@@ -145,4 +153,4 @@
 ## Key docs to read first
 `swarm-docs/HANDOFF.md` (this file), `swarm-docs/README.md`, `swarm-docs/CANON.md`,
 `swarm-docs/ASSET-REUSE.md`, `swarm-docs/NEW-REFS-INDEX.md`, `swarm-docs/NEW-REFS-NUMERIC.md`,
-`swarm-docs/v24-score.md`, `swarm-docs/w25-*.md`, `swarm-docs/LOOKDEV-WHY-REFS-WORK.md`.
+`swarm-docs/v25-score.md`, `swarm-docs/w26-*.md`, `swarm-docs/LOOKDEV-WHY-REFS-WORK.md`.
