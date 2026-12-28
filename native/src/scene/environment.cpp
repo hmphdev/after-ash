@@ -1261,15 +1261,16 @@ Environment buildEnvironment(Rng& rng) {
      albedo/normal/roughness + snowSparkle); both cast real moon + fire shadows.
      Grounded on groundHeight (sunk .10m so flared roots and the lowest
      snow loads meet the relief with no floating min-vertex gap),
-     placed on the courtyard background/perimeter near the arch piers and
-     behind the left arch for an atmospheric depth plane — clear of the hero,
-     the fire pool and the arch openings' centre line. No new colliders. */
+     placed near the left/right arch flanks plus a far-left backdrop for an
+     atmospheric depth plane, crowns fully inside the 768x432 landscape frame,
+     clear of the hero, the fire pool and the arch openings' centre line.
+     No new colliders. */
   {
     struct Tree { float x, z, h; int barkMat; };
     const Tree trees[3] = {
-        {-8.2f, -5.8f, 3.9f, kMatWood},      /* left perimeter, behind arch pier */
-        { 7.2f, -5.8f, 4.1f, kMatWoodDark},  /* right perimeter, near arch pier */
-        {-6.6f, -9.4f, 4.5f, kMatWoodDark},  /* far left backdrop, behind arch */
+        {-5.4f, -5.8f, 3.7f, kMatWood},      /* left arch flank, pulled into frame */
+        { 5.4f, -5.8f, 3.8f, kMatWoodDark},  /* right arch flank, pulled into frame */
+        {-6.6f, -9.4f, 4.0f, kMatWoodDark},  /* far left backdrop, behind arch */
     };
     for (int i = 0; i < 3; ++i) {
       const Tree& t = trees[i];
