@@ -28,6 +28,14 @@ struct Material {
   bool hasHeight = false;
   unsigned height = 0;
   float parallaxScale = 0.f;
+  /* v16 opt-in soft ground snow-patch path (courtyard drifts/caps, mat 24):
+     cold ambient grounding + screen-space dithered alpha-to-coverage feather
+     with depth-write ON (no sorting). softEdge=false keeps every existing
+     material bit-identical (including ridge snow slope and snow-tree loads). */
+  bool softEdge = false;
+  float coldMix = 0.f;        /* 0..1 cold ambient tint strength; ~0.75 recommended */
+  float softFeather = 0.30f;  /* feather width as fraction of patch radius (0.25..0.35) */
+  bool softPlanar = false;    /* false = makeRock spherical UVs; true = planar 0..1 UVs */
 };
 
 /* Light rig — values are the locked lookdev constants, mirrored from the
@@ -91,7 +99,7 @@ struct Renderer {
   unsigned progFlat = 0;    /* unlit color (silhouettes, rope, streaks) */
   unsigned progSprite = 0;  /* additive billboarded quads */
   unsigned progDepth = 0;   /* pos-only depth pass for shadow casters */
-  unsigned progPost = 0;    /* fullscreen bloom+split-tone grade+vignette+grain (display-space) */
+  unsigned progPost = 0;    /* fullscreen aurora+bloom+split-tone grade+vignette+grain (display-space) */
   /* Shadow map state: depth texture + FBO, size actually allocated. */
   unsigned shadowTex = 0;
   unsigned shadowFBO = 0;
@@ -115,6 +123,10 @@ struct Renderer {
   /* Post pass state: viewport px tracked via setViewport, lazily-sized
      RGBA8 copy target + empty VAO for the gl_VertexID triangle. */
   int vpW = 0, vpH = 0;
+  float solidTime = 0.f;        /* wrapped 0..64 animation phase for solid-pass dither */
+  /* v17 opt-in procedural aurora borealis (post/sky stage, zero new geometry):
+     0 = off (bit-identical to v16); coordinator sets ~0.5..1.0 for night sky. */
+  float auroraStrength = 0.f;
   unsigned postTex = 0;
   unsigned postVao = 0;
   int postTexW = 0, postTexH = 0;
@@ -144,6 +156,9 @@ struct Renderer {
   /* Publish a default height texture (unit 5) for parallax materials that
      do not set Material.height. No GL calls; 0 disables the default. */
   void setHeightMap(unsigned tex);
+  /* Publish procedural aurora strength (0=off, ~0.5..1.0 = subtle night sky).
+     No GL calls; read by drawPost() when uploading uAurora. */
+  void setAurora(float strength);
   void clear(const Vec3& color, float exposure = 1.25f) const;
   void beginFrame(const Mat4& viewProj, const Lights& lights);
   /* --- PCF shadow pass (moon directional light) --- */
@@ -174,7 +189,9 @@ struct Renderer {
      cheap bloom: weighted 17-tap bright-pass blur (soft outer halo)
      added with weight bloom (0 = off). Grade: softened shadow-floor toe
      + neutral shadow pedestal + blue-cast neutralization + split-tone warm
-     highlights (with strictly gated warm highlight boost) / navy shadows. */
+     highlights (with strictly gated warm highlight boost) / navy shadows.
+      When auroraStrength>0 (setAurora), adds a subtle procedural green/teal
+      sky curtain with violet upper fringe gated to lum<0.18 pixels first. */
   void drawPost(float time, float vignette = 0.30f, float grain = 0.045f,
                 float bloom = 0.30f, float stipple = 0.020f);
   /* Billboarded sprite: center + sizeXZ world units, yaw-locked to camera. */
