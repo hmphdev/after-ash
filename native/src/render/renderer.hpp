@@ -140,8 +140,8 @@ struct Renderer {
      (world already does). bloom is display-referred (post-tonemap)
      cheap bloom: weighted 17-tap bright-pass blur (soft outer halo)
      added with weight bloom (0 = off). Grade: softened shadow-floor toe
-     + neutral shadow pedestal + blue-cast neutralization + warm highlights
-     / navy shadows. */
+     + neutral shadow pedestal + blue-cast neutralization + split-tone warm
+     highlights (with strictly gated warm highlight boost) / navy shadows. */
   void drawPost(float time, float vignette = 0.30f, float grain = 0.045f, float bloom = 0.30f);
   /* Billboarded sprite: center + sizeXZ world units, yaw-locked to camera. */
   void drawSprite(const GpuMesh& quad, const Vec3& center, float sizeX, float sizeY,

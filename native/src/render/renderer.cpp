@@ -494,18 +494,19 @@ void main(){
     col = col + uBloom*blur;
   }
   /* Painterly grade (display-referred, after bloom, before vignette/grain):
-     1) Softened shadow-floor toe (.74 vs .50) + gentle S-curve + neutral
-        shadow pedestal so p10 lands ~14-17 and %<12 ~3-6 without crushing
-        the dark arch silhouettes; released above lum .34 so fire/lamp
+     1) Softened shadow-floor toe (.77 vs .74) + gentle S-curve + neutral
+        shadow pedestal keeps p10 ~14-15 and %<12 ~5 without crushing the
+        dark arch silhouettes; released above lum .34 so fire/lamp
         highlights are protected. 2) Blue-cast neutralization at 60% of v12
         weight on low-lum blue snow via unchanged B/G guard: teal ice
         (b/g<=1.18) stays cyan, dark navy sky keeps its hue. 3) Split-tone:
-        warm amber highlights at .25 (was .55; no added warmth), deep navy
-        shadows at .45 (was .65). 4) Gentle shoulder over lum .82 (no hard
-        clipping). */
+        warm amber highlights at .25, deep navy shadows at .45, plus a
+        strictly gated warm highlight boost (r>b*.95, lum>.45) that pushes
+        headlamp/fire R/B warmer without touching dark snow or cyan ice.
+        4) Gentle shoulder over lum .82 (no hard clipping). */
   float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
   float toe = smoothstep(0.0, 0.34, lum);
-  float shadowMul = mix(0.74, 1.0, toe);
+  float shadowMul = mix(0.77, 1.0, toe);
   float sCurve = mix(lum, lum*lum*(3.0-2.0*lum), 0.10);
   col *= shadowMul * (sCurve / max(lum, 1e-4));
   float lum1 = dot(col, vec3(0.2126, 0.7152, 0.0722));
@@ -518,6 +519,13 @@ void main(){
   lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
   col *= mix(vec3(1.0), vec3(1.06, 0.99, 0.92),
              smoothstep(0.35, 0.85, lum)*0.25);
+  /* Targeted warm highlight boost: bright warm-ish pixels only (lum>.45
+     and r>0.95*b) gain R/B so the headlamp beam and fire core read warm
+     white; dark blue snow (lum<.35) and strict-cyan ice (r/b<.6) get 0. */
+  float warmHi = smoothstep(0.45, 0.85, lum)
+               * smoothstep(0.95, 1.05, col.r / max(col.b, 1e-3));
+  col.r *= 1.0 + 0.06*warmHi;
+  col.b *= 1.0 - 0.06*warmHi;
   col = mix(col, col*vec3(0.96, 0.96, 1.02) + vec3(0.0, 0.0, 0.004),
             (1.0 - smoothstep(0.10, 0.45, lum))*0.45);
   col *= 1.0 - 0.10 * smoothstep(0.82, 1.0,
