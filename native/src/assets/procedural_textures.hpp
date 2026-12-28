@@ -29,6 +29,17 @@ struct ProceduralTextures {
   Image iceAlbedo; /* 256, deep teal fractured ice (mat23) */
   Image iceNormal; /* 256, tangent normal, faceted crack/strata ridges */
   Image iceRough;  /* 256, grayscale roughness .12-.38 */
+  /* Grayscale relief/depth maps (dark = recessed, bright = raised; linear
+     upload, same UV tiling as the matching albedo/normal/roughness set).
+     Use for cheap AO/mortar depth or 1-2 tap parallax in the fragment shader. */
+  Image stoneHeight;  /* 256, deep mortar + chipped ashlar bevels */
+  Image groundHeight; /* 512, cracked flagstone seams + pebble micro-relief */
+  Image snowHeight;   /* 256, wind ripples + granular powder, no cloudy blobs */
+  Image woodHeight;   /* 256, rough-hewn grain, knots, splinters */
+  Image dither;       /* 64, monochrome 8x8 ordered Bayer + subtle grain */
+  /* Wood PBR completion (mat5/mat6) derived from woodHeight; linear upload. */
+  Image woodNormal;   /* 256, tangent normal (heightToNormal strength 2.5) */
+  Image woodRough;    /* 256, grayscale roughness .78-.95, smoother on hewn ridges */
 };
 ProceduralTextures generateProceduralTextures(uint64_t seed);
 

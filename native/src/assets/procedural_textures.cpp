@@ -34,6 +34,57 @@ uint8_t u8unit(float v01) { return (uint8_t)clampf(v01 * 255.f + 0.5f, 0.f, 255.
 /* 0..255 float -> byte, rounding */
 uint8_t u8c(float v255) { return (uint8_t)clampf(v255 + 0.5f, 0.f, 255.f); }
 
+/* Deterministic stateless hash -> [0,1). For per-cell / per-pixel ornament
+   that must never touch a main or sub RNG stream. */
+float hash01(uint64_t x) {
+  uint64_t z = (x + 0x9e3779b97f4a7c15ull);
+  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+  z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+  z = z ^ (z >> 31);
+  return (float)((z >> 11) * (1.0 / 9007199254740992.0));
+}
+
+/* 8x8 ordered Bayer matrix, normalized to (0,1). Used both for the standalone
+   `dither` image and for ragged pixel-level alpha breakup in `streak`. */
+constexpr uint8_t kBayer8[8][8] = {
+  { 0, 32,  8, 40,  2, 34, 10, 42},
+  {48, 16, 56, 24, 50, 18, 58, 26},
+  {12, 44,  4, 36, 14, 46,  6, 38},
+  {60, 28, 52, 20, 62, 30, 54, 22},
+  { 3, 35, 11, 43,  1, 33,  9, 41},
+  {51, 19, 59, 27, 49, 17, 57, 25},
+  {15, 47,  7, 39, 13, 45,  5, 37},
+  {63, 31, 55, 23, 61, 29, 53, 21}
+};
+float bayer8f(int x, int y) { return (kBayer8[y & 7][x & 7] + 0.5f) / 64.f; }
+
+/* Shallow random-walk hairline crack used for flagstone / ashlar fracture
+   lines. Identical wrap semantics to crackWalk but narrower (1px core). */
+void hairlineCrack(std::vector<float>& h, int W, int Hh, Image* alb, Rng& rng,
+                   float sx, float sy, int steps, float dip, uint8_t cr, uint8_t cg,
+                   uint8_t cb, float albAlpha, bool wrap) {
+  float ang = rng.range(0.f, 2.f * kPi);
+  float x = sx, y = sy;
+  for (int i = 0; i < steps; ++i) {
+    ang += rng.range(-0.42f, 0.42f);
+    x += std::cos(ang);
+    y += std::sin(ang);
+    int xi = (int)std::lround(x), yi = (int)std::lround(y);
+    for (int dy = -1; dy <= 1; ++dy) {
+      for (int dx = -1; dx <= 1; ++dx) {
+        float wgt = (dx == 0 && dy == 0) ? 1.f : 0.22f;
+        int ox, oy;
+        if (!resolveXY(xi + dx, yi + dy, W, Hh, wrap, ox, oy)) continue;
+        h[(size_t)oy * W + ox] = clamp01(h[(size_t)oy * W + ox] - dip * wgt);
+      }
+    }
+    if (alb) {
+      int ox, oy;
+      if (resolveXY(xi, yi, W, Hh, wrap, ox, oy)) alb->blend(ox, oy, cr, cg, cb, albAlpha);
+    }
+  }
+}
+
 /* Add a soft radial blob to a float height buffer.
    profile 0: pow(1-d, exponent)    profile 1: cosine falloff */
 void addHeightBlob(std::vector<float>& h, int W, int Hh, float cx, float cy,
@@ -319,9 +370,177 @@ ProceduralTextures generateProceduralTextures(uint64_t seed) {
       else blendDot(alb, x, y, rad, 34, 38, 44, a, true);
       addHeightBlob(hh, W, Hh, x, y, rad, dh, 0, 1.2f, true);
     }
+    /* ---- r15: larger chipped-ashlar blocks (dedicated sub-RNGs only) ----
+       The legacy 26x64 brick loop above is kept verbatim so the main RNG
+       stream — and every downstream texture — stays byte-identical. This
+       overlay replaces its colour/height with 64x128 ashlar blocks (4 courses
+       x 2 staggered columns; 2:1, ~0.45m x 0.90m at kStoneWoodTile=1.8m)
+       with 3px mortar grooves,
+       bevels, corner erosion, chisel marks, soot and lichen. Both bh and
+       bw divide 256, so courses and staggered joints wrap exactly. */
+    {
+      std::fill(hh.begin(), hh.end(), 0.5f);
+      alb.resize(W, Hh, 96, 100, 106, 255);
+      Rng ar(seed ^ 0xA5A81DF0C0DE1234ull);
+      const int abh = 64, abw = 128; /* 4 courses x 2 staggered columns */
+      float bJit[4][2], bWarm[4][2], bFace[4][2], bTx[4][2], bTy[4][2], bSoot[4][2];
+      for (int ri = 0; ri < 4; ++ri) {
+        for (int ci = 0; ci < 2; ++ci) {
+          bJit[ri][ci] = ar.range(0.80f, 1.18f);
+          bWarm[ri][ci] = ar.range(-4.f, 4.f);
+          bFace[ri][ci] = ar.range(0.76f, 0.93f);
+          bTx[ri][ci] = ar.range(-0.035f, 0.035f);
+          bTy[ri][ci] = ar.range(-0.035f, 0.035f);
+          bSoot[ri][ci] = ar.range(0.0f, 1.0f);
+        }
+      }
+      float mPhase = ar.range(0.f, 2.f * kPi);
+      for (int y = 0; y < Hh; ++y) {
+        /* Quarter-block offsets keep the UV wrap in mid-face for both even
+           and odd courses, so no contrast step lands on the tile boundary. */
+        int yy = (y + abh / 4) % Hh;
+        int ri = yy / abh, ly = yy - ri * abh;
+        float off = (ri % 2) ? abw * 0.5f : 0.f;
+        for (int x = 0; x < W; ++x) {
+          int u = x + (int)off + abw / 4;
+          int ci = ((u / abw) % 2 + 2) % 2;
+          int lx = u - (u / abw) * abw;
+          /* Wavy local course/joint jitter makes arrises chipped, not ruled. */
+          float edgeWob = 0.9f * std::sin((float)lx * 0.37f + mPhase + (float)ri * 1.7f) +
+                          0.5f * std::sin((float)ly * 0.61f - mPhase + (float)ci * 2.1f);
+          float dRight = (float)(abw - 1 - lx) + edgeWob;
+          float dBot = (float)(abh - 1 - ly) + edgeWob;
+          float dEdge = std::min(dRight, dBot);
+          bool mortar = dEdge < 2.6f;
+          float hv, cr, cg, cb;
+          if (mortar) {
+            float mj = ar.range(0.88f, 1.12f);
+            hv = 0.10f + ar.range(-0.035f, 0.045f); /* deep mortar groove */
+            cr = 40.f * mj; cg = 42.f * mj; cb = 46.f * mj;
+          } else {
+            float face = bFace[ri][ci];
+            float tilt = bTx[ri][ci] * ((float)lx / (float)abw - 0.5f) +
+                         bTy[ri][ci] * ((float)ly / (float)abh - 0.5f);
+            hv = face + tilt + ar.range(-0.025f, 0.025f);
+            /* 3px bevel ramp from arris down to the flat face. */
+            float bev = clamp01((dEdge - 2.6f) / 3.4f);
+            hv = lerpf(0.30f, hv, bev);
+            float shade = 1.f;
+            if (ly <= 1) shade *= 1.22f;          /* top arris catches light */
+            else if (lx <= 1) shade *= 1.10f;
+            if (dEdge < 5.0f) shade *= lerpf(0.68f, 1.f, clamp01((dEdge - 2.6f) / 2.4f));
+            cr = (101.f * bJit[ri][ci] + bWarm[ri][ci]) * shade;
+            cg = (105.f * bJit[ri][ci]) * shade;
+            cb = (111.f * bJit[ri][ci] - bWarm[ri][ci]) * shade;
+            /* Chisel / hewing grain: diagonal periodic tooth marks + coarse
+               mineral speckle, both wrap-safe. */
+            float chisel = std::sin((float)(lx * 3 + ly) * 0.85f + mPhase +
+                                    2.f * std::sin((float)ly * 0.13f + (float)ci));
+            float grainN = ar.range(-6.f, 6.f);
+            float d = 3.2f * chisel * (0.45f + 0.55f * bSoot[ri][ci]) + grainN;
+            cr += d; cg += d; cb += d;
+            hv -= 0.018f * std::max(0.f, chisel);
+            /* Bottom-edge soot/grime streaks clinging above the joint. */
+            if (ly >= abh - 12) {
+              float gy = (float)(ly - (abh - 12)) / 9.f;
+              float streak = 0.5f + 0.5f * std::sin((float)lx * 0.41f + bSoot[ri][ci] * 13.f +
+                                                    0.7f * std::sin((float)lx * 0.17f));
+              float g = (0.25f + 0.75f * streak) * gy * gy * (0.26f + 0.20f * bSoot[ri][ci]);
+              cr *= 1.f - g; cg *= 1.f - g; cb *= 1.f - g;
+              hv -= 0.04f * g;
+            }
+          }
+          hh[(size_t)y * W + x] = clamp01(hv);
+          alb.set(x, y, u8c(cr), u8c(cg), u8c(cb), 255);
+        }
+      }
+      /* Corner erosion: angular bites taken out of the 16 block corners
+         (4 courses x 2 vertical joints x 2 course edges), darker core plus
+         a rim of exposed fresh stone. Toroidal distance -> seamless wrap. */
+      for (int ri = 0; ri < 4; ++ri) {
+        float off = (ri % 2) ? abw * 0.5f : 0.f;
+        for (int k = 0; k < 2; ++k) {
+          float xj = wrapIdx(k * abw - (int)off, W) - (float)abw * 0.25f - 0.5f;
+          for (int e = 0; e < 2; ++e) {
+            if (!ar.chance(0.80f)) continue;
+            float yj = ri * abh + (e ? (float)abh - 0.5f : -0.5f) - (float)abh * 0.25f;
+            float rad = ar.range(4.f, 11.f);
+            float dpx = ar.range(0.65f, 1.15f);
+            int x0 = (int)std::floor(xj - rad), x1 = (int)std::ceil(xj + rad);
+            int y0 = (int)std::floor(yj - rad), y1 = (int)std::ceil(yj + rad);
+            for (int yy = y0; yy <= y1; ++yy) {
+              for (int xx = x0; xx <= x1; ++xx) {
+                /* Toroidal shortest offset so a corner at x=0 bites both edges. */
+                float dx = (float)xx - xj;
+                if (dx > (float)W * 0.5f) dx -= (float)W;
+                if (dx < -(float)W * 0.5f) dx += (float)W;
+                float dy = (float)yy - yj;
+                if (dy > (float)Hh * 0.5f) dy -= (float)Hh;
+                if (dy < -(float)Hh * 0.5f) dy += (float)Hh;
+                float dist = std::pow(std::abs(dx), 1.6f) + std::pow(std::abs(dy * dpx), 1.6f);
+                float f = dist / std::pow(rad, 1.6f);
+                if (f >= 1.f) continue;
+                int ox, oy;
+                if (!resolveXY(xx, yy, W, Hh, true, ox, oy)) continue;
+                size_t idx = (size_t)oy * W + ox;
+                float cut = std::pow(1.f - f, 0.7f);
+                hh[idx] = clamp01(hh[idx] - 0.42f * cut);
+                alb.blend(ox, oy, 38, 41, 47, 0.62f * cut);
+                if (f > 0.68f) alb.blend(ox, oy, 148, 153, 160, 0.28f * (f - 0.68f) / 0.32f);
+              }
+            }
+          }
+        }
+      }
+      /* Short diagonal chisel gouges (light/dark pair) across block faces. */
+      for (int i = 0; i < 260; ++i) {
+        float sx = ar.range(0.f, (float)W), sy = ar.range(0.f, (float)Hh);
+        int len = ar.irange(4, 13);
+        float ang = (ar.chance(0.5f) ? 0.55f : -0.55f) + ar.range(-0.18f, 0.18f);
+        bool cut = ar.chance(0.55f);
+        for (int s = 0; s < len; ++s) {
+          int ox, oy;
+          if (!resolveXY((int)std::lround(sx + std::cos(ang) * s),
+                         (int)std::lround(sy + std::sin(ang) * s), W, Hh, true, ox, oy)) continue;
+          hh[(size_t)oy * W + ox] = clamp01(hh[(size_t)oy * W + ox] + (cut ? -0.045f : 0.03f));
+          if (cut) alb.blend(ox, oy, 44, 47, 53, 0.22f);
+          else alb.blend(ox, oy, 146, 151, 158, 0.16f);
+        }
+      }
+      /* Sparse lichen and soot creep, biased toward block lower edges. */
+      for (int i = 0; i < 55; ++i) {
+        float x = ar.range(0.f, (float)W), y = ar.range(0.f, (float)Hh);
+        float ry = (float)(y - (int)y) / (float)abh;
+        float rx = ar.range(3.f, 11.f);
+        bool lich = ar.chance(0.45f);
+        float a = ar.range(0.10f, 0.28f) * (0.6f + 0.8f * ry);
+        if (lich) blendEllipse(alb, x, y, rx, rx * ar.range(0.35f, 0.75f), 86, 96, 80, a, true);
+        else blendEllipse(alb, x, y, rx * 1.4f, rx * 0.7f, 32, 35, 40, a * 1.1f, true);
+        if (lich) addHeightBlob(hh, W, Hh, x, y, rx * 0.5f, 0.03f, 0, 1.f, true);
+      }
+      /* Fracture hairlines crossing blocks and joints. */
+      for (int i = 0; i < 7; ++i) {
+        float sx = ar.range(0.f, (float)W), sy = ar.range(0.f, (float)Hh);
+        hairlineCrack(hh, W, Hh, &alb, ar, sx, sy, ar.irange(25, 70), 0.26f,
+                      24, 26, 31, 0.60f, true);
+      }
+      /* Fine mineral chips from a dedicated stream. */
+      for (int i = 0; i < 420; ++i) {
+        float x = ar.range(0.f, (float)W), y = ar.range(0.f, (float)Hh);
+        float rad = ar.range(0.7f, 2.4f);
+        float dh = ar.range(-0.11f, 0.11f);
+        bool light = ar.chance(0.5f);
+        float a = ar.range(0.16f, 0.42f);
+        if (light) blendDot(alb, x, y, rad, 144, 150, 158, a, true);
+        else blendDot(alb, x, y, rad, 32, 36, 42, a, true);
+        addHeightBlob(hh, W, Hh, x, y, rad, dh, 0, 1.2f, true);
+      }
+    }
     t.stone.albedo = alb;
-    t.stone.normal = heightToNormal(heightImage(hh, W, Hh), 3.65f); /* ~1.4x relief */
-    t.stone.roughness = roughnessImage(hh, W, Hh, 0.93f, 0.22f);
+    Image stoneH = heightImage(hh, W, Hh);
+    t.stone.normal = heightToNormal(stoneH, 4.0f);
+    t.stone.roughness = roughnessImage(hh, W, Hh, 0.94f, 0.24f);
+    t.stoneHeight = stoneH;
   }
 
   /* ---------------- ground: 512, cold ash/snow-dusted earth ---------------- */
@@ -332,7 +551,7 @@ ProceduralTextures generateProceduralTextures(uint64_t seed) {
     for (int i = 0; i < nMound; ++i) {
       float x = rng.range(0.f, (float)W), y = rng.range(0.f, (float)Hh);
       float rad = rng.range(36.f, 120.f);
-      float delta = rng.range(0.14f, 0.32f) * rng.sign();
+      float delta = rng.range(0.14f, 0.32f) * rng.sign() * 0.45f; /* r15: subdue smooth mounds */
       addHeightBlob(hh, W, Hh, x, y, rad, delta, 1, 1.f, true);
     }
     for (int i = 0; i < 2200; ++i) { /* grain */
@@ -353,7 +572,7 @@ ProceduralTextures generateProceduralTextures(uint64_t seed) {
       float x = rng.range(0.f, (float)W), y = rng.range(0.f, (float)Hh);
       float rx = rng.range(30.f, 110.f);
       float ry = rx * rng.range(0.5f, 1.f);
-      float a = rng.range(0.10f, 0.22f);
+      float a = rng.range(0.10f, 0.22f) * 0.55f; /* r15: less smooth FBM blotching */
       if (rng.chance(0.55f)) blendEllipse(alb, x, y, rx, ry, 118, 123, 131, a, true);
       else blendEllipse(alb, x, y, rx, ry, 83, 87, 93, a, true);
     }
@@ -422,7 +641,7 @@ ProceduralTextures generateProceduralTextures(uint64_t seed) {
         float x = csrc.range(0.f, (float)W), y = csrc.range(0.f, (float)Hh);
         float rx = csrc.range(12.f, 40.f);
         float ry = rx * csrc.range(0.5f, 1.f);
-        float a = csrc.range(0.12f, 0.24f); /* per-piece peak alpha base (was .14-.28) */
+        float a = csrc.range(0.12f, 0.24f) * 0.65f; /* r15: tighter dusting, no soft washes */
         int nPiece = dust.irange(10, 16);
         for (int j = 0; j < nPiece; ++j) {
           float ang = dust.range(0.f, 2.f * kPi);
@@ -529,9 +748,126 @@ ProceduralTextures generateProceduralTextures(uint64_t seed) {
         }
       }
     }
+    /* ---- r15: cracked flagstone / broken stone plates (dedicated sub-RNG) ----
+       10x10 toroidal jittered Voronoi cells (~0.6m plates at kGroundTile=6m),
+       domain-warped by periodic sines for jagged chipped edges. Dark mortar
+       seams with fine ash/dust caught in crevices, per-plate tilt/tone,
+       hairline fractures, dry-grass flecks and pebble micro-relief. Mean
+       luminance is held near the v13 value (~102) and B/R stays cool slate.
+       Every RNG draw is from seed^const, so rock/snow/wood/... are frozen. */
+    {
+      Rng fr(seed ^ 0xF1A95105C0DE1234ull);
+      const int N = 10;
+      const float cell = (float)W / (float)N;
+      float jx[N * N], jy[N * N], pTone[N * N], pH[N * N], pTx[N * N], pTy[N * N];
+      for (int i = 0; i < N * N; ++i) {
+        jx[i] = fr.range(-0.30f, 0.30f);
+        jy[i] = fr.range(-0.30f, 0.30f);
+        pTone[i] = fr.range(-6.5f, 6.5f);
+        pH[i] = fr.range(-0.055f, 0.055f);
+        pTx[i] = fr.range(-0.05f, 0.05f);
+        pTy[i] = fr.range(-0.05f, 0.05f);
+      }
+      float p1 = fr.range(0.f, 2.f * kPi), p2 = fr.range(0.f, 2.f * kPi),
+            p3 = fr.range(0.f, 2.f * kPi);
+      std::vector<float> seamMask((size_t)W * Hh, 0.f);
+      for (int y = 0; y < Hh; ++y) {
+        float fy = (float)y / (float)Hh;
+        for (int x = 0; x < W; ++x) {
+          float fx = (float)x / (float)W;
+          /* Periodic domain warp -> broken/jagged plate boundaries, exact wrap. */
+          float wx = (float)x + 2.4f * std::sin(2.f * kPi * (3.f * fx + 2.f * fy) + p1) +
+                     1.2f * std::sin(2.f * kPi * (6.f * fx - 4.f * fy) + p2);
+          float wy = (float)y + 2.4f * std::sin(2.f * kPi * (-2.f * fx + 3.f * fy) + p2) +
+                     1.2f * std::sin(2.f * kPi * (4.f * fx + 5.f * fy) + p3);
+          int gx0 = (int)std::floor(wx / cell), gy0 = (int)std::floor(wy / cell);
+          float d1 = 1e9f, d2 = 1e9f, ldx = 0.f, ldy = 0.f;
+          int id1 = 0;
+          for (int oy = -1; oy <= 1; ++oy) {
+            for (int ox = -1; ox <= 1; ++ox) {
+              int cx = gx0 + ox, cy = gy0 + oy;
+              int g = wrapIdx(cy, N) * N + wrapIdx(cx, N);
+              float px = ((float)cx + jx[g]) * cell;
+              float py = ((float)cy + jy[g]) * cell;
+              float dx = wx - px, dy = wy - py;
+              float d = dx * dx + dy * dy;
+              if (d < d1) {
+                d2 = d1; d1 = d; id1 = g; ldx = dx; ldy = dy;
+              } else if (d < d2) {
+                d2 = d;
+              }
+            }
+          }
+          d1 = std::sqrt(d1); d2 = std::sqrt(d2);
+          float gap = d2 - d1; /* px to the Voronoi bisector */
+          /* Ragged edge width from periodic micro-noise + stateless hash. */
+          float jag = 1.1f * std::sin(2.f * kPi * (17.f * fx - 13.f * fy) + p3) +
+                      0.8f * (hash01((uint64_t)y * W + (uint64_t)x + 0x51A9ull) - 0.5f);
+          float width = 2.4f + jag;
+          float seam = clamp01(1.f - gap / std::max(0.7f, width));
+          float bevel = clamp01((gap - 1.4f) / 3.8f);
+          size_t idx = (size_t)y * W + x;
+          seamMask[idx] = seam;
+          /* Plate relief: flat-ish tilted face, deep seam, beveled arris. */
+          float tilt = pTx[id1] * (ldx / cell) + pTy[id1] * (ldy / cell);
+          float face = 0.68f + pH[id1] + tilt + 0.022f * (hash01((uint64_t)idx * 3ull + 7ull) - 0.5f);
+          float ash = seam * (0.25f + 0.75f * hash01((uint64_t)idx * 7ull + 19ull));
+          float hVal = lerpf(face * lerpf(0.82f, 1.f, bevel), 0.17f + 0.10f * ash, seam);
+          hh[idx] = clamp01(hVal);
+          /* Cool slate plate colour, near v13 luminance; dark mortar + ash. */
+          float tone = pTone[id1];
+          float pr = 99.f + tone, pg = 103.f + tone, pb = 109.f + tone;
+          float arrisLight = (gap < 5.f) ? 1.07f : 1.f;
+          pr *= arrisLight; pg *= arrisLight; pb *= arrisLight;
+          float mr = 54.f, mg = 58.f, mb = 64.f;
+          pr = lerpf(pr, mr, seam); pg = lerpf(pg, mg, seam); pb = lerpf(pb, mb, seam);
+          /* Fine ash/dust settled in the crevices (never bright blotches). */
+          float dustA = 0.34f * ash;
+          pr = lerpf(pr, 126.f, dustA); pg = lerpf(pg, 130.f, dustA); pb = lerpf(pb, 136.f, dustA);
+          alb.set(x, y, u8c(pr), u8c(pg), u8c(pb), 255);
+        }
+      }
+      /* Hairline fracture lines branching off plate seams. */
+      for (int i = 0; i < 34; ++i) {
+        float sx = fr.range(0.f, (float)W), sy = fr.range(0.f, (float)Hh);
+        hairlineCrack(hh, W, Hh, &alb, fr, sx, sy, fr.irange(14, 46), 0.24f,
+                      36, 40, 46, 0.55f, true);
+      }
+      /* Small pebble grain: raised dark/light grit in albedo + height. */
+      for (int i = 0; i < 1900; ++i) {
+        float x = fr.range(0.f, (float)W), y = fr.range(0.f, (float)Hh);
+        float rad = fr.range(0.6f, 2.0f);
+        float dh = fr.range(-0.09f, 0.11f);
+        bool light = fr.chance(0.45f);
+        float a = fr.range(0.18f, 0.45f);
+        if (light) blendDot(alb, x, y, rad, 132, 137, 144, a, true);
+        else blendDot(alb, x, y, rad, 62, 66, 72, a, true);
+        addHeightBlob(hh, W, Hh, x, y, rad, dh, 0, 1.1f, true);
+      }
+      /* Dry-grass flecks: short ochre/straw strokes, biased into crevices. */
+      for (int i = 0; i < 300; ++i) {
+        float sx = fr.range(0.f, (float)W), sy = fr.range(0.f, (float)Hh);
+        int ix = wrapIdx((int)sx, W), iy = wrapIdx((int)sy, Hh);
+        if (seamMask[(size_t)iy * W + ix] < 0.18f && !fr.chance(0.18f)) continue;
+        float ang = fr.range(0.f, 2.f * kPi);
+        int len = fr.irange(2, 6);
+        float a = fr.range(0.30f, 0.62f);
+        uint8_t r = u8c(fr.range(102.f, 126.f)), g = u8c(fr.range(94.f, 112.f)),
+                b = u8c(fr.range(68.f, 84.f));
+        for (int s = 0; s < len; ++s) {
+          int ox, oy;
+          if (!resolveXY((int)std::lround(sx + std::cos(ang) * s),
+                         (int)std::lround(sy + std::sin(ang) * s), W, Hh, true, ox, oy)) continue;
+          alb.blend(ox, oy, r, g, b, a * (1.f - 0.12f * s));
+          hh[(size_t)oy * W + ox] = clamp01(hh[(size_t)oy * W + ox] + 0.025f);
+        }
+      }
+    }
     t.ground.albedo = alb;
-    t.ground.normal = heightToNormal(heightImage(hh, W, Hh), 1.25f);
+    Image groundH = heightImage(hh, W, Hh);
+    t.ground.normal = heightToNormal(groundH, 2.4f);
     t.ground.roughness = roughnessImage(hh, W, Hh, 0.9f, 0.24f);
+    t.groundHeight = groundH;
   }
 
   /* ---------------- rock: 256 pitted, strata-cracked ---------------- */
@@ -616,7 +952,7 @@ ProceduralTextures generateProceduralTextures(uint64_t seed) {
     for (int i = 0; i < 26; ++i) { /* soft drifts undulation +-0.06 */
       float x = rng.range(0.f, (float)W), y = rng.range(0.f, (float)Hh);
       float rad = rng.range(26.f, 90.f);
-      float delta = rng.range(-0.06f, 0.06f);
+      float delta = rng.range(-0.06f, 0.06f) * 0.45f; /* r15: subdue cloudy drift blobs */
       addHeightBlob(hh, W, Hh, x, y, rad, delta, 1, 1.f, true);
     }
     /* Sastrugi: ridges along X, phase-warped by a low-freq wrapped field
@@ -718,14 +1054,39 @@ ProceduralTextures generateProceduralTextures(uint64_t seed) {
         }
       }
     }
+    /* r15: granular powder relief — crisp wind ripples + fine crystalline
+       grain rather than smooth cloudy drifts. Dedicated sub-RNG only. */
+    {
+      Rng pw(seed ^ 0x5E0A7C9E87654321ull);
+      float p1 = pw.range(0.f, 2.f * kPi), p2 = pw.range(0.f, 2.f * kPi);
+      for (int y = 0; y < Hh; ++y) {
+        float fy = (float)y / (float)Hh;
+        for (int x = 0; x < W; ++x) {
+          float fx = (float)x / (float)W;
+          float warp = 0.12f * std::sin(2.f * kPi * (2.f * fx + fy) + p1);
+          float ripple = std::sin(2.f * kPi * (28.f * (fy + warp)) + p2);
+          float grain = pw.range(-1.f, 1.f);
+          size_t idx = (size_t)y * W + x;
+          hh[idx] = clamp01(hh[idx] + 0.035f * ripple + 0.028f * grain);
+        }
+      }
+      for (int i = 0; i < 1400; ++i) { /* powder clumps / wind-packed pellets */
+        float x = pw.range(0.f, (float)W), y = pw.range(0.f, (float)Hh);
+        float rad = pw.range(0.6f, 1.7f);
+        float dh = pw.range(-0.045f, 0.075f);
+        addHeightBlob(hh, W, Hh, x, y, rad, dh, 0, 1.2f, true);
+      }
+    }
     t.snow.albedo = alb;
-    t.snow.normal = heightToNormal(heightImage(hh, W, Hh), 1.05f);
+    Image snowH = heightImage(hh, W, Hh);
+    t.snow.normal = heightToNormal(snowH, 1.35f);
     Image sr = roughnessImage(hh, W, Hh, 0.80f, 0.22f);
     for (size_t i = 0; i < (size_t)W * Hh; ++i) {
       uint8_t u = u8unit(clamp01((float)sr.rgba[i * 4] / 255.f + crust[i]));
       sr.rgba[i * 4] = sr.rgba[i * 4 + 1] = sr.rgba[i * 4 + 2] = u;
     }
     t.snow.roughness = sr;
+    t.snowHeight = snowH;
   }
 
   /* ---------------- wood: 256 vertical grain ---------------- */
@@ -739,6 +1100,7 @@ ProceduralTextures generateProceduralTextures(uint64_t seed) {
                         0.10f * std::sin((float)x * f3 + p3));
     }
     Image alb(W, Hh);
+    std::vector<float> wh((size_t)W * Hh, 0.55f);
     for (int y = 0; y < Hh; ++y) {
       for (int x = 0; x < W; ++x) {
         float wob = std::sin((float)y * 0.02f + (float)x * 0.03f) * 1.6f +
@@ -751,6 +1113,7 @@ ProceduralTextures generateProceduralTextures(uint64_t seed) {
         uint8_t g = u8c(lerpf(50.f, 114.f, tv) + n);
         uint8_t b = u8c(lerpf(32.f, 78.f, tv) + n);
         alb.set(x, y, r, g, b, 255);
+        wh[(size_t)y * W + x] = clamp01(0.40f + 0.38f * tv + 0.02f * n);
       }
     }
     for (int s = 0; s < 16; ++s) { /* darker wavy grain lines */
@@ -761,7 +1124,122 @@ ProceduralTextures generateProceduralTextures(uint64_t seed) {
                    std::sin((float)y * 0.006f + ph * 2.f) * 1.5f;
         int xi = wrapIdx((int)std::lround(xx), W);
         alb.blend(xi, y, 54, 38, 24, 0.4f);
+        wh[(size_t)y * W + xi] = clamp01(wh[(size_t)y * W + xi] - 0.12f);
         if (rng.chance(0.3f)) alb.blend(wrapIdx(xi + 1, W), y, 54, 38, 24, 0.22f);
+      }
+    }
+    /* ---- r15: rough-hewn timber (dedicated sub-RNGs only) ----
+       Adze/hew facets across the grain, dark whorled knots, long splinters,
+       and pale abraded wear near the ends where a sharpened palisade tip
+       catches the light. Main RNG stream (and all later textures) frozen. */
+    {
+      Rng wr(seed ^ 0x70D1234C0FFEE123ull);
+      /* Broad hewing facets: angled shallow cuts, periodic so wrap stays. */
+      float hPhase = wr.range(0.f, 2.f * kPi);
+      for (int y = 0; y < Hh; ++y) {
+        float fy = (float)y / (float)Hh;
+        for (int x = 0; x < W; ++x) {
+          float fx = (float)x / (float)W;
+          float facet = std::sin(2.f * kPi * (4.f * fx + 2.f * fy) + hPhase);
+          float adze = std::pow(std::abs(facet), 10.f);
+          float cut = (facet > 0.f) ? -adze : adze * 0.5f;
+          size_t idx = (size_t)y * W + x;
+          wh[idx] = clamp01(wh[idx] + 0.10f * cut);
+          uint8_t* p = alb.px(x, y);
+          float dv = 8.f * cut;
+          p[0] = u8c(p[0] + dv); p[1] = u8c(p[1] + dv * 0.85f); p[2] = u8c(p[2] + dv * 0.7f);
+        }
+      }
+      /* Dark knots with concentric whorled grain and a dented core. */
+      for (int k = 0; k < 7; ++k) {
+        float cx = wr.range(10.f, (float)(W - 10));
+        float cy = wr.range(14.f, (float)(Hh - 14));
+        float rx = wr.range(3.5f, 7.f), ry = rx * wr.range(1.3f, 2.1f);
+        int x0 = (int)std::floor(cx - rx * 2.6f), x1 = (int)std::ceil(cx + rx * 2.6f);
+        int y0 = (int)std::floor(cy - ry * 1.8f), y1 = (int)std::ceil(cy + ry * 1.8f);
+        for (int yy = y0; yy <= y1; ++yy) {
+          for (int xx = x0; xx <= x1; ++xx) {
+            float dx = ((float)xx - cx) / rx, dy = ((float)yy - cy) / ry;
+            float d = std::sqrt(dx * dx + dy * dy);
+            if (d >= 1.9f) continue;
+            int ox, oy;
+            if (!resolveXY(xx, yy, W, Hh, true, ox, oy)) continue;
+            float ring = 0.5f + 0.5f * std::cos(d * 11.f);
+            float core = clamp01(1.f - d / 0.85f);
+            float a = clamp01(0.68f * core + 0.22f * ring * (1.f - d / 1.9f));
+            alb.blend(ox, oy, 32, 22, 14, a);
+            wh[(size_t)oy * W + ox] = clamp01(wh[(size_t)oy * W + ox] - 0.24f * core + 0.05f * ring);
+          }
+        }
+      }
+      /* Long splinters: tapered raised slivers of torn fibre. */
+      for (int i = 0; i < 85; ++i) {
+        float sx = wr.range(0.f, (float)W), sy = wr.range(0.f, (float)Hh);
+        int len = wr.irange(10, 52);
+        float drift = wr.range(-0.14f, 0.14f);
+        bool pale = wr.chance(0.55f);
+        float a = wr.range(0.25f, 0.60f);
+        for (int s = 0; s < len; ++s) {
+          float taper = std::sin(kPi * (float)s / (float)len);
+          int ox, oy;
+          if (!resolveXY((int)std::lround(sx + drift * s),
+                         (int)std::lround(sy + s), W, Hh, true, ox, oy)) continue;
+          if (pale) alb.blend(ox, oy, 160, 130, 92, a * taper);
+          else alb.blend(ox, oy, 42, 30, 20, a * taper);
+          wh[(size_t)oy * W + ox] = clamp01(wh[(size_t)oy * W + ox] +
+                                            (pale ? 0.11f : -0.12f) * taper);
+        }
+      }
+      /* Sharpened-tip wear: abraded pale fibres + blade scuffs near the ends
+         of the timber UV (y close to 0 / Hh); cosine-tapered so V wraps clean. */
+      for (int y = 0; y < Hh; ++y) {
+        float end = std::max(0.f, 1.f - std::min((float)y, (float)(Hh - 1 - y)) / 26.f);
+        if (end <= 0.f) continue;
+        for (int x = 0; x < W; ++x) {
+          float fx = (float)x / (float)W;
+          float scuff = 0.5f + 0.5f * std::sin(2.f * kPi * (9.f * fx + 3.f * (float)y / (float)Hh));
+          float a = 0.26f * end * end * (0.4f + 0.6f * scuff);
+          alb.blend(x, y, 174, 146, 108, a);
+          wh[(size_t)y * W + x] = clamp01(wh[(size_t)y * W + x] + 0.05f * end * scuff);
+        }
+      }
+      /* Coarse bark/char grit. */
+      for (int i = 0; i < 900; ++i) {
+        float x = wr.range(0.f, (float)W), y = wr.range(0.f, (float)Hh);
+        float rad = wr.range(0.6f, 1.9f);
+        float dh = wr.range(-0.09f, 0.09f);
+        bool dark = wr.chance(0.55f);
+        if (dark) blendDot(alb, x, y, rad, 44, 32, 22, wr.range(0.14f, 0.36f), true);
+        else blendDot(alb, x, y, rad, 156, 126, 90, wr.range(0.10f, 0.28f), true);
+        addHeightBlob(wh, W, Hh, x, y, rad, dh, 0, 1.f, true);
+      }
+      t.woodHeight = heightImage(wh, W, Hh);
+      /* Wood PBR completion: tangent normal from the exact woodHeight bytes,
+         plus a roughness map derived from the float relief with fine grain
+         and longitudinal splinter variance. Raised hewn/worn ridges are a
+         touch smoother (.78-.85), grain grooves and knots rougher (.90-.95).
+         Dedicated phase RNG + stateless hash01: wood and woodHeight are
+         byte-identical and no downstream RNG stream shifts. */
+      t.woodNormal = heightToNormal(t.woodHeight, 2.5f);
+      {
+        Rng rr(seed ^ 0xA0B1C2D3E4F50617ull);
+        float ph = rr.range(0.f, 2.f * kPi);
+        Image rimg(W, Hh);
+        for (int y = 0; y < Hh; ++y) {
+          float fy = (float)y / (float)Hh;
+          for (int x = 0; x < W; ++x) {
+            float fx = (float)x / (float)W;
+            size_t idx = (size_t)y * W + x;
+            float h = wh[idx];
+            float grain = hash01((uint64_t)idx * 11ull + 23ull) - 0.5f;
+            float streak = std::sin(2.f * kPi * (12.f * fx + 2.f * fy) + ph);
+            float rv = clampf(0.875f - 0.14f * (h - 0.55f) + 0.030f * grain +
+                              0.012f * streak, 0.78f, 0.95f);
+            uint8_t u = u8unit(rv);
+            rimg.set(x, y, u, u, u, 255);
+          }
+        }
+        t.woodRough = rimg;
       }
     }
     t.wood = alb;
@@ -814,6 +1292,100 @@ ProceduralTextures generateProceduralTextures(uint64_t seed) {
             uint8_t* p = alb.px(x, y);
             p[0] = p[1] = p[2] = p[3] = 0;
           }
+        }
+      }
+    }
+    /* ---- r15: woven fabric, vertical folds, water/ash stains, frayed hems ----
+       Dedicated sub-RNG only; the signature, tears and main RNG stream are
+       preserved. Woven crosshatch + 3 vertical fold shadows read as draped
+       cloth, not a flat brown rectangle; tide-lined water/ash stains and
+       1px dangling threads at the torn hem sell weathering. */
+    {
+      Rng br(seed ^ 0xBA11E81C0DE12345ull);
+      float fp = br.range(0.f, 2.f * kPi);
+      for (int y = 0; y < Hh; ++y) {
+        float fy = (float)y / (float)Hh;
+        for (int x = 0; x < W; ++x) {
+          uint8_t* p = alb.px(x, y);
+          if (p[3] == 0) continue;
+          float fx = (float)x / (float)W;
+          /* 3 vertical draped folds, gently wavering down the banner. */
+          float fold = std::sin(2.f * kPi * (3.f * fx) + fp +
+                                0.35f * std::sin(2.f * kPi * fy + fp));
+          /* Fine woven thread crosshatch (3px warp/weft). */
+          float weave = 2.6f * std::sin(2.f * kPi * (float)x / 3.f) +
+                        2.2f * std::sin(2.f * kPi * (float)y / 3.f);
+          float shade = (1.f + 0.16f * fold);
+          float dv = weave * (0.7f + 0.3f * fold);
+          p[0] = u8c(p[0] * shade + dv);
+          p[1] = u8c(p[1] * shade + dv * 0.90f);
+          p[2] = u8c(p[2] * shade + dv * 0.78f);
+        }
+      }
+      /* Water/ash stains with darker tide lines, biased toward fold troughs. */
+      for (int i = 0; i < 20; ++i) {
+        float x = br.range(0.f, (float)W), y = br.range(0.f, (float)Hh);
+        float rx = br.range(5.f, 22.f), ry = rx * br.range(0.7f, 1.8f);
+        bool ash = br.chance(0.55f);
+        float a = br.range(0.10f, 0.26f);
+        blendEllipse(alb, x, y, rx, ry, ash ? 54 : 42, ash ? 52 : 38,
+                     ash ? 48 : 29, a, false);
+        /* Ring/tide-line around the stain edge. */
+        int x0 = std::max(0, (int)std::floor(x - rx)), x1 = std::min(W - 1, (int)std::ceil(x + rx));
+        int y0 = std::max(0, (int)std::floor(y - ry)), y1 = std::min(Hh - 1, (int)std::ceil(y + ry));
+        for (int yy = y0; yy <= y1; ++yy) {
+          for (int xx = x0; xx <= x1; ++xx) {
+            float en = std::sqrt(((float)xx - x) * ((float)xx - x) / (rx * rx) +
+                                 ((float)yy - y) * ((float)yy - y) / (ry * ry));
+            if (en > 0.82f && en < 1.15f && alb.px(xx, yy)[3] > 0) {
+              alb.blend(xx, yy, 38, 34, 28, 0.20f * (1.f - std::abs(en - 0.98f) / 0.18f));
+            }
+          }
+        }
+      }
+      /* Vertical water drips from the top hem. */
+      for (int i = 0; i < 14; ++i) {
+        float x = br.range(0.f, (float)W);
+        int len = br.irange(16, 80);
+        float a = br.range(0.08f, 0.20f);
+        float wob = br.range(-0.08f, 0.08f);
+        for (int y = 0; y < len; ++y) {
+          int xx = wrapIdx((int)std::lround(x + wob * y), W);
+          if (alb.px(xx, y)[3] > 0) alb.blend(xx, y, 44, 40, 34, a * (1.f - (float)y / (float)len));
+        }
+      }
+      /* Frayed threads: dangling 1px strands along torn / bottom edges. */
+      for (int i = 0; i < 140; ++i) {
+        int x = br.irange(0, W - 1);
+        int y = br.irange(Hh - 46, Hh - 2);
+        uint8_t* p = alb.px(x, y);
+        if (p[3] == 0) continue;
+        bool edge = false;
+        for (int dy = -1; dy <= 2 && !edge; ++dy) {
+          int ny = y + dy;
+          if (ny < 0 || ny >= Hh) continue;
+          for (int dx = -2; dx <= 2; ++dx) {
+            int nx = x + dx;
+            if (nx >= 0 && nx < W && alb.px(nx, ny)[3] == 0) { edge = true; break; }
+          }
+        }
+        if (!edge) continue;
+        int len = br.irange(2, 9);
+        float drift = br.range(-0.35f, 0.35f);
+        uint8_t r = u8c(br.range(78.f, 114.f)), g = u8c(br.range(66.f, 98.f)),
+                b = u8c(br.range(50.f, 74.f));
+        for (int s = 0; s < len; ++s) {
+          int nx = (int)std::lround((float)x + drift * s), ny = y + s;
+          if (nx < 0 || nx >= W || ny >= Hh) break;
+          alb.set(nx, ny, r, g, b, u8c(210.f * (1.f - (float)s / (float)len)));
+        }
+      }
+      /* Tiny pinholes near the hem. */
+      for (int i = 0; i < 40; ++i) {
+        int x = br.irange(0, W - 1), y = br.irange(Hh - 30, Hh - 1);
+        if (alb.px(x, y)[3] > 0 && br.chance(0.5f)) {
+          uint8_t* p = alb.px(x, y);
+          p[0] = p[1] = p[2] = p[3] = 0;
         }
       }
     }
@@ -905,23 +1477,57 @@ ProceduralTextures generateProceduralTextures(uint64_t seed) {
     t.glow = alb;
   }
 
-  /* ---------------- streak: 128x32 elongated soft streak ----------------
-     Analytic (no RNG draws): white RGB, alpha =
-     pow(sin(pi*u),1.5) * pow(1-|2v-1|,2) * 255, u=x/127, v=y/31.
-     sin(pi*1) can be a tiny negative float, so clamp before pow —
-     mathematically 0 at u=1, and pow(neg,1.5) would be NaN. */
+  /* ---------------- streak: 128x32 choppy snow dash ----------------
+     Replaces the smooth pow(sin(pi*u),1.5) laser line with a hard-edged,
+     illustrated 2-4px diagonal snow dash: ragged pixelated ends, uneven
+     thickness along u, 2 choppy breaks, 8x8 Bayer dither/crumb breakup and
+     stepped alpha levels. A short radial falloff at the outer 1-2px and
+     transparent border rows/columns keep quad edges invisible. Dedicated
+     sub-RNG only: main stream (clothNormal/ice) is untouched. */
   {
     const int W = 128, Hh = 32;
     Image alb(W, Hh, 255, 255, 255, 0);
+    Rng sr(seed ^ 0x57EA4BAD1234C0DEull);
+    float p1 = sr.range(0.f, 2.f * kPi), p2 = sr.range(0.f, 2.f * kPi),
+          p3 = sr.range(0.f, 2.f * kPi);
+    float gap1 = sr.range(0.30f, 0.40f), gap2 = sr.range(0.62f, 0.72f);
+    uint64_t crumbKey = sr.next64();
     for (int y = 0; y < Hh; ++y) {
-      float vv = (float)y / 31.f;
-      float across = 1.f - std::abs(2.f * vv - 1.f);
-      float acrossF = across * across;
+      if (y == 0 || y == Hh - 1) continue; /* guaranteed transparent border */
+      int rb = y >> 1; /* 2-row chunky end steps */
+      float leftEnd = 11.f + 9.f * hash01((uint64_t)rb * 131ull + crumbKey);
+      float rightEnd = 117.f - 9.f * hash01((uint64_t)rb * 197ull + crumbKey + 7ull);
       for (int x = 0; x < W; ++x) {
-        float u = (float)x / 127.f;
-        float s = clamp01(std::sin(kPi * u));
-        float a = std::pow(s, 1.5f) * acrossF;
-        alb.set(x, y, 255, 255, 255, u8unit(clamp01(a)));
+        if (x == 0 || x == W - 1) continue;
+        float u = (float)x / (float)(W - 1);
+        /* Uneven thickness + slight centre wander along the dash. */
+        float halfH = 3.4f + 1.5f * std::sin(2.f * kPi * (4.f * u) + p1) +
+                      0.9f * std::sin(2.f * kPi * (9.f * u) + p2);
+        float cy = 15.5f + 1.0f * std::sin(2.f * kPi * (3.f * u) + p2) +
+                   0.6f * std::sin(2.f * kPi * (7.f * u) + p3);
+        float across = clamp01(1.f - std::abs((float)y + 0.5f - cy) / (halfH + 1.6f));
+        if (across <= 0.f) continue;
+        float endFall = clamp01(std::min((float)x - leftEnd, rightEnd - (float)x) / 9.f);
+        if (endFall <= 0.f) continue;
+        float a = std::pow(across, 0.35f) * std::pow(endFall, 0.55f);
+        /* Choppy breaks in the middle of the dash (not a smooth sine). */
+        float g1 = clamp01(std::abs(u - gap1) / 0.024f);
+        float g2 = clamp01(std::abs(u - gap2) / 0.020f);
+        a *= std::min(g1, g2);
+        /* Coarse 8x4 chunk brightness variation. */
+        float chunk = 0.76f + 0.24f * hash01(((uint64_t)(x >> 3) * 73ull +
+                                              (uint64_t)(y >> 2) * 151ull) ^ crumbKey);
+        a *= chunk;
+        float b = bayer8f(x, y);
+        /* Ragged dithered ends and crumbly rim: ordered threshold instead of
+           a smooth gradient, still with radial falloff to zero. */
+        if (a < 0.92f && b > a * 1.08f) a *= 0.14f;
+        /* Sparse interior crystal crumbs. */
+        if (hash01((uint64_t)y * W + (uint64_t)x + crumbKey) < 0.035f) a *= 0.18f;
+        /* Stepped alpha (8 levels) sells the chunky illustrated dash. */
+        a = std::floor(clamp01(a) * 8.f + 0.5f) / 8.f;
+        if (a < 0.06f) continue;
+        alb.set(x, y, 255, 255, 255, u8unit(a));
       }
     }
     t.streak = alb;
@@ -1039,6 +1645,25 @@ ProceduralTextures generateProceduralTextures(uint64_t seed) {
     t.iceAlbedo = alb;
     t.iceNormal = heightToNormal(heightImage(hh, W, Hh), 3.2f);
     t.iceRough = rough;
+  }
+
+  /* ---------------- dither: 64x64 monochrome ordered-dither / halftone ----
+     8x8 ordered Bayer tiled 8x8 with subtle deterministic paper grain so the
+     64x64 tile doesn't read as a mechanical 8x8 checker. Grayscale in RGB
+     (range ~12..244, mean ~128), alpha 255. Upload linear (srgb=false) with
+     GL_REPEAT; sample with gl_FragCoord.xy / 64.0 in the post/solid shader. */
+  {
+    const int W = 64, Hh = 64;
+    Rng dr(seed ^ 0xD178A7C0FFEE1234ull);
+    Image im(W, Hh);
+    for (int y = 0; y < Hh; ++y) {
+      for (int x = 0; x < W; ++x) {
+        float v = 12.f + 232.f * bayer8f(x, y) + dr.range(-5.f, 5.f);
+        uint8_t u = u8c(clampf(v, 4.f, 250.f));
+        im.set(x, y, u, u, u, 255);
+      }
+    }
+    t.dither = im;
   }
 
   return t;
