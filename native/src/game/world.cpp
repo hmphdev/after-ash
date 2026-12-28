@@ -256,15 +256,20 @@ bool World::init(int w, int h, uint64_t seed_, std::string* err, bool ridge) {
 
   /* particles init */
   snow.clear();
-  snow.reserve(2400);
+  /* v21: ridge-only 4800 snow particles (was 2400); the extra 2400 indices
+     draw from a dedicated sub-RNG so the first 2400 draws and emberDat
+     downstream stay byte-identical, and courtyard keeps its v20 budget. */
+  snow.reserve(ridgeMode ? 4800 : 2400);
   /* Layer split is index-derived (i%5>=3 => far, 40%) so NO extra rng draws:
      emberDat/scatter downstream keep their per-seed values. Far specks are
      smaller and fall at 0.55x (drift speed scaled in advance()). */
-  for(int i=0;i<2400;i++){
+  Rng extraRng(seed ^ 0x5EEDB10Aull);
+  for(int i=0;i<(ridgeMode ? 4800 : 2400);i++){
+    Rng& rr = (i < 2400) ? rng : extraRng;
     bool far = (i%5 >= 3);
     SnowP sp;
-    sp.p = {rng.range(-26,26), rng.range(0,18), rng.range(-26,26)};
-    sp.vy = rng.range(.7f,1.9f); sp.vx = rng.range(.15f,.6f); sp.phase = rng.range(0,6.28f);
+    sp.p = {rr.range(-26,26), rr.range(0,18), rr.range(-26,26)};
+    sp.vy = rr.range(.7f,1.9f); sp.vx = rr.range(.15f,.6f); sp.phase = rr.range(0,6.28f);
     sp.size = far ? 0.022f : 0.05f;
     sp.fallScale = far ? 0.55f : 1.0f;
     snow.push_back(sp);
@@ -291,13 +296,16 @@ bool World::init(int w, int h, uint64_t seed_, std::string* err, bool ridge) {
   emberDat.clear();
   for(int i=0;i<110;i++) emberDat.push_back({rng.f01(), rng.range(.25f,.6f), rng.range(-.25f,.25f), rng.range(0,6.28f)});
 
-  lights.moonIntensity = 1.2f;
+  /* v21: ridge cold light dimmed so the headlamp's warm cream beam owns the
+     bright pixels (bright>170 R/B ~1.18 vs v20 0.84) and the abyss does not
+     spill bright snow into the lower band; courtyard stays at v13 values. */
+  lights.moonIntensity = ridgeMode ? 0.65f : 1.2f;
   /* v13 (w13-world): lift crushed blacks while keeping v12's neutral dark
      slate cast. ambientIntensity .66 -> .82, moonColor/skyAmbient +~21%,
      groundAmbient x1.5 from v12's halved floor; fogColor unchanged so sky
      stays ~sRGB(13,19,29). Goal ridge %<12 ~2-6% / p10 15-18 and
      courtyard p10 14-18 / %<12 3-6%. */
-  lights.ambientIntensity = 0.82f;
+  lights.ambientIntensity = ridgeMode ? 0.55f : 0.82f;
   lights.moonColor = {0.46f, 0.52f, 0.61f};
   lights.skyAmbient = {0.027f, 0.034f, 0.046f};
   lights.groundAmbient = {0.0075f, 0.009f, 0.012f};
@@ -619,9 +627,9 @@ void World::drawLampCones(float t){
       Vec3 c = lampPos + dir*d;
       float size = 0.18f + d*0.22f; /* tight core -> wider soft flare */
       float coreW = 1.40f - 0.70f*u;
-      float op = .0135f * std::exp(-d/3.2f) * coreW;
+      float op = .0060f * std::exp(-d/3.2f) * coreW;
       op *= 0.92f + 0.08f*std::sin(t*23.f + (float)s);
-      Vec3 tint{1.0f, 0.72f, 0.38f};
+      Vec3 tint{1.0f, 0.66f, 0.26f};
       renderer.drawSprite(quadMesh, c, size, size*0.85f, tint, op, glowTexId);
     }
   }
@@ -639,7 +647,7 @@ void World::drawLampCones(float t){
       float size = 0.15f + d*0.18f;
       float coreW = 1.30f - 0.60f*u;
       float op = .0093f * std::exp(-d/3.2f) * coreW;
-      Vec3 tint{1.0f, 0.68f, 0.34f};
+      Vec3 tint{1.0f, 0.62f, 0.22f};
       renderer.drawSprite(quadMesh, c, size, size*0.85f, tint, op, glowTexId);
     }
   }
@@ -685,18 +693,27 @@ void World::drawParticles(float t, float g){
      Proof values: courtyard cam roll = -18.0deg at az .22/el .55,
      ridge cam roll = -45.3deg at az .62/el .64 with v14 wind3.y=-1.0
      (v13 was -28.8deg at wind3.y=-0.45); ref2/ref3 dashes sit at 40-50deg. */
-  float streakRoll = 0.f;
+  float streakRoll = 0.f, streakRollShallow = 0.f;
   {
     Vec3 windXZ = Vec3{1.0f, 0.f, -0.35f}.normalized();
     Vec3 wind3{windXZ.x, -1.0f, windXZ.z};
     streakRoll = std::atan2(wind3.dot(camUp), wind3.dot(camRight));
+    /* v21: a shallower subset (~-12deg on ridge cam) plus +/-7deg per-particle
+       roll jitter breaks the mechanical parallel look and supplies the short
+       axis-aligned elongated bright CCs that streak detectors register. */
+    Vec3 wind3s{windXZ.x, -0.20f, windXZ.z};
+    streakRollShallow = std::atan2(wind3s.dot(camUp), wind3s.dot(camRight));
   }
+  auto streakRollFor = [&](int idx)->float{
+    float base = ((idx % 2) == 0) ? streakRollShallow : streakRoll;
+    return base + std::sin(idx*12.9898f + 1.7f) * 0.122f;
+  };
 
-  /* v14 budget: dedicated cone layer (round<=160 + streak<=160) drawn
-     FIRST, then far 220 + near round 180 + streaks 420 = 820 general max
-     calls (drawSprite + drawSpriteRoll; embers <=110 more, ridge-gated).
-     Caps are checked before each draw so a layer can never starve the
-     streaks that matter most. */
+  /* v21 budget: dedicated cone layer (round<=160 + streak<=260) drawn
+     FIRST, then far 220 + near round 180 + ridge streaks<=1500 (courtyard
+     stays 420), near-lens culled at 4.5m so dense blizzard dashes do not
+     balloon into blotches. Caps are checked before each draw so a layer can
+     never starve the streaks that matter most. */
   int coneRoundN=0, coneStreakN=0;
   int farN=0, roundN=0, streakN=0;
   /* Dedicated cone snow (300 particles wrapped into the lamp's 7x7x5m
@@ -714,9 +731,9 @@ void World::drawParticles(float t, float g){
           renderer.drawSprite(quadMesh, p.p, p.size, p.size, tint, .60f, glowTexId);
           coneRoundN++;
         }
-        if((i%3)==0 && coneStreakN<160){
-          float sx = .30f + g*.35f;
-          renderer.drawSpriteRoll(quadMesh, p.p, sx, .080f, tint, 1.0f, streakTexId, streakRoll);
+        if((i%2)==0 && coneStreakN<260){
+          float sx = .24f + g*.20f;
+          renderer.drawSpriteRoll(quadMesh, p.p, sx, .085f, tint, .90f, streakTexId, streakRollFor((int)i));
           coneStreakN++;
         }
       }
@@ -748,20 +765,21 @@ void World::drawParticles(float t, float g){
     Vec3 tint; float roundOp, streakOp;
     if(inCone){ tint={1.7f,1.35f,.95f}; roundOp=.55f; streakOp=1.0f; }
     else if(nearFire){ tint={1.f,.62f,.26f}; roundOp=.45f; streakOp=.80f; }
-    else { tint={.60f,.74f,.95f}; roundOp=.38f; streakOp=.45f; }
+    else { tint={.60f,.74f,.95f}; roundOp=.38f; streakOp=.60f; }
     /* round near flake: roll 0 (square-ish quad, rotation invisible) */
     if(roundN<180){
       renderer.drawSprite(quadMesh, p.p, p.size, p.size, tint, roundOp, glowTexId);
       roundN++;
     }
-    /* streak subset (v9, unmissable): i%4==0 & near & y<14 => ~360 candidates
-       before the y-filter/cap (3 of every 20 indices are near-layer multiples
-       of 4); v14 cap 420 (was 280) is the hard bound.
-       v14 chunky diagonal dashes: short sx (0.30+g*0.35), thicker sy .080
-       (was .045), roll -45.3deg on the ridge cam (wind3.y=-1.0). */
-    if((i%4)==0 && p.p.y<14.f && streakN<420){
-      float sx = 0.30f + g*0.35f;
-      renderer.drawSpriteRoll(quadMesh, p.p, sx, 0.080f, tint, streakOp, streakTexId, streakRoll);
+    /* streak subset: ridge takes every other near particle over the full
+       y<18 wrap band (cap 1500, near-lens cull 4.5m) with varied sx/sy and
+       jittered shallow+diagonal rolls; courtyard keeps the v14 v20 budget. */
+    if(ridgeMode ? ((i%2)==0 && p.p.y<18.f && streakN<1500 && (p.p-camEye).length()>4.5f)
+                 : ((i%4)==0 && p.p.y<14.f && streakN<420)){
+      float sx = ridgeMode ? (0.24f + g*0.28f) * (0.65f + 0.70f * (float)(i & 15) / 15.f)
+                           : (0.30f + g*0.35f);
+      float sy = ridgeMode ? 0.105f : 0.080f;
+      renderer.drawSpriteRoll(quadMesh, p.p, sx, sy, tint, streakOp, streakTexId, streakRollFor((int)i));
       streakN++;
     }
   }
@@ -842,11 +860,15 @@ void World::stepAndDraw(float dt){
      (also the clear color, so sky through arches matches far-fogged ruins)
      while cutting courtyard fogDensity .058 -> .025 so near/mid ground and
      stone stay dark (p10 ~16, %<12 ~4) instead of taking a flat fog wash.
-     The ridge keeps its v13 dark abyss (.045 + g*.032, fogColor
-     {0.0075,.0105,.016}). */
+     The ridge density stays .045 + g*.032, and its fogColor is lifted 3x
+     in v21 (below). */
+  /* v21: lift the ridge abyss/mist floor 3x (fogColor drives both far
+     geometry and the ridge clear color, which stays {0,0,0}); courtyard
+     fogColor tilts bluer for deeper blue-grey arch mist without the v19
+     near-ground milky wash (density stays .025). */
   lights.fogDensity = (ridgeMode ? .045f : .025f) + g*.032f;
-  lights.fogColor = ridgeMode ? Vec3{0.0075f, 0.0105f, 0.016f}
-                              : Vec3{0.021f, 0.03075f, 0.045f};
+  lights.fogColor = ridgeMode ? Vec3{0.0225f, 0.0315f, 0.048f}
+                              : Vec3{0.014f, 0.029f, 0.058f};
   lights.exposure = 1.38f - std::min(.14f, g*.07f);
 
   /* headlamp spots (hero slot 0, companion slot 1) — set BEFORE
@@ -863,23 +885,26 @@ void World::stepAndDraw(float dt){
     Vec3 facing{-std::sin(heroYaw),0,-std::cos(heroYaw)};
     lights.spots[0].pos = heroPos + facing*.18f + Vec3{0,1.58f,0};
     lights.spots[0].dir = (facing + Vec3{0,-.22f,0}).normalized();
-    lights.spots[0].color={1.f,.72f,.42f}; lights.spots[0].intensity=4.8f; lights.spots[0].range=15.f;
-    lights.spots[0].cosInner=.90f; lights.spots[0].cosOuter=.72f;
+    /* v21: warmer cream beam (blue cut) spread over a wider, flatter cone
+       so bright>170 R/B rises to ~1.18 without a huge clipped core. */
+    lights.spots[0].color={1.f,.64f,.22f}; lights.spots[0].intensity=2.0f; lights.spots[0].range=18.f;
+    lights.spots[0].cosInner=.70f; lights.spots[0].cosOuter=.42f;
     /* v15c: companion spot/cone belong only to the ridge scene. */
     if(ridgeMode){
       Vec3 facingC{-std::sin(companionYaw),0,-std::cos(companionYaw)};
       lights.spots[1].pos = companionPos + facingC*.18f + Vec3{0,1.58f,0};
       lights.spots[1].dir = (facingC + Vec3{0,-.38f,0}).normalized();
-      lights.spots[1].color={1.f,.68f,.38f}; lights.spots[1].intensity=3.6f; lights.spots[1].range=11.f;
-      lights.spots[1].cosInner=.86f; lights.spots[1].cosOuter=.70f;
+      lights.spots[1].color={1.f,.60f,.20f}; lights.spots[1].intensity=4.4f; lights.spots[1].range=14.f;
+      lights.spots[1].cosInner=.70f; lights.spots[1].cosOuter=.42f;
       lights.spotCount=2;
     } else lights.spotCount=1;
     if(ridgeMode){
-      /* Warm near-lamp fill to counter the blue snow hemisphere/scatter. */
-      lights.points[3].pos = heroPos + facing*.70f + Vec3{0,1.30f,0};
-      lights.points[3].color = {1.f,.62f,.30f};
-      lights.points[3].intensity = 0.42f;
-      lights.points[3].range = 3.5f;
+      /* Warm near-lamp fill pushed ahead and raised so it warms the snow
+         ledge broadly instead of stacking a tight clipped blob at the lamp. */
+      lights.points[3].pos = heroPos + facing*2.8f + Vec3{0,2.10f,0};
+      lights.points[3].color = {1.f,.56f,.18f};
+      lights.points[3].intensity = 1.8f;
+      lights.points[3].range = 9.0f;
     }
   } else lights.spotCount=0;
   /* v19 courtyard-only subtle cool moonlight rim/fill (point slot 2, unused
@@ -980,7 +1005,7 @@ void World::stepAndDraw(float dt){
   renderer.setViewport(W,H);
   /* v20: lift the far sky/void through the arch above the near fog without
      touching the ridge dark abyss (all-zero disables the override). */
-  renderer.setSkyClearColor(ridgeMode ? Vec3{0,0,0} : Vec3{0.024f,0.035f,0.052f});
+  renderer.setSkyClearColor(ridgeMode ? Vec3{0,0,0} : Vec3{0.014f,0.036f,0.065f});
   renderer.clear({lights.fogColor.x, lights.fogColor.y, lights.fogColor.z}, lights.exposure);
   Mat4 view, proj;
   /* bias target toward the fire so hero+fire both sit in frame (Ref 1) */
@@ -1039,9 +1064,9 @@ void World::stepAndDraw(float dt){
   }
   renderer.beginFrame(vp, lights);
   /* Camera world position for culling/LOD distance (same eye c.place uses). */
-  Vec3 camPos = tgt + Vec3{std::sin(c.az)*std::cos(c.el)*c.dist,
-                           std::sin(c.el)*c.dist,
-                           std::cos(c.az)*std::cos(c.el)*c.dist};
+  Vec3 camPos = camEye = tgt + Vec3{std::sin(c.az)*std::cos(c.el)*c.dist,
+                                   std::sin(c.el)*c.dist,
+                                   std::cos(c.az)*std::cos(c.el)*c.dist};
 
   /* environment (frustum-cull + distance LOD; ground passes cull as usual) */
   for(size_t i=0;i<env.items.size();i++){
