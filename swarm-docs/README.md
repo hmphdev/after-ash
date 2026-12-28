@@ -1,9 +1,16 @@
 # After Ash — Swarm Coordination (Round 12)
 
 ## Read first
-- Reference images: `/root/After-Ash/swarm-docs/refs/ref1.jpg` (courtyard ruins + campfire), `ref2.jpg` and `ref3.jpg` (Deathzone ridge + headlamp + blizzard + teal ice).
-- Latest native frames for comparison: `/root/After-Ash/swarm-docs/refs/v10_court.jpg`, `v10_ridge_t2.jpg`, `ridge_lamp_walk10.jpg`, `court_trail10.jpg` (v11 frames will be added when rendered).
+- Original refs: `/root/After-Ash/swarm-docs/refs/ref1.jpg` (courtyard ruins + campfire), `ref2.jpg` and `ref3.jpg` (ridge + headlamp + blizzard + teal ice).
+- **New generated refs (Dec 28, 768×432):** `p1_arch_depth.jpg`, `p2_fire_banners.jpg`, `p3_heroine.jpg`, `p4_ground.jpg`, `p5_precipice.jpg`, `p6_lamp_burst.jpg`, `p7_ice_cliff.jpg`, `p8_road.jpg`, `p9_quiet_camp.jpg`, `p10_overlook.jpg`, `p11_swatches.jpg` — see `NEW-REFS-INDEX.md` and `REF-PROMPTS.md`. Ignore the small white 4-point sparkle bottom-right (UI watermark, not scene content).
+- Latest native frames for comparison: highest `vNN_*` JPGs in `swarm-docs/refs/` and `/tmp/opencode/`.
 - Stable engine docs: `/root/After-Ash/native/docs/`.
+
+## Image inspection (confirmed working Dec 28)
+Both the **coordinator** and **subagents** can call `read` on images. Prefer downscaled JPGs
+(≤768px long edge) — never read raw multi-MB source PNGs. Refs are in `swarm-docs/refs/`; latest
+rendered frames are in `/tmp/opencode/` and `swarm-docs/refs/vNN_*.jpg`. Ignore the small white
+4-point sparkle bottom-right of generated `p*.jpg` refs (UI watermark, not scene content).
 
 ## Worktree isolation
 Each agent works ONLY inside its assigned worktree:
