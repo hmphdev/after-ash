@@ -77,17 +77,20 @@ struct World {
      near layer 0.05/1.0, far layer 0.022/0.55 — no extra rng draws. */
   struct SnowP { Vec3 p; float vy, vx, phase; float size=0.05f; float fallScale=1.f; };
   std::vector<SnowP> snow;
-  /* Dedicated headlamp-cone blizzard particles (300): positions/velocities
-     derived from a sin-hash of the index at init (no rng draws, so
-     emberDat keeps its v11 per-seed values). advance() re-wraps them into
-     a 7x7x5m box 2.6m ahead of the hero each frame, and drawParticles
-     draws them BEFORE the capped general layers so cone snow never
-     starves under the far/round/streak caps. */
+  /* Dedicated headlamp-cone blizzard particles (420 in v14, was 300):
+     positions/velocities derived from a sin-hash of the index at init (no
+     rng draws, so emberDat keeps its v11 per-seed values). advance() re-wraps
+     them into a 7x7x5m box 2.6m ahead of the hero each frame, and
+     drawParticles draws them BEFORE the capped general layers so cone snow
+     never starves under the far/round/streak caps. */
   std::vector<SnowP> coneSnow;
   struct EmberP { float life, speed, drift, sway; };
   std::vector<EmberP> emberDat;
   unsigned emberVBO = 0, snowVBO = 0, streakVBO = 0;
   unsigned flameTexId = 0, glowTexId = 0, streakTexId = 0; /* set in init, cleared in shutdown */
+  /* v15 linear height maps (owned by World, released in shutdown): default
+     height for stone/rock and parallax on stone/ground/rock. */
+  unsigned stoneHeightTex = 0, groundHeightTex = 0, woodHeightTex = 0;
   float walkAmp = 0; /* 0 idle .. 1 walking; damps pose swings to rest */
   float simTime = 0;
 
