@@ -75,6 +75,25 @@ namespace aa {
    sheen), centred 0.55*hgt above the shoulder and slid along +v
    only as needed to keep every corner at s >= 0.02. Rng slots and
    slope/noise/rocks/spires/colliders/seating stay invariant.
+   v12 revision (teal ice cliff / jagged lip, geometry only):
+   - cornice (item 1) keeps its s in [-0.20, 0.55] shelf at crestH+.045
+     but gains deterministic along-t outer-lip undulation (0.25 m peak,
+     within 0.12..0.28), a squared-sine scalloped droop (0.16 m, within
+     0.12..0.25), and s-coordinate sine roughening (0.06 m, within
+     0.04..0.08), tapered to 0 at s=-0.20; all tri Ny > 0 (min 0.60).
+   - ONE new mat-23 DrawItem (item 11; items 11 -> 12, items 0..10
+     unchanged in order/material): a fractured ice shelf with flat
+     upward-facing facets (Ny > 0) spanning s in [0.25, 1.30] over
+     t in [0.05, 0.95] with a tapered outer wing to s = 1.95 for
+     t <= 0.35, lifted >= 0.20 m above the undulating cornice lip and
+     >= 0.15 m above the strip (no z-fight); 16 faceted ice teeth
+     along the lip (s 0.20..0.64, h 0.35..1.10, w 0.18..0.45,
+     leaning downslope +s) plus 4 small overhang ice chunks with
+     irregular angles. Zero Rng draws in the new item, so the entire
+     slope/noise/rocks/spires/collider stream and seating are invariant.
+   - latticeHash products are now unsigned (identical mod-2^32 bit
+     pattern, removes signed-overflow UB that let GCC -O2 elide loop
+     bounds in hash01).
    ridgeSurfaceHeightAt remains the analytic (noiseless) height and is
    exact for |s| <= 1 m, which covers both default figure positions
    (hero s = -0.17, companion s = -0.28 at t ~ 0.53..0.60). Heights
@@ -82,16 +101,19 @@ namespace aa {
    slightly vs v4 (gentle-slope shoulder is a little lower): hero
    (0.55,0.5) 1.882 -> 1.879 m (-2.9 mm), companion (-0.85,-0.15)
    1.746 -> 1.738 m (-7.8 mm), origin (0,0) 1.8189 m unchanged.
-   Items (11): [0] slope grid mat 4 (castShadow=false; keep at index 0:
+   Items (12): [0] slope grid mat 4 (castShadow=false; keep at index 0:
    World's draw loop never frustum-culls item 0, and its drawing reads
    item 0 as "the ground"; its mat-3/4 distance-LOD must NOT swap this
    item for a sphere in ridge mode),
-   [1] cornice snow lip mat 4 (v11: s in [-0.20, 0.55] shelf at crestH
-   +.045), [2] ice strip band mat 23 (v11: s in [0.30, 2.0], 14 cols,
-   tucked under the cornice edge), [3] merged ice slabs mat 23 (v11:
-   larger near-crest fins, 14 slabs), [4..8] rocks mat 3
+   [1] cornice snow lip mat 4 (v12: s in [-0.20, 0.55] shelf at crestH
+   +.045, roughened/undulating outer lip), [2] ice strip band mat 23
+   (v11: s in [0.30, 2.0], 14 cols, tucked under the cornice edge),
+   [3] merged ice slabs mat 23 (14 slabs; unchanged from v11),
+   [4..8] rocks mat 3
    (colliders r*1.05; all shrunk to r <= 0.9 and moved off the crest
-   walking line / camera foreground), [9..10] spires mat 2.
+   walking line / camera foreground), [9..10] spires mat 2,
+   [11] v12 fractured ice shelf + 16 teeth + 4 overhang chunks mat 23.
+   Exact mat order: 4 4 23 23 3 3 3 3 3 2 2 23.
    firePos is {0,0,0} (unused; World treats the headlamp separately).
    No colliders on the slope.
 
