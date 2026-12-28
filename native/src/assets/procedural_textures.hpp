@@ -26,6 +26,9 @@ struct ProceduralTextures {
   Image glow;     /* RGBA radial falloff sprite */
   Image streak;   /* RGBA elongated soft streak sprite, white, analytic alpha */
   Image clothNormal; /* tangent normal, weave */
+  Image iceAlbedo; /* 256, deep teal fractured ice (mat23) */
+  Image iceNormal; /* 256, tangent normal, faceted crack/strata ridges */
+  Image iceRough;  /* 256, grayscale roughness .12-.38 */
 };
 ProceduralTextures generateProceduralTextures(uint64_t seed);
 
