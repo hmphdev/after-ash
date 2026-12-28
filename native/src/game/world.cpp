@@ -155,7 +155,7 @@ bool World::init(int w, int h, uint64_t seed_, std::string* err, bool ridge) {
      (mat 3) and snow drifts (mat 4) get one; other items stay invalid.
      Rock: low sphere scaled (1,0.68,1) approximates the flattened rock
      silhouette; drift: low-seg sphere. Both are used only beyond 22m
-     where exponential fog (density ~0.040 base in v12) mostly hides the swap, and
+     where exponential fog (density ~0.045 base in v13) mostly hides the swap, and
      the choice is purely camera-distance so shots stay reproducible. */
   gpuEnvLod.clear();
   for(size_t i=0;i<env.items.size();i++){
@@ -218,23 +218,24 @@ bool World::init(int w, int h, uint64_t seed_, std::string* err, bool ridge) {
   for(int i=0;i<110;i++) emberDat.push_back({rng.f01(), rng.range(.25f,.6f), rng.range(-.25f,.25f), rng.range(0,6.28f)});
 
   lights.moonIntensity = 1.2f;
-  lights.ambientIntensity = 0.66f;
-  /* v12 (w12-world): deep-black + desaturate pass. Moon/ambient/fog are
-     pushed toward neutral dark slate (B/R ~1.2-1.6, was 1.8-3.1) so ridge
-     snow reads neutral-cool instead of saturated blue, while the dark navy
-     sky is kept (fogColor stays navy, just darker ~sRGB(13,19,29)). Ambient
-     floor halved so shadowed corners recover deep blacks. */
-  lights.moonColor = {0.38f, 0.43f, 0.50f};
-  lights.skyAmbient = {0.022f, 0.028f, 0.038f};
-  lights.groundAmbient = {0.005f, 0.006f, 0.008f};
+  /* v13 (w13-world): lift crushed blacks while keeping v12's neutral dark
+     slate cast. ambientIntensity .66 -> .82, moonColor/skyAmbient +~21%,
+     groundAmbient x1.5 from v12's halved floor; fogColor unchanged so sky
+     stays ~sRGB(13,19,29). Goal ridge %<12 ~2-6% / p10 15-18 and
+     courtyard p10 14-18 / %<12 3-6%. */
+  lights.ambientIntensity = 0.82f;
+  lights.moonColor = {0.46f, 0.52f, 0.61f};
+  lights.skyAmbient = {0.027f, 0.034f, 0.046f};
+  lights.groundAmbient = {0.0075f, 0.009f, 0.012f};
   lights.fogColor = {0.0075f, 0.0105f, 0.016f};
-  /* Fire slot 0: wider warm reach (range 6.5 -> 9.5) so the amber pool
-     spreads across the ground like ref1; flame tint untouched. */
-  lights.points[0].color = {1.0f, 0.48f, 0.15f}; lights.points[0].range=9.5f;
+  /* Fire slot 0: v12 range 9.5 -> 6.8 (and intensity 12.5 -> 6.5 in
+     stepAndDraw) so the amber pool stays local to the brazier instead of
+     washing the whole courtyard; flame tint untouched. */
+  lights.points[0].color = {1.0f, 0.48f, 0.15f}; lights.points[0].range=6.8f;
   lights.points[0].pos={env.firePos.x,.75f,env.firePos.z};
-  /* v12 slot 1: low warm bounce off the brazier floor (warms ground/rock
-     shadow side); courtyard-only at draw time via pointCount. */
-  lights.points[1].color = {1.0f, 0.40f, 0.10f}; lights.points[1].range=5.f;
+  /* v13 slot 1: low warm bounce tightened 5 -> 3.8m (intensity 3.5 -> 1.2
+     in stepAndDraw), still flicker-synced and courtyard-only. */
+  lights.points[1].color = {1.0f, 0.40f, 0.10f}; lights.points[1].range=3.8f;
   lights.points[1].pos={env.firePos.x, .22f, env.firePos.z};
   lights.pointCount=1;
   if(ridgeMode){
@@ -449,16 +450,16 @@ void World::advance(float dt){
 }
 
 void World::drawFlames(float t, float flick, float g){
-  /* v12 (audit #1 + #4): kSpriteFS tonemaps t.rgb*uTint before additive
-     blend, so v11's ~1.0 linear tints + .20-.26 opacity capped the flame
-     at ~+40 sRGB (invisible inside the tripod). HDR tints (2.4..3.8) and
-     .70-.95 opacity restore a >=220 sRGB core with bloom halo. Sizes kept. */
+  /* v13: outer/mid HDR tints scaled x0.85 (v12 2.4..3.4 -> 2.05..2.90)
+     and the gust-leaning tongues x0.85 to stop bloom flooding the lower
+     frame; core + hot-core tongue tints stay at v12 levels so the visible
+     flame core keeps >=220 sRGB over >=300px. Sizes/opacities kept. */
   struct FL{ float s; Vec3 tint; float op; float y; };
   FL defs[4] = {
-    {0.62f, {2.4f,1.05f,0.30f}, .70f, .54f},
-    {0.40f, {3.0f,1.50f,0.45f}, .80f, .62f},
-    {0.28f, {3.4f,1.80f,0.60f}, .85f, .70f},
-    {0.12f, {3.6f,2.00f,0.70f}, .95f, .76f},
+    {0.62f, {2.05f,0.89f,0.26f}, .70f, .54f},
+    {0.40f, {2.55f,1.28f,0.38f}, .80f, .62f},
+    {0.28f, {2.90f,1.53f,0.51f}, .85f, .70f},
+    {0.12f, {3.60f,2.00f,0.70f}, .95f, .76f},
   };
   if(!flameTexId) flameTexId = uploadTexture(tex.flame, true); /* member, set in init */
   for(int i=0;i<4;i++){
@@ -487,19 +488,20 @@ void World::drawFlames(float t, float flick, float g){
       Vec3 c{ env.firePos.x + .06f + std::sin(t*9.f+ph)*.04f + g*.10f,
               .72f + .06f*(float)i + std::cos(t*10.f+ph)*.03f,
               env.firePos.z + std::cos(t*6.f+ph)*.04f };
-      renderer.drawSpriteRoll(quadMesh, c, sc*.75f, sc*1.35f, {2.8f,1.35f,.38f}, .80f - g*.12f, flameTexId, leanRoll);
+      renderer.drawSpriteRoll(quadMesh, c, sc*.75f, sc*1.35f, {2.38f,1.15f,.32f}, .80f - g*.12f, flameTexId, leanRoll);
     }
   }
-  /* Ember pool glow on ground: inner r .55m op .28, outer r 1.9m op .12
-     (discMesh radius 1.5m => scale .3667 / 1.2667). HDR amber warm bounce. */
+  /* v13 ember pool glow on ground: inner r .45m op .20 (v12 .55/.28),
+     outer r 1.4m op .07 (v12 1.9/.12) — discMesh radius 1.5m =>
+     scale .30 / .9333. Tints kept so the inner core stays amber. */
   if(!glowTexId) glowTexId = uploadTexture(tex.glow, true); /* member, set in init */
-  Mat4 gmIn = Mat4::fromTRS({env.firePos.x, .03f, env.firePos.z}, { -3.14159265f/2.f,0,0 }, {.3667f,.3667f,.3667f});
+  Mat4 gmIn = Mat4::fromTRS({env.firePos.x, .03f, env.firePos.z}, { -3.14159265f/2.f,0,0 }, {.30f,.30f,.30f});
   Material em; em.map=glowTexId; em.hasMap=true; em.additive=true;
-  em.opacity = .28f + flick*.05f + warm*.08f;
+  em.opacity = .20f + flick*.035f + warm*.06f;
   em.albedoTint = {2.2f,.95f,.28f};
   renderer.drawSolid(discMesh, gmIn, em);
-  Mat4 gmOut = Mat4::fromTRS({env.firePos.x, .025f, env.firePos.z}, { -3.14159265f/2.f,0,0 }, {1.2667f,1.2667f,1.2667f});
-  em.opacity = .12f + flick*.03f + warm*.05f;
+  Mat4 gmOut = Mat4::fromTRS({env.firePos.x, .025f, env.firePos.z}, { -3.14159265f/2.f,0,0 }, {.9333f,.9333f,.9333f});
+  em.opacity = .07f + flick*.02f + warm*.03f;
   em.albedoTint = {1.8f,.62f,.16f};
   renderer.drawSolid(discMesh, gmOut, em);
 }
@@ -511,9 +513,9 @@ void World::drawLampCones(float t){
      seated in ridge mode, so lamp height (1.58 above it) is correct in
      both scenes. Glow sprites are billboards, so the beam reads from any
      camera angle; opacity decays exp(-t/3.2) while size grows linearly,
-     approximating a scattering cone. v12: same total additive budget
-     (~0.0833 vs v11 0.0850), redistributed for a brighter warm-white core
-     near the lamp and a tighter amber tail (beam SHAPE, not brightness). */
+     approximating a scattering cone. v13: warm-white tint lift toward ref2
+     (hero {1,.90,.72}, companion {1,.86,.66}); per-step opacity/size and
+     the v12 total additive budget (~0.08335) are unchanged, so no blowout. */
   if(!glowTexId) glowTexId = uploadTexture(tex.glow, true); /* member, set in init */
   if(!lampOn) return;
   const int STEPS = 7;
@@ -533,8 +535,7 @@ void World::drawLampCones(float t){
       float coreW = 1.40f - 0.70f*u;
       float op = .0135f * std::exp(-d/3.2f) * coreW;
       op *= 0.92f + 0.08f*std::sin(t*23.f + (float)s);
-      float core = std::exp(-d*d/2.2f);
-      Vec3 tint{1.0f, 0.86f + 0.10f*core, 0.58f + 0.26f*core};
+      Vec3 tint{1.0f, 0.90f, 0.72f};
       renderer.drawSprite(quadMesh, c, size, size*0.85f, tint, op, glowTexId);
     }
   }
@@ -551,8 +552,7 @@ void World::drawLampCones(float t){
       float size = 0.15f + d*0.18f;
       float coreW = 1.30f - 0.60f*u;
       float op = .0093f * std::exp(-d/3.2f) * coreW;
-      float core = std::exp(-d*d/2.2f);
-      Vec3 tint{1.0f, 0.80f + 0.10f*core, 0.52f + 0.24f*core};
+      Vec3 tint{1.0f, 0.86f, 0.66f};
       renderer.drawSprite(quadMesh, c, size, size*0.85f, tint, op, glowTexId);
     }
   }
@@ -605,8 +605,8 @@ void World::drawParticles(float t, float g){
     streakRoll = std::atan2(wind3.dot(camUp), wind3.dot(camRight));
   }
 
-  /* v12 budget: dedicated cone layer (round<=120 + streak<=100) drawn
-     FIRST, then far 220 + near round 180 + streaks 220 = 620 general max
+  /* v13 budget: dedicated cone layer (round<=120 + streak<=100) drawn
+     FIRST, then far 220 + near round 180 + streaks 280 = 680 general max
      calls (drawSprite + drawSpriteRoll; embers <=110 more, ridge-gated).
      Caps are checked before each draw so a layer can never starve the
      streaks that matter most. */
@@ -641,7 +641,7 @@ void World::drawParticles(float t, float g){
     bool isFar = p.fallScale < 0.99f;
     if(isFar){
       if(farN>=220) continue;
-      /* shader fog fade (density .040+g*.032) does the depth dimming */
+      /* shader fog fade (density .045+g*.032) does the depth dimming */
       renderer.drawSprite(quadMesh, p.p, p.size, p.size, {0.52f,0.58f,0.68f}, .20f, glowTexId);
       farN++;
       continue;
@@ -661,7 +661,7 @@ void World::drawParticles(float t, float g){
     Vec3 tint; float roundOp, streakOp;
     if(inCone){ tint={1.7f,1.35f,.95f}; roundOp=.55f; streakOp=1.0f; }
     else if(nearFire){ tint={1.f,.62f,.26f}; roundOp=.45f; streakOp=.80f; }
-    else { tint={.55f,.68f,.88f}; roundOp=.38f; streakOp=.38f; }
+    else { tint={.60f,.74f,.95f}; roundOp=.38f; streakOp=.45f; }
     /* round near flake: roll 0 (square-ish quad, rotation invisible) */
     if(roundN<180){
       renderer.drawSprite(quadMesh, p.p, p.size, p.size, tint, roundOp, glowTexId);
@@ -669,9 +669,9 @@ void World::drawParticles(float t, float g){
     }
     /* streak subset (v9, unmissable): i%4==0 & near & y<14 => ~360 candidates
        before the y-filter/cap (3 of every 20 indices are near-layer multiples
-       of 4); cap 220 is the hard bound.
+       of 4); v13 cap 280 (was 220) is the hard bound.
        Length grows with gust: (0.55+g*0.75) ~0.55 calm .. ~1.30 at g=1. */
-    if((i%4)==0 && p.p.y<14.f && streakN<220){
+    if((i%4)==0 && p.p.y<14.f && streakN<280){
       float sx = 0.55f + g*0.75f;
       renderer.drawSpriteRoll(quadMesh, p.p, sx, 0.045f, tint, streakOp, streakTexId, streakRoll);
       streakN++;
@@ -737,42 +737,40 @@ void World::stepAndDraw(float dt){
   float flick = std::sin(t*11.3f)*.5f + std::sin(t*23.7f+1.7f)*.3f + std::sin(t*5.1f)*.2f;
   /* fire light slot 0 */
   lights.points[0].pos = {env.firePos.x + std::sin(t*7.f)*.03f, .75f+flick*.02f, env.firePos.z + std::cos(t*6.f)*.03f};
-  /* v9 base 8.5 (was 7.5); flick/gust/warm coeffs scaled x1.133 proportionally.
-     Blizzard round: flick coeff x1.4 -> 2.1 (1.51*1.4=2.114, rounded).
-     v12: base 12.5 (x1.47) + range 6.5->9.5 so the amber pool reaches
-     ~0.18W radius (ref1); flick 3.2 (2.1*1.47=3.09, rounded up), gust/warm
-     scaled proportionally; 15.5 cap keeps the brightest snow off >250 L. */
-  lights.points[0].intensity = std::min(15.5f, std::max(2.f, 12.5f + flick*3.2f - g*3.5f + warm*4.2f));
+  /* v13: v12's 12.5 + range 9.5 washed the whole courtyard warm (48.55%
+     vs ref1 10.56%); cut to base 6.5, flick 1.8, gust 1.8, warm 2.0 with
+     range 6.8 (init) and an 8.5 cap. Keeps the amber pool local (~0.23W)
+     and kills the orange wash; flame core tints unchanged. */
+  lights.points[0].intensity = std::min(8.5f, std::max(2.f, 6.5f + flick*1.8f - g*1.8f + warm*2.0f));
   if(ridgeMode) lights.points[0].intensity = 0.f;
-  /* v12 slot 1: low warm bounce, flicker-synced with the flame */
+  /* v13 slot 1: low warm bounce tightened 3.5 -> 1.2 (flick .9 -> .3,
+     gust .8 -> .3, warm 1.1 -> .4; range 3.8), flicker-synced */
   if(!ridgeMode){
-    lights.points[1].intensity = std::max(.6f, 3.5f + flick*0.9f - g*0.8f + warm*1.1f);
+    lights.points[1].intensity = std::max(.6f, 1.2f + flick*0.3f - g*0.3f + warm*0.4f);
   }
-  lights.fogDensity = .040f + g*.032f; /* v12 (was .048 + g*.032) */
+  lights.fogDensity = .045f + g*.032f; /* v13 (was .040 + g*.032) */
   lights.exposure = 1.38f - std::min(.14f, g*.07f);
 
   /* headlamp spots (hero slot 0, companion slot 1) — set BEFORE
      beginFrame so they apply this frame. Spot-only (no point fill):
      v12 pointCount = 2 courtyard (fire slot 0 + low warm bounce slot 1,
      both flicker-synced) / 1 ridge (slot 0 intensity 0).
-     v12 spot fix (v11 clipped-white diagnosis): 13 -> 3.4 hero / 2.8
-     companion, shorter ranges 20->15 / 14->11, softer cosOuter
-     .84->.72 / .82->.70, warm-white tint {1,.88,.70} / {1,.84,.66}.
-     ACES + exposure 1.38 on snow albedo ~0.6-0.9 saturates above ~225
-     already near intensity 5, so we cut well below the suggested 4.5-6.0
-     to eliminate the 3.57% clipped blob (>250 L) while the wider cone
-     keeps a 2.4-4.5% warm forward pool (p99 target 195-218). */
+     v13 warm-white brightening: 3.4 -> 5.2 hero / 2.8 -> 4.0 companion
+     with whiter tints {1,.94,.82} / {1,.90,.76} (v12 {1,.88,.70} /
+     {1,.84,.66}) so bright L>170 pixels reach R/B >=1.04 (v12 0.909).
+     v12 p99 220 gives ACES headroom for the ~1.5x spot lift while keeping
+     %>250 near zero; ranges/cosOuter untouched. */
   lights.pointCount = ridgeMode ? 1 : 2;
   if(lampOn){
     Vec3 facing{-std::sin(heroYaw),0,-std::cos(heroYaw)};
     lights.spots[0].pos = heroPos + facing*.18f + Vec3{0,1.58f,0};
     lights.spots[0].dir = (facing + Vec3{0,-.22f,0}).normalized();
-    lights.spots[0].color={1.f,.88f,.70f}; lights.spots[0].intensity=3.4f; lights.spots[0].range=15.f;
+    lights.spots[0].color={1.f,.94f,.82f}; lights.spots[0].intensity=5.2f; lights.spots[0].range=15.f;
     lights.spots[0].cosInner=.90f; lights.spots[0].cosOuter=.72f;
     Vec3 facingC{-std::sin(companionYaw),0,-std::cos(companionYaw)};
     lights.spots[1].pos = companionPos + facingC*.18f + Vec3{0,1.58f,0};
     lights.spots[1].dir = (facingC + Vec3{0,-.38f,0}).normalized();
-    lights.spots[1].color={1.f,.84f,.66f}; lights.spots[1].intensity=2.8f; lights.spots[1].range=11.f;
+    lights.spots[1].color={1.f,.90f,.76f}; lights.spots[1].intensity=4.0f; lights.spots[1].range=11.f;
     lights.spots[1].cosInner=.86f; lights.spots[1].cosOuter=.70f;
     lights.spotCount=2;
   } else lights.spotCount=0;
