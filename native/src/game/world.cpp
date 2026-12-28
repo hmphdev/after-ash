@@ -93,12 +93,16 @@ bool World::init(int w, int h, uint64_t seed_, std::string* err, bool ridge) {
   /* raw linear, NOT L(): snow albedo already decodes ~(0.65,0.72,0.83) linear */
   materials[4].albedoTint={0.85f,0.90f,1.0f}; materials[4].normalScale=1.0f;
   materials[4].metallic=0.f; materials[4].snowSparkle=1.0f;
-  /* 5 wood — bark/rough-hewn timber (snow-tree bark halves use mat 5/6 too) */
+  /* 5 wood — bark/rough-hewn timber (snow-tree bark halves use mat 5/6 too).
+     v15c: raw LINEAR bark tints (1.6-2.8x brighter in linear than the old
+     L(.45,.38,.30)/L(.30,.25,.20) = (.173,.119,.071)/(.070,.048,.029)) so
+     the snow-tree trunks/boughs read against the dark moonlit background.
+     Bark normal + rough PBR bindings are kept intact below. */
   materials[5].map=wMap; materials[5].normal=woodNormalTex; materials[5].rough=woodRoughTex;
   materials[5].hasMap=materials[5].hasNormal=materials[5].hasRough=true;
-  materials[5].albedoTint=L(0.45f,0.38f,0.30f); materials[5].normalScale=0.8f;
+  materials[5].albedoTint={0.28f,0.24f,0.20f}; materials[5].normalScale=0.8f;
   /* 6 woodDark — inherits albedo + bark normal + rough ids from materials[5] */
-  materials[6]=materials[5]; materials[6].albedoTint=L(0.30f,0.25f,0.20f);
+  materials[6]=materials[5]; materials[6].albedoTint={0.20f,0.17f,0.14f};
   /* 7 iron */
   materials[7].albedoTint=L(0.24f,0.27f,0.31f); materials[7].roughness=.5f; materials[7].metallic=.8f;
   /* 8 banner */
@@ -302,9 +306,9 @@ bool World::init(int w, int h, uint64_t seed_, std::string* err, bool ridge) {
        v=(.486,-.874) = .903 > 0 (ice s>0 stays frame-right);
        forwardXZ=(-sin .62,-cos .62)=(-.581,-.814); dot with -u=(-.874,-.486)
        = .903 > .75 (view still recedes along the crest). */
-    cam.az = 0.62f;
-    cam.el = 0.64f;
-    cam.dist = 12.8f;
+    cam.az = 0.48f;
+    cam.el = 0.50f;
+    cam.dist = 9.4f;
     lights.points[0].intensity = 0.f;
   }
   simTime=0;
@@ -421,8 +425,9 @@ void World::advance(float dt){
   footprints.update(simTime); /* cull prints older than kLifetime (dirties only on cull) */
   /* gust update once per advance using simTime base */
   updateGust(dt, simTime);
-  /* companion: ridge follow (trails 1.35m behind hero, prints trail) else
-     idle-turn toward hero (same yaw convention as movement) */
+  /* companion: ridge follow only (trails 1.35m behind hero, prints trail).
+     v15c: courtyard (Ref1) has ONE heroine — no companion simulation,
+     draw, shadow caster, lamp spot/cone or rope when !ridgeMode. */
   if(ridgeMode){
     float fhx = -std::sin(heroYaw), fhz = -std::cos(heroYaw);
     float ax = heroPos.x - fhx*1.35f;
@@ -446,9 +451,6 @@ void World::advance(float dt){
       }
     }
     companionPos.y = ridgeSurfaceHeightAt(companionPos.x, companionPos.z);
-  } else {
-    float ty = std::atan2(-(heroPos.x-companionPos.x), -(heroPos.z-companionPos.z));
-    companionYaw = approachAngle(companionYaw, ty, dt*.6f);
   }
   /* snow fall (used even without draw so probes match). v12: wrap boxes are
      recentred on the hero (±10m XZ, y 0..10) so flakes keep filling the
@@ -568,9 +570,10 @@ void World::drawLampCones(float t){
       renderer.drawSprite(quadMesh, c, size, size*0.85f, tint, op, glowTexId);
     }
   }
-  /* companion cone (3.8m, dimmer, no flicker):
+  /* companion cone (3.8m, dimmer, no flicker) — ridge only (v15c courtyard
+     hides companion entirely):
      v12: .0093*exp(-d/3.2)*(1.30-0.60*u) -> sum ~0.0360 (v11 .0364). */
-  {
+  if(ridgeMode){
     Vec3 facing{-std::sin(companionYaw), 0, -std::cos(companionYaw)};
     Vec3 lampPos = companionPos + facing*.18f + Vec3{0, 1.58f, 0};
     Vec3 dir = (facing + Vec3{0, -.38f, 0}).normalized();
@@ -729,6 +732,8 @@ void World::drawParticles(float t, float g){
 }
 
 void World::drawRope(){
+  /* v15c: Ref1 courtyard has NO companion and NO rope — ridge only. */
+  if(!ridgeMode) return;
   /* rope as solid thin boxes (unit cube scaled per segment): visible from
      all sides, unlike the old flat quads which vanished edge-on. */
   if(!ropeMesh.valid() || materials.size()<=22) return;
@@ -795,12 +800,15 @@ void World::stepAndDraw(float dt){
     lights.spots[0].dir = (facing + Vec3{0,-.22f,0}).normalized();
     lights.spots[0].color={1.f,.80f,.50f}; lights.spots[0].intensity=7.5f; lights.spots[0].range=15.f;
     lights.spots[0].cosInner=.90f; lights.spots[0].cosOuter=.72f;
-    Vec3 facingC{-std::sin(companionYaw),0,-std::cos(companionYaw)};
-    lights.spots[1].pos = companionPos + facingC*.18f + Vec3{0,1.58f,0};
-    lights.spots[1].dir = (facingC + Vec3{0,-.38f,0}).normalized();
-    lights.spots[1].color={1.f,.76f,.45f}; lights.spots[1].intensity=5.5f; lights.spots[1].range=11.f;
-    lights.spots[1].cosInner=.86f; lights.spots[1].cosOuter=.70f;
-    lights.spotCount=2;
+    /* v15c: companion spot/cone belong only to the ridge scene. */
+    if(ridgeMode){
+      Vec3 facingC{-std::sin(companionYaw),0,-std::cos(companionYaw)};
+      lights.spots[1].pos = companionPos + facingC*.18f + Vec3{0,1.58f,0};
+      lights.spots[1].dir = (facingC + Vec3{0,-.38f,0}).normalized();
+      lights.spots[1].color={1.f,.76f,.45f}; lights.spots[1].intensity=5.5f; lights.spots[1].range=11.f;
+      lights.spots[1].cosInner=.86f; lights.spots[1].cosOuter=.70f;
+      lights.spotCount=2;
+    } else lights.spotCount=1;
     if(ridgeMode){
       /* Warm near-lamp fill to counter the blue snow hemisphere/scatter. */
       lights.points[3].pos = heroPos + facing*.70f + Vec3{0,1.30f,0};
@@ -856,8 +864,9 @@ void World::stepAndDraw(float dt){
       }
       for(size_t i=0;i<hm.size() && i<gpuHero.size();i++)
         if(gpuHero[i].valid()) renderer.drawDepth(gpuHero[i], hm[i]);
-      for(size_t i=0;i<cm.size() && i<gpuCompanion.size();i++)
-        if(gpuCompanion[i].valid()) renderer.drawDepth(gpuCompanion[i], cm[i]);
+      if(ridgeMode)
+        for(size_t i=0;i<cm.size() && i<gpuCompanion.size();i++)
+          if(gpuCompanion[i].valid()) renderer.drawDepth(gpuCompanion[i], cm[i]);
       renderer.endFireShadowPass();
     }
   }
@@ -886,8 +895,9 @@ void World::stepAndDraw(float dt){
       }
       for(size_t i=0;i<hm.size() && i<gpuHero.size();i++)
         if(gpuHero[i].valid()) renderer.drawDepth(gpuHero[i], hm[i]);
-      for(size_t i=0;i<cm.size() && i<gpuCompanion.size();i++)
-        if(gpuCompanion[i].valid()) renderer.drawDepth(gpuCompanion[i], cm[i]);
+      if(ridgeMode)
+        for(size_t i=0;i<cm.size() && i<gpuCompanion.size();i++)
+          if(gpuCompanion[i].valid()) renderer.drawDepth(gpuCompanion[i], cm[i]);
       renderer.endShadowPass();
     }
   }
@@ -902,7 +912,7 @@ void World::stepAndDraw(float dt){
     float tgtZ = heroPos.z*0.7f + companionPos.z*0.3f;
     tgt = Vec3{tgtX, ridgeSurfaceHeightAt(tgtX, tgtZ)+1.0f, tgtZ};
   } else {
-    tgt = Vec3{heroPos.x + (env.firePos.x-heroPos.x)*.30f, 1.05f, heroPos.z + (env.firePos.z-heroPos.z)*.30f};
+    tgt = Vec3{heroPos.x + (env.firePos.x-heroPos.x)*.83f, 1.30f, heroPos.z + (env.firePos.z-heroPos.z)*.83f};
   }
   /* gentle breathe */
   CameraRig c = cam;
@@ -957,11 +967,12 @@ void World::stepAndDraw(float dt){
       if(mid<0||mid>=(int)materials.size()||!gpuHero[i].valid()) continue;
       renderer.drawSolid(gpuHero[i], hm[i], materials[mid]);
     }
-    for(size_t i=0;i<companionFigure.parts.size() && i<gpuCompanion.size();i++){
-      int mid = companionFigure.parts[i].material;
-      if(mid<0||mid>=(int)materials.size()||!gpuCompanion[i].valid()) continue;
-      renderer.drawSolid(gpuCompanion[i], cm[i], materials[mid]);
-    }
+    if(ridgeMode)
+      for(size_t i=0;i<companionFigure.parts.size() && i<gpuCompanion.size();i++){
+        int mid = companionFigure.parts[i].material;
+        if(mid<0||mid>=(int)materials.size()||!gpuCompanion[i].valid()) continue;
+        renderer.drawSolid(gpuCompanion[i], cm[i], materials[mid]);
+      }
   }
   drawRope();
   drawLampCones(t);
