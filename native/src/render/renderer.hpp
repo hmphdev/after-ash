@@ -84,7 +84,7 @@ struct Renderer {
   unsigned progFlat = 0;    /* unlit color (silhouettes, rope, streaks) */
   unsigned progSprite = 0;  /* additive billboarded quads */
   unsigned progDepth = 0;   /* pos-only depth pass for shadow casters */
-  unsigned progPost = 0;    /* fullscreen bloom+vignette+grain (display-space) */
+  unsigned progPost = 0;    /* fullscreen bloom+split-tone grade+vignette+grain (display-space) */
   /* Shadow map state: depth texture + FBO, size actually allocated. */
   unsigned shadowTex = 0;
   unsigned shadowFBO = 0;
@@ -131,14 +131,16 @@ struct Renderer {
      or the transformed bound sphere intersects (or is inside) the frustum. */
   bool frustumVisible(const GpuMesh& gm, const Mat4& model) const;
   /* Final post pass: copy the current framebuffer into an internal
-     RGBA8 texture, then draw a fullscreen bloom+vignette+film-grain
-     triangle back into the currently bound FBO (same binding, restored).
-     Works on display values — the scene is already ACES-tonemapped and
-     sRGB-encoded by the solid/flat/sprite shaders, so no tonemap here.
-     No-op if the post program/texture is unavailable or vpW/vpH unset.
-     Caller must setViewport() first (world already does).
-     bloom is display-referred (post-tonemap) cheap bloom: soft 9-tap
-     bright-pass blur added with weight bloom (0 = off). */
+     RGBA8 texture, then draw a fullscreen bloom+split-tone-grade+
+     vignette+film-grain triangle back into the currently bound FBO
+     (same binding, restored). Works on display values — the scene is
+     already ACES-tonemapped and sRGB-encoded by the solid/flat/sprite
+     shaders, so no tonemap here. No-op if the post program/texture is
+     unavailable or vpW/vpH unset. Caller must setViewport() first
+     (world already does). bloom is display-referred (post-tonemap)
+     cheap bloom: weighted 17-tap bright-pass blur (soft outer halo)
+     added with weight bloom (0 = off). Grade: shadow-floor crush +
+     blue-cast neutralization + warm highlights / navy shadows. */
   void drawPost(float time, float vignette = 0.30f, float grain = 0.045f, float bloom = 0.40f);
   /* Billboarded sprite: center + sizeXZ world units, yaw-locked to camera. */
   void drawSprite(const GpuMesh& quad, const Vec3& center, float sizeX, float sizeY,
