@@ -503,23 +503,37 @@ void main(){
     col += directLight(Lp/d, uPointColor[i]*att*PI,
                        N, V, albedo, roughness, metallic, F0,
                        (i == 0) ? fireSpecMul : 1.0) * vis;
+    /* v21 upward-ground-only warm fire bounce: adds 2.0x the fire's diffuse
+       term on ground/rock/timber faces (smoothstep(0.55,0.92,N.y)), keeping
+       the same fire-shadow visibility vis so the radial shadow fan stays
+       crisp. Upright charcoal cloth/skin (N.y ~ 0) gets 0, preserving the
+       v20 dark-coat look. */
+    if(i == 0)
+      col += uPointColor[i] * att * albedo * max(dot(N, Lp/d), 0.0)
+           * vis * 2.0 * smoothstep(0.55, 0.92, N.y);
     if(isSnowMaterial()){
       col += min(snowScatter(Lp/d, uPointColor[i]*att*PI, N, albedo) * vis,
                  vec3(0.20));
     }
-    /* v20 shadow- and albedo-weighted fire in-scatter (point slot 0 only):
-       the old unshadowed albedo-independent 0.025 wash orange-washed dark
-       charcoal cloth/skin. Upright faces now get only 0.008 * vis, further
-       weighted by albedo luminance (0.35..1.0), while upward ground/rocks
-       and the immediate fire pool (d < 1.10..1.55 m) keep 0.025 so the
-       radial warm pool and timber shadow fan survive. Reuses point 0. */
+    /* v20 shadow- and albedo-weighted fire in-scatter (point slot 0 only),
+       plus v21 wide upward-ground warm bounce: the old unshadowed
+       albedo-independent 0.025 wash orange-washed dark charcoal cloth/skin.
+       Upright faces now get only 0.008 * vis, further weighted by albedo
+       luminance (0.35..1.0); upward ground/rocks and the immediate fire
+       pool keep a reduced 0.018 base (avoids over-brightening the core)
+       while a wider 0.020 * (1 - smoothstep(1.55,4.20,d)) term gated by
+       smoothstep(0.55,0.92,N.y) spreads the warm pool outward onto ground
+       and timber. Shadow visibility vis is preserved throughout. */
     float fireHazeUp = smoothstep(0.05, 0.65, N.y);
     float fireHazePool = 1.0 - smoothstep(1.10, 1.55, d);
     float fireHazeAlb = smoothstep(0.012, 0.034, dot(albedo, vec3(0.2126, 0.7152, 0.0722)));
+    float fireGroundUp = smoothstep(0.55, 0.92, N.y);
+    float fireWidePool = 1.0 - smoothstep(1.55, 4.20, d);
     if(i == 0)
       col += uPointColor[i] * att
-           * mix(0.008 * vis * mix(0.35, 1.0, fireHazeAlb),
-                 0.025, max(fireHazeUp, fireHazePool));
+           * (mix(0.008 * vis * mix(0.35, 1.0, fireHazeAlb),
+                  0.018, max(fireHazeUp, fireHazePool))
+              + 0.020 * fireGroundUp * fireWidePool);
   }
   /* Spotlights (headlamp cones): point attenuation + cone falloff.
      Shadows ignored in v1 (no shadowVisibility term). */
@@ -735,18 +749,24 @@ vec3 auroraCurtain(vec2 uv, float t){
   float fringe = smoothstep(0.01, 0.10, d)
                * (1.0 - smoothstep(0.10, 0.27, d)) * band * (0.45 + 0.55*rayA);
   return vec3(0.08, 0.55, 0.42) * (0.235 * mask)
-       + vec3(0.18, 0.12, 0.45) * (0.070 * fringe);
+       + vec3(0.18, 0.12, 0.45) * (0.105 * fringe);
 }
 void main(){
   vec4 c = texture(uScene, vUv);
   vec3 col = c.rgb;
-  /* v17: additive display-space aurora on dark sky only. skyGate hits 0 at
-     lum >= 0.18, so bright snow, fire, headlamp beam and hero are untouched. */
+  /* v21: additive display-space aurora on the upper dark sky only. The
+     v17 skyGate (lum >= 0.18) went fully dark once skyClearColor lifted the
+     sky to ~0.16 display lum. Raise the luminance cutoff to 0.30..0.44 and
+     require vUv.y >= 0.64..0.84 plus 1.8x strength / stronger violet upper
+     fringe, so a subtle cold teal/violet curtain reads in the upper dark
+     sky while blue-grey arch mist, bright snow, fire and hero stay clean. */
   if(uAurora > 0.001){
     float skyLum = dot(col, vec3(0.2126, 0.7152, 0.0722));
-    float skyGate = 1.0 - smoothstep(0.135, 0.18, skyLum);
+    float skyGate = (1.0 - smoothstep(0.30, 0.44, skyLum))
+                  * smoothstep(0.64, 0.84, vUv.y);
     float aurTime = floor(uTime*24.0)/24.0;
-    col += auroraCurtain(vUv, aurTime) * (clamp(uAurora, 0.0, 1.25) * skyGate);
+    col += auroraCurtain(vUv, aurTime)
+         * (1.8 * clamp(uAurora, 0.0, 1.25) * skyGate);
   }
   if(uBloom > 0.0){
     vec2 texel = 1.0 / max(uRes, vec2(1.0));

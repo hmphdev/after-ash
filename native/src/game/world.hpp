@@ -111,6 +111,9 @@ private:
      Defaults are axis-aligned so a draw with no prior place() stays sane. */
   Vec3 camRight{1.f, 0.f, 0.f};
   Vec3 camUp{0.f, 1.f, 0.f};
+  /* Camera eye for the current frame (set alongside camPos in stepAndDraw);
+     drawParticles culls extreme near-lens snow streaks with it. */
+  Vec3 camEye{0.f, 0.f, 0.f};
   void updateFigurePoses(float dt);
   float updateGust(float dt, float t);
   void drawFlames(float t, float flick, float g);
