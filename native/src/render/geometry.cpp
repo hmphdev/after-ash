@@ -805,20 +805,23 @@ void addSnowClump(Mesh& m, const Vec3& ctr, float rx, float rz, float h, Rng& rn
 /* Broad scalloped snow tier skirt: one closed flattish solid per tier whose
    lobed rim follows the tier's bough azimuths/reaches, so the snow caps of
    adjacent boughs merge into a broad laden white mass instead of reading as
-   narrow separate arcs. Top dome peaks at the trunk and slopes to a drooping,
-   overhanging rim; underside closes back to the trunk core (watertight CCW). */
+   narrow separate arcs. v19: ~1.3x broader radius and ~1.4-1.5x vertical
+   fullness so consecutive tiers overlap into a continuous white-draped pine
+   silhouette with dark bark gaps. Top dome peaks at the trunk and slopes to
+   a drooping, overhanging rim; underside closes back to the trunk core
+   (watertight CCW). */
 void addSnowSkirt(Mesh& m, const Vec3& ctr, float frac, float h,
                   const std::vector<std::pair<float, float>>& lobes,
                   float phase, Rng& rng) {
   constexpr int N = 10;
-  const float baseR = lerpf(.205f, .105f, frac) * h;
-  const float lobeR = lerpf(.145f, .075f, frac) * h;
-  const float yCrown = ctr.y + lerpf(.058f, .040f, frac) * h;
-  const float yCore = ctr.y - lerpf(.032f, .020f, frac) * h;
-  const float rimTh = lerpf(.028f, .018f, frac) * h;
-  const float rimDrop = lerpf(.048f, .030f, frac) * h;
-  const float lobeDrop = lerpf(.055f, .032f, frac) * h;
-  const float lift = lerpf(.015f, .009f, frac) * h;
+  const float baseR = lerpf(.265f, .145f, frac) * h;
+  const float lobeR = lerpf(.195f, .105f, frac) * h;
+  const float yCrown = ctr.y + lerpf(.078f, .056f, frac) * h;
+  const float yCore = ctr.y - lerpf(.044f, .028f, frac) * h;
+  const float rimTh = lerpf(.042f, .028f, frac) * h;
+  const float rimDrop = lerpf(.062f, .040f, frac) * h;
+  const float lobeDrop = lerpf(.070f, .042f, frac) * h;
+  const float lift = lerpf(.018f, .011f, frac) * h;
 
   Vec3 cT{ctr.x, yCrown, ctr.z}, cB{ctr.x, yCore, ctr.z};
   Vec3 mT[N], oT[N], oB[N], mB[N];
@@ -906,12 +909,12 @@ SnowTreeMesh makeSnowTree(Rng& rng, float height) {
     return (spineAt(std::min(1.f, t + e)) -
             spineAt(std::max(0.f, t - e))).normalized();
   };
-  /* Flared root collar tapering to a thin crooked leader (~1.35x heavier
-     than v15 so the dark bark reads as a real tree in low moonlight). */
+  /* Flared root collar tapering to a thin crooked leader (~1.3x heavier
+     than v15b so dark bark gaps stay visible against the fuller v19 snow). */
   auto trunkR = [&](float t) {
-    const float flare = .072f * H * std::exp(-t * 15.f);
-    const float body = .041f * H * std::pow(std::max(0.f, 1.f - t * .92f), 1.28f);
-    return std::max(flare + body, .0062f * H);
+    const float flare = .090f * H * std::exp(-t * 15.f);
+    const float body = .052f * H * std::pow(std::max(0.f, 1.f - t * .92f), 1.28f);
+    return std::max(flare + body, .0080f * H);
   };
 
   /* ---- trunk (7-sided faceted solid, fluted bark, closed top/bottom) ---- */
@@ -945,7 +948,7 @@ SnowTreeMesh makeSnowTree(Rng& rng, float height) {
       const float a = az0 + (float)k / 5.f * kTwoPi + tr.range(-.22f, .22f);
       const Vec3 d{std::cos(a), 0.f, std::sin(a)};
       const float reach = H * tr.range(.072f, .098f);
-      const float r0 = H * tr.range(.019f, .028f);
+      const float r0 = H * tr.range(.025f, .036f);
       const Vec3 p0 = d * (H * .018f) + Vec3{0, H * .055f, 0};
       const Vec3 p1 = d * (reach * .58f) + Vec3{0, H * .010f, 0};
       const Vec3 p2 = d * reach + Vec3{0, -H * .032f, 0};
@@ -1004,7 +1007,7 @@ SnowTreeMesh makeSnowTree(Rng& rng, float height) {
         return (boughPt(std::min(1.f, s + e)) -
                 boughPt(std::max(0.f, s - e))).normalized();
       };
-      const float r0 = H * lerpf(.0245f, .0150f, frac) * tr.range(.82f, 1.18f);
+      const float r0 = H * lerpf(.032f, .020f, frac) * tr.range(.82f, 1.18f);
       auto boughRu = [&](float s) { return r0 * std::pow(std::max(.04f, 1.f - s * .88f), 1.1f); };
       tierLobes.push_back({az, std::min(1.25f, len / (H * lerpf(.31f, .105f, frac)))});
 
@@ -1050,7 +1053,7 @@ SnowTreeMesh makeSnowTree(Rng& rng, float height) {
         addTubeSolid(out.bark, rings, fr,
                      clampf(fLen / kBarkGrainTile, .20f, .60f), .22f);
         /* thick snow cap on the fork */
-        const float capT = H * .020f * tr.range(.82f, 1.16f);
+        const float capT = H * .026f * tr.range(.82f, 1.16f);
         float sjit[5];
         for (int j = 0; j < 5; ++j) sjit[j] = tr.range(.86f, 1.14f);
         std::vector<std::vector<Vec3>> srings;
@@ -1067,15 +1070,16 @@ SnowTreeMesh makeSnowTree(Rng& rng, float height) {
       }
 
       /* ---- broad, deep sculpted snow load sitting ON TOP of the bough ----
-         ~2x rvUp, ~0.7x lower-lip ratio, ~1.8x width (flared broadest at
-         mid-bough) so adjacent bough loads overlap into laden white tiers;
-         only ~14% of boughs carry a wind-scoured thinner cap. */
+         v19: ~1.6x vertical thickness and ~1.3x width (flared broadest at
+         mid-bough) with a deeper lower lip so neighbouring bough loads and
+         tiers overlap into a solid snow-laden conifer silhouette, while the
+         1.3x heavier bark still shows dark gaps. Only ~10% wind-scoured. */
       {
         constexpr int M = 5;
         const float sc[4] = {.06f, .34f, .72f, 1.02f};
         const float thickShape[4] = {.45f, 1.05f, .95f, .32f};
-        const float thin = tr.chance(.14f) ? tr.range(.55f, .75f) : 1.f;
-        const float thick = H * lerpf(.042f, .026f, frac) *
+        const float thin = tr.chance(.10f) ? tr.range(.55f, .75f) : 1.f;
+        const float thick = H * lerpf(.067f, .042f, frac) *
                             tr.range(.88f, 1.16f) * thin;
         float jit[M];
         for (int j = 0; j < M; ++j) jit[j] = tr.range(.86f, 1.14f);
@@ -1087,10 +1091,10 @@ SnowTreeMesh makeSnowTree(Rng& rng, float height) {
           const TubeFrame fr = tubeFrame(boughTan(u));
           const float rb = boughRu(u);
           const float th = thick * thickShape[s];
-          const float rvDown = th * .26f;
+          const float rvDown = th * .34f;
           /* bottom of the snow cap overlaps the top of the bark bough */
           const Vec3 ctr = c + fr.v * (rb * .66f + rvDown * .85f);
-          const float broad = 2.75f * (.82f + .42f * std::sin(kPi * u));
+          const float broad = 3.55f * (.90f + .45f * std::sin(kPi * u));
           rings.push_back(tubeRing(ctr, fr, rb * broad + H * .002f,
                                    th, rvDown, jit, M));
         }
@@ -1100,14 +1104,14 @@ SnowTreeMesh makeSnowTree(Rng& rng, float height) {
 
       /* thick snow clump wedged in the trunk/bough crotch */
       {
-        const float cs = H * lerpf(.036f, .022f, frac) * tr.range(.85f, 1.18f);
+        const float cs = H * lerpf(.046f, .029f, frac) * tr.range(.85f, 1.18f);
         const Vec3 c = spineAt(tH) + dir * (trunkAt * .78f) +
                        Vec3{0, trunkAt * .62f + cs * .15f, 0};
         addSnowClump(out.snow, c, cs * 1.40f, cs * 1.20f, cs * 1.35f, tr);
       }
       /* drooping snow blob at the branch tip */
       {
-        const float ts = H * lerpf(.028f, .018f, frac) * tr.range(.85f, 1.18f);
+        const float ts = H * lerpf(.036f, .023f, frac) * tr.range(.85f, 1.18f);
         const Vec3 tip = boughPt(.99f);
         const TubeFrame fr = tubeFrame(boughTan(.98f));
         const Vec3 c = tip + fr.v * (boughRu(.99f) * .60f + ts * .18f) +
@@ -1133,7 +1137,7 @@ SnowTreeMesh makeSnowTree(Rng& rng, float height) {
       const float t = std::min(st[s], 1.f);
       const TubeFrame fr = tubeFrame(spineTan(t));
       const Vec3 c = spineAt(t) + Vec3{0, (st[s] - t) * H, 0};
-      const float r = (trunkR(t) * 1.40f + H * .022f) * rs[s];
+      const float r = (trunkR(t) * 1.45f + H * .030f) * rs[s];
       rings.push_back(tubeRing(c, fr, r, r, r, jit, M));
     }
     addTubeSolid(out.snow, rings, tubeFrame(spineTan(.85f)), .38f, .50f, true);

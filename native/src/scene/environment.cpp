@@ -451,23 +451,26 @@ Environment buildEnvironment(Rng& rng) {
                   rng.range(-.12f, .12f)},
                  {1, 1, 1}, rng, .05f, .06f, .08f);
       }
-      /* v12 dark broken lintel + spandrel masonry (stoneDark mat2) above
-         the arch ring: fills the upper frame with a heavy dark silhouette
-         like Ref 1 without covering the arch opening or the hero/fire.
-         Appended to darkParts with a LOCAL rng: zero main-stream draws,
-         zero extra items (same per-arch mat2 item). */
+      /* v19 dark broken lintel + spandrel masonry (stoneDark mat2) above
+         the arch ring: Ref-1 needs misty blue-grey depth through the arch
+         openings, so the old 6-block near-continuous lintel band is broken
+         into 3 ragged blocks with wide sky/fog gaps. Keeps the heavy upper
+         silhouette without walling off the openings. Appended to darkParts
+         with a LOCAL rng: zero main-stream draws, zero extra items. */
       {
         Rng lintRng(0xACED0600ull + (uint64_t)std::lround(a.x * 100.f + 1000.f));
         float spanW = 2.f * (colX + 1.05f);
-        for (int k = 0; k < 8; ++k) {
-          if (k == 2 || k == 5) continue; /* broken gaps: sky shows through */
+        const int raggedSlots[3] = {0, 4, 7};
+        for (int ki = 0; ki < 3; ++ki) {
+          int k = raggedSlots[ki];
           float bx = -spanW * .5f + (k + .5f) * (spanW / 8.f);
-          float bh2 = lintRng.range(.85f, 1.55f);
-          float by = springY + rise - .15f + bh2 * .5f;
+          float bh2 = lintRng.range(.62f, 1.10f);
+          float by = springY + rise - .10f + bh2 * .5f;
           darkParts.push_back(transformed(
-              makeBox(spanW / 8.f * 1.04f, bh2, lintRng.range(1.10f, 1.35f)),
-              {bx + lintRng.range(-.06f, .06f), by, -.32f},
-              {0, lintRng.range(-.05f, .05f), lintRng.range(-.07f, .07f)},
+              makeBox(spanW / 8.f * lintRng.range(.72f, 1.02f), bh2,
+                      lintRng.range(.95f, 1.25f)),
+              {bx + lintRng.range(-.10f, .10f), by, -.32f},
+              {0, lintRng.range(-.08f, .08f), lintRng.range(-.13f, .13f)},
               {1, 1, 1}));
         }
         /* dark spandrel haunch blocks bridging ring shoulders to lintel */
@@ -475,7 +478,7 @@ Environment buildEnvironment(Rng& rng) {
           float bx = sx * (colX * .80f);
           float by = springY + rise * .45f;
           darkParts.push_back(transformed(
-              makeBox(lintRng.range(1.00f, 1.25f), lintRng.range(.75f, 1.05f), 1.20f),
+              makeBox(lintRng.range(.85f, 1.10f), lintRng.range(.60f, .85f), 1.10f),
               {bx, by, -.28f},
               {0, lintRng.range(-.08f, .08f), sx * lintRng.range(.04f, .14f)},
               {1, 1, 1}));
@@ -678,14 +681,16 @@ Environment buildEnvironment(Rng& rng) {
       stakes.reserve(9);
       darkWood.reserve(14);
       for (int i = 0; i < 9; ++i) {
-        float h = rng.range(1.25f, 1.8f); /* round-2: thicker, range kept-ish */
-        float lx = (i - 4) * .34f;
-        float tilt = rng.range(-.16f, .16f);
+        /* v19: thicker, taller, more irregular pickets (same 4 main rng draws
+           in the same order so every downstream collider stays bit-identical). */
+        float h = rng.range(1.50f, 2.20f);
+        float lx = (i - 4) * .34f + .055f * std::sin(i * 2.1f + p.x);
+        float tilt = rng.range(-.28f, .28f);
         float yawJ = rng.range(-.08f, .08f);
-        stakes.push_back(transformed(makeCylinder(.06f, .09f, h, 6),
+        stakes.push_back(transformed(makeCylinder(.09f, .13f, h, 6),
                                      {lx, h / 2.f, 0}, {0, yawJ, tilt}, {1, 1, 1}));
-        darkWood.push_back(transformed(makeCone(.075f, .24f, 6),
-                                       {lx, h + .11f, 0}, {0, yawJ, tilt}, {1, 1, 1}));
+        darkWood.push_back(transformed(makeCone(.105f, .28f, 6),
+                                       {lx, h + .13f, 0}, {0, yawJ, tilt}, {1, 1, 1}));
       }
       /* rail + banner pole/crossbar (dark wood) */
       darkWood.push_back(transformed(makeCylinder(.05f, .05f, 3.f, 6),
@@ -884,7 +889,11 @@ Environment buildEnvironment(Rng& rng) {
     env.colliders.push_back({fire.x, fire.z, 1.05f});
   }
 
-  /* ---- distant ruin silhouettes (keep far+dark, vary heights) ---- */
+  /* ---- distant ruin silhouettes (keep far+dark, vary heights) ----
+     v19: the old flat {1,-18,8,5} rectangular box (si=2) sat right inside
+     the middle arch opening as a solid grey wall. It is dropped and replaced
+     below by smaller, irregular broken pier fragments at varied depths so
+     the two large receding arch openings show misty blue-grey depth. */
   {
     struct Silhouette { float x, z, w, h, yaw; };
     const Silhouette sils[] = {
@@ -895,6 +904,7 @@ Environment buildEnvironment(Rng& rng) {
         {12.5f, -13.f, 2.6f, 9.5f, -.2f},
     };
     for (int si = 0; si < 6; ++si) {
+      if (si == 2) continue; /* replaced by broken pier fragments below */
       const Silhouette& s = sils[si];
       std::vector<Mesh> parts;
       parts.push_back(transformed(makeBox(s.w, s.h, 1.2f), {0, s.h / 2.f, 0},
@@ -909,6 +919,71 @@ Environment buildEnvironment(Rng& rng) {
       }
       addItem(env, merged(parts), {s.x, groundHeight(s.x, s.z), s.z},
               {0, s.yaw, 0}, {1, 1, 1}, kMatStoneDark, false);
+    }
+    /* v19: 3 irregular broken pier fragments / fallen voussoir columns at
+       varied depths behind the arches, merged into ONE dark mat2 item whose
+       vertices are baked in world space (pos=0) so culling stays valid.
+       Local Rng only (zero main-stream draws), no colliders, castShadow off.
+       Narrow footprints leave wide misty gaps through both arch openings. */
+    {
+      Rng pr(0xACED0C01ull);
+      std::vector<Mesh> parts;
+      struct Frag { float x, z, h, w, tilt; int drums; };
+      const Frag frags[3] = {
+          {-3.25f, -11.8f, 3.35f, .92f,  .07f, 4},
+          { 0.75f, -15.2f, 2.65f, .78f, -.10f, 3},
+          {-0.95f, -18.4f, 2.20f, .68f,  .06f, 2},
+      };
+      for (int fi = 0; fi < 3; ++fi) {
+        const Frag& f = frags[fi];
+        float gy = groundHeight(f.x, f.z);
+        for (int d = 0; d < f.drums; ++d) {
+          float bw = f.w * pr.range(.78f, 1.06f);
+          float bh = f.h / f.drums * pr.range(.85f, 1.12f);
+          float by = gy + (d + .5f) * (f.h / f.drums);
+          float sway = f.tilt * by;
+          parts.push_back(transformed(
+              makeBox(bw, bh, bw * pr.range(.78f, 1.02f)),
+              {f.x + sway + pr.range(-.09f, .09f), by,
+               f.z + pr.range(-.09f, .09f)},
+              {pr.range(-.06f, .06f), pr.range(-.25f, .25f),
+               f.tilt + pr.range(-.12f, .12f)}, {1, 1, 1}));
+        }
+        /* tilted broken voussoir chunk fallen beside the pier foot */
+        float vr = f.w * pr.range(.38f, .52f);
+        parts.push_back(transformed(
+            makeBox(vr * 1.5f, vr * .72f, vr * 1.15f),
+            {f.x + pr.range(-.85f, .85f), gy + vr * .34f,
+             f.z + pr.range(.35f, .85f)},
+            {pr.range(-.14f, .14f), pr.range(0.f, kPi),
+             pr.range(-.30f, .30f)}, {1, 1, 1}));
+      }
+      /* 2 fallen tilted voussoir columns lying in the arch openings:
+         short ashlar drums rolled out of line at varied depths (p1_arch_depth),
+         narrow enough to keep the luminous fog between arch planes visible. */
+      struct Fallen { float x, z, yaw, r; int drums; };
+      const Fallen fallen[2] = {
+          {-2.05f, -12.6f,  .55f, .42f, 4},
+          { 0.15f, -16.4f, -.40f, .34f, 3},
+      };
+      for (int fi = 0; fi < 2; ++fi) {
+        const Fallen& f = fallen[fi];
+        float gy = groundHeight(f.x, f.z);
+        Vec3 axis{std::sin(f.yaw), .06f, std::cos(f.yaw)};
+        for (int d = 0; d < f.drums; ++d) {
+          float along = (d - (f.drums - 1) * .5f) * (f.r * 1.55f);
+          Vec3 ctr{f.x + axis.x * along + pr.range(-.05f, .05f),
+                   gy + f.r * .72f + pr.range(-.02f, .03f),
+                   f.z + axis.z * along + pr.range(-.05f, .05f)};
+          parts.push_back(transformed(
+              makeCylinder(f.r * pr.range(.85f, 1.05f),
+                           f.r * pr.range(.92f, 1.12f), f.r * 1.30f, 8),
+              ctr, {kPi * .5f + pr.range(-.08f, .08f), f.yaw,
+                    pr.range(-.10f, .10f)}, {1, 1, 1}));
+        }
+      }
+      addItem(env, merged(parts), {0, 0, 0}, {0, 0, 0}, {1, 1, 1},
+              kMatStoneDark, false);
     }
   }
 
@@ -1122,20 +1197,22 @@ Environment buildEnvironment(Rng& rng) {
               {1, 1, 1}, kMatStoneDark);
       env.colliders.push_back({1.9f, -5.2f, .95f});
     }
-    /* dark broken lintel / ruined wall band behind the arches
-       (z=-9.1, world y 2.9..4.9 -> NDC y ~.84..1.16 across the top) */
+    /* v19 dark broken lintel / ruined wall band behind the arches:
+       3 ragged blocks instead of the old 9-block wall, leaving wide gaps
+       so the two receding arch openings show misty blue-grey depth. */
     {
       Rng lr(0xACED0703ull);
       std::vector<Mesh> parts;
       float h0 = groundHeight(0.f, -9.1f);
-      for (int i = 0; i < 12; ++i) {
-        if (i == 3 || i == 6 || i == 9) continue; /* broken lintel gaps */
-        float bw = lr.range(1.10f, 1.35f);
-        float bh = lr.range(1.15f, 1.85f);
+      const int ragged[3] = {1, 5, 10};
+      for (int ri = 0; ri < 3; ++ri) {
+        int i = ragged[ri];
+        float bw = lr.range(.95f, 1.25f);
+        float bh = lr.range(1.00f, 1.55f);
         float bx = -6.1f + (i + .5f) * 1.12f;
-        parts.push_back(transformed(makeBox(bw, bh, lr.range(1.0f, 1.4f)),
-                                    {bx, 3.35f + bh * .5f, lr.range(-.18f, .18f)},
-                                    {0, lr.range(-.05f, .05f), lr.range(-.05f, .05f)},
+        parts.push_back(transformed(makeBox(bw, bh, lr.range(.95f, 1.30f)),
+                                    {bx, 3.45f + bh * .5f, lr.range(-.18f, .18f)},
+                                    {0, lr.range(-.07f, .07f), lr.range(-.10f, .10f)},
                                     {1, 1, 1}));
       }
       addItem(env, merged(parts), {0, h0, -9.1f}, {0, 0, 0},
@@ -1306,6 +1383,105 @@ Environment buildEnvironment(Rng& rng) {
       addItem(env, std::move(tree.snow), pos, {0, yaw, 0}, {1, 1, 1},
               kMatSnow, true);
     }
+  }
+
+  /* ---- v19 in-frame tattered banner poles + X-braced fire timber ----
+     Purely additive at the END of buildEnvironment: every mesh uses a LOCAL
+     Rng (0xACED0Dxx / 0xACED0Exx), so the main rng stream, all 168 baseline
+     item indices, all 32 colliders, firePos and the two original banners
+     stay bit-identical. No new colliders.
+     Three tall poles with makeTatteredBanner cloth (mat8) sit behind the
+     crossed timber pile left of the fire, projecting into norm x .20-.48 /
+     y .30-.65 of the 768x432 courtyard camera without blocking hero or fire. */
+  {
+    struct Pole { float x, z, topY, w, h, yaw; };
+    const Pole poles[3] = {
+        {-2.05f, -1.10f, 2.28f, .80f, 1.36f,  .22f},
+        {-1.40f, -1.70f, 2.16f, .76f, 1.28f,  .14f},
+        {-0.78f, -2.30f, 2.06f, .70f, 1.20f,  .08f},
+    };
+    Rng poleRng(0xACED0D01ull);
+    std::vector<Mesh> wood;
+    wood.reserve(12);
+    for (int i = 0; i < 3; ++i) {
+      const Pole& p = poles[i];
+      float gy = groundHeight(p.x, p.z);
+      float poleH = p.topY + .22f;
+      wood.push_back(transformed(makeCylinder(.048f, .062f, poleH, 6),
+                                 {p.x, gy + poleH * .5f - .06f, p.z},
+                                 {0, 0, poleRng.range(-.03f, .03f)}, {1, 1, 1}));
+      wood.push_back(transformed(makeCone(.068f, .20f, 6),
+                                 {p.x, gy + poleH - .04f, p.z},
+                                 {0, 0, 0}, {1, 1, 1}));
+      wood.push_back(transformed(makeCylinder(.032f, .036f, p.w + .20f, 6),
+                                 {p.x, gy + p.topY - .02f, p.z},
+                                 {0, p.yaw, kPi / 2.f}, {1, 1, 1}));
+      /* diagonal guy strut bracing the pole against wind */
+      Vec3 foot{p.x + std::cos(p.yaw + 2.3f) * .38f, gy - .03f,
+                p.z + std::sin(p.yaw + 2.3f) * .38f};
+      Vec3 head{p.x, gy + p.topY * .62f, p.z};
+      Vec3 d = (head - foot).normalized();
+      float len = (head - foot).length();
+      wood.push_back(transformed(makeCylinder(.026f, .032f, len, 5),
+                                 (foot + head) * .5f,
+                                 {std::asin(clampf(d.z, -1.f, 1.f)), 0,
+                                  -std::atan2(d.x, d.y)}, {1, 1, 1}));
+    }
+    addItem(env, merged(wood), {0, 0, 0}, {0, 0, 0}, {1, 1, 1},
+            kMatWoodDark, true);
+
+    for (int i = 0; i < 3; ++i) {
+      const Pole& p = poles[i];
+      Rng clothRng(0xACED0E01ull + (uint64_t)i * 977ull);
+      Vec3 off{std::sin(p.yaw) * .055f, 0, std::cos(p.yaw) * .055f};
+      Mesh cloth = transformed(makeTatteredBanner(clothRng, p.w, p.h),
+                               {p.x + off.x, groundHeight(p.x, p.z) + p.topY - p.h * .5f,
+                                p.z + off.z},
+                               {0, p.yaw, 0}, {1, 1, 1});
+      int idx = (int)env.items.size();
+      addItem(env, std::move(cloth), {0, 0, 0}, {0, 0, 0}, {1, 1, 1},
+              kMatBanner, true);
+      env.banners.push_back({idx,
+          {p.x + off.x, groundHeight(p.x, p.z) + p.topY, p.z + off.z}});
+    }
+
+    /* 8 X-braced sharpened leaning timbers near the fire / crossed timber
+       pile (p2_fire_banners): 4 crossed pairs fanning around firePos with
+       thick irregular shafts + pointed tips, tilted 35-48 deg from vertical.
+       castShadow=true for the long sharp radial fire-shadow fan. */
+    Rng logRng(0xACED0D51ull);
+    std::vector<Mesh> braces;
+    braces.reserve(16);
+    const float pairAz[4] = {1.55f, 2.35f, 3.15f, 3.95f};
+    for (int pi = 0; pi < 4; ++pi) {
+      float az = pairAz[pi];
+      Vec3 side{-std::sin(az), 0, std::cos(az)};
+      Vec3 inward{-std::cos(az), 0, -std::sin(az)};
+      float rad = .88f + logRng.range(-.08f, .12f);
+      for (int s = 0; s < 2; ++s) {
+        float sgn = (s == 0) ? -1.f : 1.f;
+        Vec3 foot{fire.x + std::cos(az) * rad + side.x * sgn * .34f,
+                  groundHeight(fire.x + std::cos(az) * rad, fire.z + std::sin(az) * rad) - .04f,
+                  fire.z + std::sin(az) * rad + side.z * sgn * .34f};
+        Vec3 head{fire.x + std::cos(az) * (rad * .42f) - side.x * sgn * .18f +
+                      inward.x * .10f,
+                  .86f + logRng.range(-.12f, .24f),
+                  fire.z + std::sin(az) * (rad * .42f) - side.z * sgn * .18f +
+                      inward.z * .10f};
+        Vec3 d = (head - foot).normalized();
+        float len = (head - foot).length();
+        Vec3 eul{std::asin(clampf(d.z, -1.f, 1.f)), 0, -std::atan2(d.x, d.y)};
+        float r0 = logRng.range(.056f, .072f);
+        braces.push_back(transformed(
+            makeCylinder(.78f * r0, r0, len, 6), (foot + head) * .5f,
+            eul, {1, 1, 1}));
+        /* sharpened timber point above the crossing */
+        braces.push_back(transformed(
+            makeCone(.78f * r0, .24f, 6), head + d * .10f, eul, {1, 1, 1}));
+      }
+    }
+    addItem(env, merged(braces), {0, 0, 0}, {0, 0, 0}, {1, 1, 1},
+            kMatWoodDark, true);
   }
 
   return env;
