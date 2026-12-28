@@ -503,23 +503,37 @@ void main(){
     col += directLight(Lp/d, uPointColor[i]*att*PI,
                        N, V, albedo, roughness, metallic, F0,
                        (i == 0) ? fireSpecMul : 1.0) * vis;
+    /* v21 upward-ground-only warm fire bounce: adds 2.0x the fire's diffuse
+       term on ground/rock/timber faces (smoothstep(0.55,0.92,N.y)), keeping
+       the same fire-shadow visibility vis so the radial shadow fan stays
+       crisp. Upright charcoal cloth/skin (N.y ~ 0) gets 0, preserving the
+       v20 dark-coat look. */
+    if(i == 0)
+      col += uPointColor[i] * att * albedo * max(dot(N, Lp/d), 0.0)
+           * vis * 2.0 * smoothstep(0.55, 0.92, N.y);
     if(isSnowMaterial()){
       col += min(snowScatter(Lp/d, uPointColor[i]*att*PI, N, albedo) * vis,
                  vec3(0.20));
     }
-    /* v20 shadow- and albedo-weighted fire in-scatter (point slot 0 only):
-       the old unshadowed albedo-independent 0.025 wash orange-washed dark
-       charcoal cloth/skin. Upright faces now get only 0.008 * vis, further
-       weighted by albedo luminance (0.35..1.0), while upward ground/rocks
-       and the immediate fire pool (d < 1.10..1.55 m) keep 0.025 so the
-       radial warm pool and timber shadow fan survive. Reuses point 0. */
+    /* v20 shadow- and albedo-weighted fire in-scatter (point slot 0 only),
+       plus v21 wide upward-ground warm bounce: the old unshadowed
+       albedo-independent 0.025 wash orange-washed dark charcoal cloth/skin.
+       Upright faces now get only 0.008 * vis, further weighted by albedo
+       luminance (0.35..1.0); upward ground/rocks and the immediate fire
+       pool keep a reduced 0.018 base (avoids over-brightening the core)
+       while a wider 0.020 * (1 - smoothstep(1.55,4.20,d)) term gated by
+       smoothstep(0.55,0.92,N.y) spreads the warm pool outward onto ground
+       and timber. Shadow visibility vis is preserved throughout. */
     float fireHazeUp = smoothstep(0.05, 0.65, N.y);
     float fireHazePool = 1.0 - smoothstep(1.10, 1.55, d);
     float fireHazeAlb = smoothstep(0.012, 0.034, dot(albedo, vec3(0.2126, 0.7152, 0.0722)));
+    float fireGroundUp = smoothstep(0.55, 0.92, N.y);
+    float fireWidePool = 1.0 - smoothstep(1.55, 4.20, d);
     if(i == 0)
       col += uPointColor[i] * att
-           * mix(0.008 * vis * mix(0.35, 1.0, fireHazeAlb),
-                 0.025, max(fireHazeUp, fireHazePool));
+           * (mix(0.008 * vis * mix(0.35, 1.0, fireHazeAlb),
+                  0.018, max(fireHazeUp, fireHazePool))
+              + 0.020 * fireGroundUp * fireWidePool);
   }
   /* Spotlights (headlamp cones): point attenuation + cone falloff.
      Shadows ignored in v1 (no shadowVisibility term). */
@@ -721,32 +735,48 @@ vec3 auroraCurtain(vec2 uv, float t){
   float fold = sin(x * 7.3 + t * 0.15) * 0.050
              + sin(x * 14.7 - t * 0.10 + 1.9) * 0.022
              + sin(x * 26.1 + t * 0.06 + 0.7) * 0.009;
-  /* Signed vertical distance to the ribbon centre (~0.805 + fold); d>0 is
+  /* Signed vertical distance to the ribbon centre (~0.90 + fold); d>0 is
      the upper sky edge where the faint violet fringe lives. */
-  float d = uv.y - (0.805 + fold);
+  float d = uv.y - (0.90 + fold);
   float ribbon = 1.0 - smoothstep(0.015, 0.215, abs(d));
   float sway = sin(x * 9.0 + t * 0.12) * 1.6;
   float rayA = 0.55 + 0.45 * sin(x * 39.0 + sway + t * 0.18);
   float rayB = 0.62 + 0.38 * sin(x * 83.0 - sway * 0.7 - t * 0.14 + 2.3);
   float stria = mix(0.28, 1.0, rayA * rayB);
-  float band = smoothstep(0.56, 0.74, uv.y)
-             * (1.0 - smoothstep(0.93, 1.00, uv.y));
+  float band = smoothstep(0.72, 0.86, uv.y)
+             * (1.0 - smoothstep(0.96, 1.00, uv.y));
   float mask = ribbon * stria * band;
   float fringe = smoothstep(0.01, 0.10, d)
                * (1.0 - smoothstep(0.10, 0.27, d)) * band * (0.45 + 0.55*rayA);
-  return vec3(0.08, 0.55, 0.42) * (0.235 * mask)
-       + vec3(0.18, 0.12, 0.45) * (0.070 * fringe);
+  return vec3(0.10, 0.20, 0.48) * (0.130 * mask)
+       + vec3(0.16, 0.11, 0.40) * (0.075 * fringe);
 }
 void main(){
   vec4 c = texture(uScene, vUv);
   vec3 col = c.rgb;
-  /* v17: additive display-space aurora on dark sky only. skyGate hits 0 at
-     lum >= 0.18, so bright snow, fire, headlamp beam and hero are untouched. */
+  /* v22: subtle cold blue-violet wisp in the uppermost dark sky only.
+     v21's green-heavy (0.08,0.55,0.42)*0.235 ribbon at 1.8x washed the
+     whole upper sky teal (top15 L 50.5) and tinted the arch mist. Trim to
+     blue-dominant low-amplitude folds at 0.85x (0.47x of v21) and raise
+     the gate to lum 0.20..0.30 with vUv.y 0.78..0.88 so no glow spills
+     into archFog, banners, fire or snow. A separate coldVoid depth tint
+     restores navy-blue arch mist without green. */
   if(uAurora > 0.001){
+    /* Gentle upper-sky deepening toward ref1's dark navy frees luminance
+       headroom for the blue-violet wisp without touching arch mist/ground. */
+    col *= 1.0 - 0.045 * smoothstep(0.80, 0.94, vUv.y);
     float skyLum = dot(col, vec3(0.2126, 0.7152, 0.0722));
-    float skyGate = 1.0 - smoothstep(0.135, 0.18, skyLum);
+    float skyGate = (1.0 - smoothstep(0.20, 0.30, skyLum))
+                  * smoothstep(0.78, 0.88, vUv.y);
     float aurTime = floor(uTime*24.0)/24.0;
-    col += auroraCurtain(vUv, aurTime) * (clamp(uAurora, 0.0, 1.25) * skyGate);
+    col += auroraCurtain(vUv, aurTime)
+         * (0.85 * clamp(uAurora, 0.0, 1.25) * skyGate);
+    float voidLum = dot(col, vec3(0.2126, 0.7152, 0.0722));
+    float coldVoid = smoothstep(1.10, 1.45, col.b/max(col.r, 1e-3))
+                   * (1.0 - smoothstep(0.12, 0.32, voidLum))
+                   * smoothstep(0.35, 0.60, vUv.y);
+    col.r *= 1.0 - 0.18 * coldVoid * clamp(uAurora, 0.0, 1.25);
+    col.b += 0.025 * coldVoid * clamp(uAurora, 0.0, 1.25);
   }
   if(uBloom > 0.0){
     vec2 texel = 1.0 / max(uRes, vec2(1.0));
@@ -835,17 +865,22 @@ void main(){
      midtones; cyan ice and bright warm cores excluded by guards. */
   if(uStipple > 0.0){
     float lumS = dot(col, vec3(0.2126, 0.7152, 0.0722));
-    float blueSky = smoothstep(1.05, 1.35, col.b/max(col.g, 1e-3))
-                  * (1.0 - smoothstep(0.07, 0.20, lumS));
+    /* v22: dark-sky snow stipple — widen the lum window to the navy sky
+       (lumS ~0.16) and exempt dark sky from the cyan-ice guard so faint
+       drifting specks read in the upper negative space like ref1; ground,
+       banners, fire and bright cyan ice stay unchanged. */
+    float blueSky = smoothstep(1.00, 1.30, col.b/max(col.g, 1e-3))
+                  * (1.0 - smoothstep(0.12, 0.24, lumS));
     float midBand = smoothstep(0.10, 0.28, lumS)
                   * (1.0 - smoothstep(0.50, 0.80, lumS));
     float cyanGuard = 1.0 - 0.85
                       * smoothstep(0.95, 1.25, col.b/max(col.r, 1e-3))
-                      * smoothstep(1.20, 1.40, col.g/max(col.r, 1e-3));
+                      * smoothstep(1.20, 1.40, col.g/max(col.r, 1e-3))
+                      * smoothstep(0.18, 0.30, lumS);
     vec2 sPx = floor(vUv*uRes*0.5); /* 2x2 px stipple cells */
     float hS = hash12(sPx + vec2(frame*3.71, frame*11.3));
-    float darkSpeck = step(0.62, hS) * ((hS - 0.62)/0.38)
-                    * uStipple * blueSky * cyanGuard;
+    float darkSpeck = step(0.78, hS) * ((hS - 0.78)/0.22)
+                    * uStipple * 0.60 * blueSky * cyanGuard;
     /* hash12 mean ~0.374 on this coordinate range (bias of the sin-free
        hash), so subtract its measured mean to keep midtone dither zero-mean. */
     float midDither = (hash12(sPx + vec2(frame*13.7, frame*5.3)) - 0.374)

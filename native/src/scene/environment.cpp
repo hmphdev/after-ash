@@ -191,6 +191,113 @@ Mesh makeGrassTuft(Rng& rng, float h, float spread) {
   return merged(blades);
 }
 
+/* v21: soften makeTatteredBanner's uniform sawtooth hem. Uses
+   makeTatteredBanner's wind-waved drape (resampled 8x10 -> 16x10) and
+   replaces the alternating parity teeth with an irregular torn hem:
+   a handful of rounded tear bays of varied width/depth plus narrow
+   asymmetric slits and shallow frayed intervals. No regular triangle
+   teeth anywhere. The top edge stays exactly at y=+h/2 (topPos error
+   0.0000) and dy/dv = h - 1.6*hem > 0 everywhere (no folded triangles).
+   Local Rng only. */
+Mesh makeSoftTatteredBanner(Rng& rng, float w, float h) {
+  constexpr int kCols = 16, kRows = 10;
+  constexpr int bCols = 8, bRows = 10, bStride = bCols + 1;
+  Mesh base = makeTatteredBanner(rng, w, h);
+  struct Tear { float c, hw, d, pow; };
+  Tear tears[5];
+  /* 3 broad ragged bays + 2 narrow slits, all with independent widths,
+     depths and shoulder profiles (never alternating by column parity). */
+  for (int i = 0; i < 3; ++i) {
+    tears[i] = {rng.range(.10f, .90f), rng.range(.065f, .145f),
+                rng.range(.055f, .145f), rng.range(1.0f, 1.6f)};
+  }
+  for (int i = 3; i < 5; ++i) {
+    tears[i] = {rng.range(.12f, .88f), rng.range(.022f, .045f),
+                rng.range(.085f, .165f), rng.range(1.1f, 1.8f)};
+  }
+  const float pA = rng.range(0.f, kPi * 2.f);
+  const float pB = rng.range(0.f, kPi * 2.f);
+  const float liftL = rng.range(.025f, .060f);
+  const float liftR = rng.range(.025f, .060f);
+
+  auto hemAt = [&](float u) {
+    float lift = .016f + .010f * std::sin(u * 7.3f + pA)
+                       + .007f * std::sin(u * 15.1f + pB);
+    /* gently frayed corners */
+    lift += liftL * std::pow(std::max(0.f, 1.f - u / .13f), 2.f);
+    lift += liftR * std::pow(std::max(0.f, 1.f - (1.f - u) / .13f), 2.f);
+    for (const Tear& t : tears) {
+      float q = std::fabs(u - t.c) / t.hw;
+      if (q < 1.f) {
+        float shoulder = std::pow(.5f + .5f * std::cos(q * kPi), t.pow);
+        lift += t.d * shoulder;
+      }
+    }
+    return std::min(lift, .235f) * h;
+  };
+
+  auto sampleBase = [&](int ix, int iy, int comp) {
+    float u = (float)ix / (float)kCols;
+    float v = (float)iy / (float)kRows;
+    float fx = u * (float)bCols;
+    float fy = v * (float)bRows;
+    int x0 = std::min(bCols - 1, (int)std::floor(fx));
+    int y0 = std::min(bRows - 1, (int)std::floor(fy));
+    float tx = fx - (float)x0, ty = fy - (float)y0;
+    auto get = [&](int bx, int by) {
+      const Vec3& p = base.pos[(size_t)(by * bStride + bx)];
+      return comp == 0 ? p.x : p.z;
+    };
+    return lerpf(lerpf(get(x0, y0), get(x0 + 1, y0), tx),
+                 lerpf(get(x0, y0 + 1), get(x0 + 1, y0 + 1), tx), ty);
+  };
+
+  Mesh m;
+  const int stride = kCols + 1;
+  m.pos.reserve((size_t)stride * (kRows + 1));
+  m.nrm.reserve(m.pos.capacity());
+  m.uv.reserve(m.pos.capacity());
+  m.idx.reserve((size_t)kCols * kRows * 6);
+  for (int iy = 0; iy <= kRows; ++iy) {
+    float v = (float)iy / (float)kRows;
+    float hang = 1.f - v;
+    for (int ix = 0; ix <= kCols; ++ix) {
+      float u = (float)ix / (float)kCols;
+      float x = sampleBase(ix, iy, 0);
+      float y = (v - .5f) * h + hemAt(u) * std::pow(hang, 1.6f);
+      float z = sampleBase(ix, iy, 2);
+      m.pos.push_back({x, y, z});
+      m.nrm.push_back({0, 0, 1});
+      m.uv.push_back({u, v});
+    }
+  }
+  for (int iy = 0; iy < kRows; ++iy) {
+    for (int ix = 0; ix < kCols; ++ix) {
+      uint32_t a = (uint32_t)(iy * stride + ix);
+      uint32_t b = a + 1;
+      uint32_t c = a + (uint32_t)stride;
+      uint32_t d = c + 1;
+      m.idx.push_back(a); m.idx.push_back(b); m.idx.push_back(c);
+      m.idx.push_back(b); m.idx.push_back(d); m.idx.push_back(c);
+    }
+  }
+  std::vector<Vec3> acc(m.pos.size(), Vec3{0, 0, 0});
+  for (size_t i = 0; i + 2 < m.idx.size(); i += 3) {
+    const Vec3& p0 = m.pos[m.idx[i]];
+    const Vec3& p1 = m.pos[m.idx[i + 1]];
+    const Vec3& p2 = m.pos[m.idx[i + 2]];
+    const Vec3 fn = (p1 - p0).cross(p2 - p0);
+    acc[m.idx[i]] += fn;
+    acc[m.idx[i + 1]] += fn;
+    acc[m.idx[i + 2]] += fn;
+  }
+  for (size_t i = 0; i < m.nrm.size(); ++i) {
+    float l = acc[i].length();
+    m.nrm[i] = (l > 1e-9f) ? acc[i] / l : Vec3{0, 0, 1};
+  }
+  return m;
+}
+
 /* ---- v12 deterministic ground relief (no rng stream use) ----
    Hash value noise + 3-octave FBM, wind-aligned sastrugi and slight
    berms around the fire, main rocks and arch feet. Blended smoothly to
@@ -1428,15 +1535,17 @@ Environment buildEnvironment(Rng& rng) {
      Rng (0xACED0Dxx / 0xACED0Exx), so the main rng stream, all baseline
      items, all 32 colliders, firePos and the two original banners stay
      bit-identical. No new colliders.
-     Three tall poles with makeTatteredBanner cloth (mat8) hang from slender
-     crossbars just behind the flanking timber piles, shifted right from v19
-     so the leftmost banner no longer covers the misty left arch interior. */
+     Three tall poles with wide, soft-hemmed makeTatteredBanner cloth (mat8)
+     hang from slender crossbars IN FRONT of / ABOVE the palisade pickets,
+     clear of both misty arch openings and of hero/fire. v21 widens the
+     cloth ~1.8x and lengthens ~1.15x, and moves the poles forward so the
+     cream cloth is no longer cut by palisade stakes. */
   {
     struct Pole { float x, z, topY, w, h, yaw; };
     const Pole poles[3] = {
-        {-1.55f, -1.10f, 2.28f, .52f, 1.34f,  .22f},
-        {-1.10f, -1.70f, 2.18f, .50f, 1.28f,  .14f},
-        {-0.62f, -2.30f, 2.08f, .46f, 1.20f,  .08f},
+        {-1.52f, -0.85f, 2.62f, .88f, 1.50f,  .20f},
+        {-1.05f, -1.20f, 2.82f, .92f, 1.58f,  .13f},
+        {-0.55f, -1.65f, 2.66f, .86f, 1.45f,  .07f},
     };
     Rng poleRng(0xACED0D01ull);
     std::vector<Mesh> wood;
@@ -1454,9 +1563,10 @@ Environment buildEnvironment(Rng& rng) {
       wood.push_back(transformed(makeCylinder(.032f, .036f, p.w + .20f, 6),
                                  {p.x, gy + p.topY - .02f, p.z},
                                  {0, p.yaw, kPi / 2.f}, {1, 1, 1}));
-      /* diagonal guy strut bracing the pole against wind */
-      Vec3 foot{p.x + std::cos(p.yaw + 2.3f) * .38f, gy - .03f,
-                p.z + std::sin(p.yaw + 2.3f) * .38f};
+      /* diagonal guy strut bracing the pole against wind, seated BEHIND the
+         cloth so it never cuts across the cream banner face */
+      Vec3 foot{p.x + std::cos(p.yaw - 2.3f) * .38f, gy - .03f,
+                p.z + std::sin(p.yaw - 2.3f) * .38f};
       Vec3 head{p.x, gy + p.topY * .62f, p.z};
       Vec3 d = (head - foot).normalized();
       float len = (head - foot).length();
@@ -1471,8 +1581,10 @@ Environment buildEnvironment(Rng& rng) {
     for (int i = 0; i < 3; ++i) {
       const Pole& p = poles[i];
       Rng clothRng(0xACED0E01ull + (uint64_t)i * 977ull);
-      Vec3 off{std::sin(p.yaw) * .055f, 0, std::cos(p.yaw) * .055f};
-      Mesh cloth = transformed(makeTatteredBanner(clothRng, p.w, p.h),
+      /* hang cloth .15m in front of its pole so the wind wave never lets the
+         shaft poke through the cream fabric (topPos uses the same offset). */
+      Vec3 off{std::sin(p.yaw) * .15f, 0, std::cos(p.yaw) * .15f};
+      Mesh cloth = transformed(makeSoftTatteredBanner(clothRng, p.w, p.h),
                                {p.x + off.x, groundHeight(p.x, p.z) + p.topY - p.h * .5f,
                                 p.z + off.z},
                                {0, p.yaw, 0}, {1, 1, 1});
