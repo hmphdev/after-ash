@@ -203,6 +203,22 @@ class AfterAshView(
         setRenderer(EngineRenderer())
         renderMode = RENDERMODE_WHEN_DIRTY
         keepScreenOn = true
+        /* GLSurfaceView.surfaceDestroyed is final, so hook surface teardown
+           via a second SurfaceHolder callback (runs after GLSurfaceView's own).
+           nativeShutdown must execute on the GL thread while its EGL context
+           is still current, hence queueEvent. */
+        holder.addCallback(object : SurfaceHolder.Callback2 {
+            override fun surfaceCreated(holder: SurfaceHolder) = Unit
+            override fun surfaceChanged(holder: SurfaceHolder, format: Int, w: Int, h: Int) = Unit
+            override fun surfaceRedrawNeeded(holder: SurfaceHolder) = Unit
+            override fun surfaceRedrawNeededAsync(holder: SurfaceHolder, finishDrawing: Runnable) {
+                finishDrawing.run()
+            }
+            override fun surfaceDestroyed(holder: SurfaceHolder) {
+                stopPump()
+                queueEvent { NativeEngine.nativeShutdown() }
+            }
+        })
     }
 
     override fun onPause() {
@@ -213,14 +229,6 @@ class AfterAshView(
     override fun onResume() {
         super.onResume()
         startPump()
-    }
-
-    override fun surfaceDestroyed(holder: SurfaceHolder?) {
-        stopPump()
-        /* nativeShutdown must run on the GL thread while its EGL context is
-           still current; queueEvent delivers it there before teardown. */
-        queueEvent { NativeEngine.nativeShutdown() }
-        super.surfaceDestroyed(holder)
     }
 
     override fun onDetachedFromWindow() {

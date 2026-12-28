@@ -67,11 +67,12 @@ were verified **byte-identical** to `bb9f0c3` (`kSolidFS`, `kPostFS`,
   intervals, subtracting each frame's own duration from the delay. No cap
   below 60 fps: if a frame takes longer than 16.6 ms, the next frame is
   requested immediately. This avoids redundant draws within one vsync.
-- `onPause()`, `onResume()`, `surfaceDestroyed()`, `onDetachedFromWindow()`
-  stop/restart the pump cleanly; `surfaceDestroyed()` queues
-  `NativeEngine.nativeShutdown()` onto the GL thread (while its EGL context
-  is still current) before calling `super.surfaceDestroyed`. Touch joystick
-  and buttons are untouched.
+- `onPause()`, `onResume()`, and `onDetachedFromWindow()` stop/restart the
+  pump cleanly. A `SurfaceHolder.Callback2` registered on `holder` handles
+  surface destruction (`GLSurfaceView.surfaceDestroyed` is final in the SDK),
+  stopping the pump and queuing `NativeEngine.nativeShutdown()` onto the GL
+  thread while its EGL context is still current. Touch joystick and buttons
+  are untouched.
 
 ### 4. `.github/workflows/android.yml`
 - Unchanged (`workflow_dispatch` + push to master).
