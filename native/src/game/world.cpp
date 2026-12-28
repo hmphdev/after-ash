@@ -47,6 +47,8 @@ bool World::init(int w, int h, uint64_t seed_, std::string* err, bool ridge) {
   unsigned rMap=uploadTexture(tex.rock.albedo,true), rN=uploadTexture(tex.rock.normal,false), rR=uploadTexture(tex.rock.roughness,false);
   unsigned snowMap=uploadTexture(tex.snow.albedo,true), snowN=uploadTexture(tex.snow.normal,false), snowR=uploadTexture(tex.snow.roughness,false);
   unsigned wMap=uploadTexture(tex.wood,true);
+  woodNormalTex = uploadTexture(tex.woodNormal, false); /* linear 256 bark normal */
+  woodRoughTex  = uploadTexture(tex.woodRough,  false); /* linear 256 bark roughness */
   unsigned bMap=uploadTexture(tex.banner,true);
   unsigned fMap=uploadTexture(tex.flame,true);
   unsigned glMap=uploadTexture(tex.glow,true);
@@ -82,7 +84,7 @@ bool World::init(int w, int h, uint64_t seed_, std::string* err, bool ridge) {
   materials[3].hasMap=materials[3].hasNormal=materials[3].hasRough=true;
   materials[3].albedoTint={0.34f,0.39f,0.47f};
   materials[3].hasHeight=true; materials[3].height=groundHeightTex; materials[3].parallaxScale=0.018f;
-  /* mat 4 snow, 5/6 wood, 7 iron, 8 banner and all figure materials below:
+  /* mat 4 snow, 7 iron, 8 banner and all figure materials below:
      hasHeight=false, parallaxScale=0.f (default) — woodHeightTex is uploaded
      for future use, and the uniform branch skips both height taps at 0. */
   /* 4 snow: procedural PBR (courtyard drifts/caps + ridge slope item0) */
@@ -91,9 +93,11 @@ bool World::init(int w, int h, uint64_t seed_, std::string* err, bool ridge) {
   /* raw linear, NOT L(): snow albedo already decodes ~(0.65,0.72,0.83) linear */
   materials[4].albedoTint={0.85f,0.90f,1.0f}; materials[4].normalScale=1.0f;
   materials[4].metallic=0.f; materials[4].snowSparkle=1.0f;
-  /* 5 wood */
-  materials[5].map=wMap; materials[5].hasMap=true; materials[5].albedoTint=L(0.45f,0.38f,0.30f); materials[5].roughness=.95f;
-  /* 6 woodDark */
+  /* 5 wood — bark/rough-hewn timber (snow-tree bark halves use mat 5/6 too) */
+  materials[5].map=wMap; materials[5].normal=woodNormalTex; materials[5].rough=woodRoughTex;
+  materials[5].hasMap=materials[5].hasNormal=materials[5].hasRough=true;
+  materials[5].albedoTint=L(0.45f,0.38f,0.30f); materials[5].normalScale=0.8f;
+  /* 6 woodDark — inherits albedo + bark normal + rough ids from materials[5] */
   materials[6]=materials[5]; materials[6].albedoTint=L(0.30f,0.25f,0.20f);
   /* 7 iron */
   materials[7].albedoTint=L(0.24f,0.27f,0.31f); materials[7].roughness=.5f; materials[7].metallic=.8f;
@@ -319,6 +323,8 @@ void World::shutdown(){
   releaseTexture(stoneHeightTex);
   releaseTexture(groundHeightTex);
   releaseTexture(woodHeightTex);
+  releaseTexture(woodNormalTex);
+  releaseTexture(woodRoughTex);
   renderer.setSnowMask(0, 0.f, 0.f, 14.f); /* maskValid off before renderer shutdown */
   renderer.setHeightMap(0);                /* default height off before renderer shutdown */
   renderer.shutdown();

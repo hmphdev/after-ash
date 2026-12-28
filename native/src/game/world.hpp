@@ -91,6 +91,8 @@ struct World {
   /* v15 linear height maps (owned by World, released in shutdown): default
      height for stone/rock and parallax on stone/ground/rock. */
   unsigned stoneHeightTex = 0, groundHeightTex = 0, woodHeightTex = 0;
+  /* v15 bark PBR maps (linear, owned by World, released in shutdown): mat 5/6. */
+  unsigned woodNormalTex = 0, woodRoughTex = 0;
   float walkAmp = 0; /* 0 idle .. 1 walking; damps pose swings to rest */
   float simTime = 0;
 
