@@ -7,6 +7,12 @@
 
 namespace aa {
 
+/* v16 material slot contract with World::init / Renderer:
+   24 = cold soft-edged ground snow patch (cold ambient multiply +
+   dithered feathered alpha edge). Courtyard snow drifts/caps use this;
+   elevated snow-tree snow loads stay on kMatSnow = 4. */
+constexpr int kMatSnowPatch = 24;
+
 struct DrawItem {
   Mesh mesh;
   Vec3 pos{0,0,0};
@@ -32,7 +38,8 @@ struct Environment {
    wall stub, palisade+banners, campfire (ring/logs/tripod), distant
    silhouettes. Material ids are assigned by the builder in this order:
    0 ground, 1 stone, 2 stoneDark, 3 rock, 4 snow, 5 wood, 6 woodDark,
-   7 iron, 8 banner. World::init creates the matching Material array. */
+   7 iron, 8 banner; 24 kMatSnowPatch (cold soft-edged ground snow
+   patch). World::init creates the matching Material array. */
 Environment buildEnvironment(Rng& rng);
 
 } // namespace aa
