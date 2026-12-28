@@ -28,21 +28,23 @@ constexpr float kAx = -10.19f, kAz = -5.66f;
 constexpr float kBx = 7.81f,  kBz = 4.34f;
 constexpr float kSegLen = 20.5913f;
 
-/* v21 precipice stations in the (along, s) ridge frame:
-   s in [-0.50, +0.28]  flat walkable snow ledge + snowy shoulder (crestH;
-                        both figures at s=-0.16/-0.27 sit exactly on it);
-   s > +0.10            rising rocky snow slope (~6.5 m) with dark mat-3
-                        faces breaking through the snow at s ~= 0.85 and
-                        snow caps above (upper-right frame);
+/* v23 precipice stations in the (along, s) ridge frame:
+   s in [-0.50, +0.56]  broad flat walkable snow ledge (1.06 m) + snowy
+                        shoulder to sMaxAt (~0.72 +/- 0.10) at crestH;
+                        both figures at s=-0.16/-0.27 sit exactly on it;
+   s > sMaxAt           connected layered dark mat-3 mountain wall with 4
+                        stepped angular rock faces + 4 embedded rock ribs,
+                        rising off the top/right frame; mat-4 snow shelves
+                        climb from the ledge shoulder up the wall (p5);
    s < -0.50            sheer precipice: the snow sheet terminates at the
                         s=-0.50 lip, the mat-23 faceted ice apron shares
                         that exact lip edge, and dark mat-3 rock buttresses
                         interrupt the teal cliff face.
    The far end of the snow sheet is cut at kFarT = -0.035 so the upper-left
-   is dark layered rock + snow caps instead of a giant smooth white slab. */
+   stays dark sky + rocky slope rather than a giant smooth white slab. */
 constexpr float kLipS = -0.50f;
-constexpr float kInnerS = 0.36f;
-constexpr float kSlopeStartS = 0.10f;
+constexpr float kInnerS = 0.56f;
+constexpr float kSlopeStartS = 0.56f;
 constexpr float kFarT = -0.035f;
 constexpr float kEndT = 0.73f; /* near end of the promontory (behind pair) */
 
@@ -190,18 +192,38 @@ float lipYAt(float along) {
   const float crest = lerpf(0.8f, 2.6f, clampf(along / kSegLen, 0.f, 1.f));
   return crest + 0.045f + corniceDelta(kLipS, along);
 }
-/* Shared offset of the layered dark rock wall above the analytic slope:
-   starts 0.55 m BELOW the snow shoulder near the crest (no black stripe
-   between two white ribbons), then rises into faceted dark rock faces. */
+/* Outer snow-drift edge of the walkable ledge (shared by the snow sheet and
+   the mountain wall's rise, so rock always emerges right behind the snow edge
+   with neither a dark trough nor poke-through slivers). */
+float sMaxAt(float along) {
+  return 0.72f + 0.07f * std::sin(along * (2.f * kPi / 4.2f) + 0.6f)
+               + 0.03f * std::sin(along * (2.f * kPi / 1.7f) + 1.9f);
+}
+/* Shared offset of the connected layered dark mountain wall above the
+   analytic slope: buried 0.26 m under the snow edge, then stepping sharply up
+   into rock faces immediately behind it. */
 float wallRiseAt(float along, float s) {
-  /* Overlaps under the snow shoulder up to s ~= 0.54 (strictly below it,
-     so no dark slivers poke through), then steps sharply up into faceted
-     dark rock faces immediately behind the snow edge: no abyss gap. */
-  const float w = smoothstep01((s - 0.56f) / 0.16f);
-  const float g = smoothstep01((s - 0.60f) / 0.20f);
-  return -0.32f + 0.82f * w
+  const float edge = sMaxAt(along);
+  const float w = smoothstep01((s - (edge - 0.02f)) / 0.22f);
+  const float g = smoothstep01((s - (edge + 0.04f)) / 0.24f);
+  return -0.26f + 0.76f * w
        + g * 0.20f * smoothstep01(
            (std::sin(along * 1.15f + s * 0.85f) + 0.35f) / 1.35f);
+}
+/* Four stepped angular rock bands up the mountain wall: steep dark rock faces
+   separated by gentler benches where mat-4 snow shelves settle (p5). */
+float terraceStep(float along, float s) {
+  const float ph = 0.24f * std::sin(along * 0.55f + 0.4f)
+                 + 0.14f * std::sin(along * 1.35f - 0.9f);
+  return 0.55f * smoothstep01((s - (0.98f + ph)) / 0.26f)
+       + 0.75f * smoothstep01((s - (1.52f - 0.7f * ph)) / 0.30f)
+       + 0.85f * smoothstep01((s - (2.22f + 0.6f * ph)) / 0.34f)
+       + 0.90f * smoothstep01((s - (3.02f - 0.5f * ph)) / 0.38f);
+}
+/* Base mountain-wall surface shared by the mat-3 rock wall and the mat-4
+   snow shelves, so every snow drift is seated on the rock (never floating). */
+float wallBaseY(float px, float pz, float along, float s, const RidgeNoise& n) {
+  return surfaceHeight(px, pz, n) + wallRiseAt(along, s) + terraceStep(along, s);
 }
 float hash01(int i, int k) {
   return (float)(latticeHash(i, k, 0x51a2c3d4u) & 0xFFFFu) / 65535.f;
@@ -443,6 +465,56 @@ void appendShard(Mesh& m, const Vec3& base, const Vec3& uDir, const Vec3& vDir,
   appendFlatTri(m, b[0], b[2], b[3], centre, false);
 }
 
+/* Shared (t,s) vertex grid for the connected mat-3 mountain wall AND its
+   mat-4 snow shelves. Both items evaluate the EXACT same wallVertex() so snow
+   can never be buried under a coarser rock triangulation (v23's first pass
+   produced detached white islands from that mismatch) nor float above it. */
+constexpr int kWallNT = 57, kWallNS = 25, kSnowRows = 12;
+
+Vec3 wallVertex(int it, int is, const RidgeNoise& noise) {
+  const float t = -0.10f + 1.25f * (float)it / (float)(kWallNT - 1);
+  const float along = t * kSegLen;
+  const float s = 0.50f + (5.60f - 0.50f) * (float)is / (float)(kWallNS - 1);
+  const float px = kAx + kDirU.x * along + kDirV.x * s;
+  const float pz = kAz + kDirU.y * along + kDirV.y * s;
+  float h = wallBaseY(px, pz, along, s, noise);
+  /* Sharp facet jitter breaks the planar read into angular rock faces;
+     zero near the snow junction so the ledge seam stays clean. */
+  h += (hash01(it, is + 31) - 0.5f) * 0.10f
+     * smoothstep01((s - 0.85f) / 0.25f);
+  return {px, h, pz};
+}
+
+/* Connected snow-shelf mask on the shared (t,s) wall grid. Only cells whose
+   four corners are all `onSnow` emit a mat-4 quad, so the snow shelves have
+   clean angular edges with NO buried off-mask snow peeking through steep rock
+   faces (the cause of v23's floating white specks). The lower boundary
+   climbs at high t so the dark abyss band (y >= 0.72) stays dark; the upper
+   snowline undulates and three angular windows let dark mat-3 rock faces
+   break through the snowy mountain slope (p5). */
+bool onSnow(int it, int is) {
+  const float t = -0.10f + 1.25f * (float)it / (float)(kWallNT - 1);
+  const float along = t * kSegLen;
+  const float ds = (5.60f - 0.50f) / (float)(kWallNS - 1);
+  /* Lower snow boundary climbs smoothly up the wall at high t so the
+     mountain snow never spills into the dark abyss band (y >= 0.72). */
+  const float isMinF = 1.0f + smoothstep01((t - 0.66f) / 0.10f)
+                             + smoothstep01((t - 0.79f) / 0.11f)
+                             + smoothstep01((t - 0.92f) / 0.12f);
+  const int isMin = (int)std::lround(isMinF);
+  const float base = 1.20f + 0.45f * smoothstep01(t / 0.90f);
+  const float sSnow = base
+                    + 0.25f * std::sin(along * 0.85f + 0.3f)
+                    + 0.12f * std::sin(along * 2.1f - 0.5f);
+  const int snowRow = std::max(4, std::min(11,
+      (int)std::lround((sSnow - 0.50f) / ds)));
+  if (is < isMin || is > snowRow) return false;
+  const int rockCenters[3][2] = {{9, 6}, {23, 7}, {38, 6}};
+  for (const auto& rc : rockCenters)
+    if (std::fabs(it - rc[0]) <= 1 && std::fabs(is - rc[1]) <= 1) return false;
+  return true;
+}
+
 } /* namespace */
 
 float ridgeCrestHeightAt(float x, float z) {
@@ -475,10 +547,6 @@ Environment buildRidge(Rng& rng) {
      and kEndT (promontory break-off). All CCW +Y, no Rng draws. */
   {
     constexpr int kNT = 65, kNS = 9;
-    const auto sMaxAt = [](float along) {
-      return 0.58f + 0.07f * std::sin(along * (2.f * kPi / 4.2f) + 0.6f)
-                   + 0.03f * std::sin(along * (2.f * kPi / 1.7f) + 1.9f);
-    };
     Mesh slope;
     slope.pos.reserve((size_t)kNT * kNS);
     slope.nrm.reserve((size_t)kNT * kNS);
@@ -862,74 +930,47 @@ Environment buildRidge(Rng& rng) {
             {1.f, 1.f, 1.f}, kMatStoneDark, false);
   }
 
-  /* ---- layered dark rock wall, cliff buttresses + crags (mat 3) ----
-     Drawn AFTER every original stream so noise/figures/colliders are
-     byte-identical; one dedicated mat-3 DrawItem (item 13) with identity
-     TRS and no colliders. Near the crest the wall starts 0.55 m BELOW the
-     snow shoulder (eliminating the v20 black stripe between two white
-     ribbons), then breaks through as faceted dark rock faces at s ~= 0.85.
-     Five watertight CCW rock buttresses stand in front of the teal ice
-     apron to break up the single saturated slab (p5/p7 rock split). */
+  /* ---- connected layered dark mountain wall, rock ribs + buttresses ----
+     Replaces v21's 10 isolated snow-capped crags (which read as floating
+     blobs against the near-black mat-3 wall). One continuous terraced mat-3
+     mountain slope rises from right behind the snow shoulder and continues
+     off the top/right frame edge: 4 angular stepped rock faces (flat-shaded
+     CCW facets with deterministic jitter) + 4 embedded angular rock ribs
+     buried 0.55 m into the slope, plus the 4 watertight cliff buttresses. */
   {
     Mesh rockSlope;
     const Vec3 uDir{kDirU.x, 0.f, kDirU.y};
     const Vec3 vDir{kDirV.x, 0.f, kDirV.y};
     {
       Mesh wall;
-      constexpr int kNT = 37, kNS = 11;
-      const auto corner = [&](int it, int is) -> Vec3 {
-        /* Extends past both promontory ends so the cut edges of the snow
-           sheet are masked by dark layered rock faces instead of a giant
-           smooth white slab in the upper-left. */
-        const float t = -0.10f + 1.05f * (float)it / (float)(kNT - 1);
-        const float along = t * kSegLen;
-        /* Starts at s=0.40 (under the snow shoulder's max s ~= 0.68):
-           guaranteed overlap with no abyss gap and no rock poke-through. */
-        const float s = 0.40f + (5.60f - 0.40f) * (float)is / (float)(kNS - 1);
-        const float px = kAx + kDirU.x * along + kDirV.x * s;
-        const float pz = kAz + kDirU.y * along + kDirV.y * s;
-        const float h = surfaceHeight(px, pz, noise)
-                      + wallRiseAt(along, s)
-                      + 0.12f * smoothstep01((s - 0.60f) / 0.20f)
-                              * hash01(it, is + 31);
-        return {px, h, pz};
-      };
-      for (int it = 0; it < kNT - 1; ++it)
-        for (int is = 0; is < kNS - 1; ++is) {
-          const Vec3 p0 = corner(it, is), p1 = corner(it, is + 1);
-          const Vec3 p2 = corner(it + 1, is), p3 = corner(it + 1, is + 1);
+      for (int it = 0; it < kWallNT - 1; ++it)
+        for (int is = 0; is < kWallNS - 1; ++is) {
+          const Vec3 p0 = wallVertex(it, is, noise);
+          const Vec3 p1 = wallVertex(it, is + 1, noise);
+          const Vec3 p2 = wallVertex(it + 1, is, noise);
+          const Vec3 p3 = wallVertex(it + 1, is + 1, noise);
           appendFixedTri(wall, p0, p2, p1);
           appendFixedTri(wall, p1, p2, p3);
         }
       appendMesh(rockSlope, wall);
     }
-    /* Broken rocky crags on the visible rising slope (no colliders), seated
-       on the dark rock wall at s=1.1..1.85 so their faceted tops catch
-       moonlight and break up the upper-right mountain face. Same 10 rng
-       slots/order as v12-v20. */
-    struct Crag { float tx, tz, r, yaw; };
-    const Crag crags[] = {
-        {0.08f, 1.20f, 0.65f, 3.1f},
-        {0.20f, 1.55f, 0.72f, 1.4f},
-        {0.32f, 1.15f, 0.62f, 4.7f},
-        {0.44f, 1.70f, 0.78f, 2.6f},
-        {0.56f, 1.25f, 0.68f, 1.9f},
-        {0.68f, 1.60f, 0.80f, 5.1f},
-        {0.80f, 1.15f, 0.60f, 0.9f},
-        {0.14f, 1.80f, 0.82f, 2.2f},
-        {0.38f, 1.85f, 0.80f, 0.5f},
-        {0.62f, 1.90f, 0.82f, 4.1f},
+    /* Four angular mat-3 rock ribs jutting out of the mountain wall (no
+       colliders, watertight CCW shards with bases buried 0.55 m into the
+       rock so they are unmistakably part of the connected slope). */
+    struct Rib { float t, s, w, d, h, lean, skew; };
+    const Rib ribs[] = {
+        {0.16f, 1.18f, 1.45f, 0.95f, 1.55f, 0.20f, -0.10f},
+        {0.38f, 1.65f, 1.70f, 1.10f, 1.80f, 0.18f,  0.12f},
+        {0.60f, 1.25f, 1.55f, 1.00f, 1.60f, 0.22f, -0.08f},
+        {0.82f, 1.70f, 1.80f, 1.15f, 1.90f, 0.16f,  0.10f},
     };
-    for (const Crag& c : crags) {
-      const float along = c.tx * kSegLen;
-      const float px = kAx + kDirU.x * along + kDirV.x * c.tz;
-      const float pz = kAz + kDirU.y * along + kDirV.y * c.tz;
-      const float py = surfaceHeight(px, pz, noise) + wallRiseAt(along, c.tz);
-      const float yaw = c.yaw + rng.range(0.f, kPi);
-      Mesh crag = transformed(makeRock(c.r, rng),
-                              {px, py + 0.06f + c.r * 0.10f, pz},
-                              {0.f, yaw, 0.f}, {1.f, 1.f, 1.f});
-      appendMesh(rockSlope, crag);
+    for (const Rib& r : ribs) {
+      const float along = r.t * kSegLen;
+      const float px = kAx + kDirU.x * along + kDirV.x * r.s;
+      const float pz = kAz + kDirU.y * along + kDirV.y * r.s;
+      const float baseY = wallBaseY(px, pz, along, r.s, noise) - 0.55f;
+      appendShard(rockSlope, {px, baseY, pz}, uDir, vDir,
+                  r.w, r.d, r.h, r.lean, r.skew);
     }
     /* Four dark mat-3 buttresses sharing the snow-lip edge and replacing
        sections of the teal apron/columns (zero Rng draws). */
@@ -944,61 +985,41 @@ Environment buildRidge(Rng& rng) {
             {1.f, 1.f, 1.f}, kMatRock, false);
   }
 
-  /* ---- snow caps seated on the dark rock crags (mat 4) ---------------
-     Each cap dips below the crag's flattened top at its rim so the rock
-     clips it into an irregular snow cap: dark rock faces with snow on top
-     (p5), never floating white panels or a smooth vertical white slab. */
+  /* ---- connected snowy mountain slope (mat 4) ------------------------
+     ONE continuous set of mat-4 snow shelves built on the EXACT mat-3
+     wallVertex() grid (+0.08 m, always above the +/-5 cm rock facet jitter),
+     climbing from behind the walkable ledge up to the top/right frame edge.
+     Three angular rock windows + the 4 dark rock ribs let mat-3 faces break
+     through the snow (p5), replacing v21's 10 isolated crag caps that read
+     as floating snow-capped blobs in the dark sky. Every quad is +Y CCW. */
   {
-    Mesh caps;
-    struct Crag { float tx, tz, r, yaw; };
-    const Crag crags[] = {
-        {0.08f, 1.20f, 0.65f, 3.1f},
-        {0.20f, 1.55f, 0.72f, 1.4f},
-        {0.32f, 1.15f, 0.62f, 4.7f},
-        {0.44f, 1.70f, 0.78f, 2.6f},
-        {0.56f, 1.25f, 0.68f, 1.9f},
-        {0.68f, 1.60f, 0.80f, 5.1f},
-        {0.80f, 1.15f, 0.60f, 0.9f},
-        {0.14f, 1.80f, 0.82f, 2.2f},
-        {0.38f, 1.85f, 0.80f, 0.5f},
-        {0.62f, 1.90f, 0.82f, 4.1f},
+    Mesh shelves;
+    auto snowVertex = [&](int it, int is) -> Vec3 {
+      Vec3 p = wallVertex(it, is, noise);
+      p.y += 0.08f;
+      return p;
     };
-    for (int ic = 0; ic < 10; ++ic) {
-      const Crag& c = crags[ic];
-      constexpr int kNA = 5, kNS = 5;
-      const float alongC = c.tx * kSegLen;
-      const float pxC = kAx + kDirU.x * alongC + kDirV.x * c.tz;
-      const float pzC = kAz + kDirU.y * alongC + kDirV.y * c.tz;
-      const float topY = surfaceHeight(pxC, pzC, noise)
-                       + wallRiseAt(alongC, c.tz) + 0.06f + 0.78f * c.r;
-      const uint32_t base = (uint32_t)caps.pos.size();
-      for (int ia = 0; ia < kNA; ++ia) {
-        const float fa = 2.f * (float)ia / (float)(kNA - 1) - 1.f;
-        const float along = alongC + fa * (0.72f * c.r);
-        for (int is = 0; is < kNS; ++is) {
-          const float fs = 2.f * (float)is / (float)(kNS - 1) - 1.f;
-          const float ss = c.tz + fs * (0.62f * c.r);
-          const float px = kAx + kDirU.x * along + kDirV.x * ss;
-          const float pz = kAz + kDirU.y * along + kDirV.y * ss;
-          const float h = topY + 0.025f
-                        - 0.20f * (fa * fa + fs * fs)
-                        + 0.03f * std::sin(along * 3.1f + ss * 2.7f + (float)ic);
-          caps.pos.push_back({px, h, pz});
-          caps.nrm.push_back({0.f, 1.f, 0.f});
-          caps.uv.push_back({px / 3.f, pz / 3.f});
+    for (int it = 0; it < kWallNT - 1; ++it)
+      for (int is = 0; is < kSnowRows - 1; ++is) {
+        if (!onSnow(it, is) || !onSnow(it + 1, is)
+            || !onSnow(it, is + 1) || !onSnow(it + 1, is + 1)) continue;
+        const Vec3 p0 = snowVertex(it, is);
+        const Vec3 p1 = snowVertex(it, is + 1);
+        const Vec3 p2 = snowVertex(it + 1, is);
+        const Vec3 p3 = snowVertex(it + 1, is + 1);
+        const uint32_t base = (uint32_t)shelves.pos.size();
+        shelves.pos.push_back(p0); shelves.pos.push_back(p1);
+        shelves.pos.push_back(p2); shelves.pos.push_back(p3);
+        for (int k = 0; k < 4; ++k) {
+          shelves.nrm.push_back({0.f, 1.f, 0.f});
+          shelves.uv.push_back({shelves.pos[base + k].x / 3.f,
+                                shelves.pos[base + k].z / 3.f});
         }
+        shelves.idx.push_back(base);     shelves.idx.push_back(base + 2);
+        shelves.idx.push_back(base + 1); shelves.idx.push_back(base + 1);
+        shelves.idx.push_back(base + 2); shelves.idx.push_back(base + 3);
       }
-      for (int ia = 0; ia < kNA - 1; ++ia)
-        for (int is = 0; is < kNS - 1; ++is) {
-          const uint32_t a = base + (uint32_t)(ia * kNS + is);
-          const uint32_t bb = a + 1u;
-          const uint32_t c2 = a + (uint32_t)kNS;
-          const uint32_t d = c2 + 1u;
-          caps.idx.push_back(a); caps.idx.push_back(c2); caps.idx.push_back(bb);
-          caps.idx.push_back(bb); caps.idx.push_back(c2); caps.idx.push_back(d);
-        }
-    }
-    addItem(env, std::move(caps), {0.f, 0.f, 0.f}, {0.f, 0.f, 0.f},
+    addItem(env, std::move(shelves), {0.f, 0.f, 0.f}, {0.f, 0.f, 0.f},
             {1.f, 1.f, 1.f}, kMatSnow, false);
   }
   return env;
