@@ -178,8 +178,11 @@ float softPatchAlpha(){
   core *= mix(0.70, 1.0, hCore);
   return smoothstep(0.0, feather, core);
 }
+/* specMul is 1.0 for moon/spot/non-fire lights; v20 fire specular on dark
+   upright cloth is damped below so charcoal stays matte. */
 vec3 directLight(vec3 L, vec3 radiance, vec3 N, vec3 V,
-                 vec3 albedo, float roughness, float metallic, vec3 F0){
+                 vec3 albedo, float roughness, float metallic, vec3 F0,
+                 float specMul){
   float ndl = dot(N, L);
   bool snow = isSnowMaterial();
   /* Half-Lambert wrap (snow only): light bleeds past the terminator so
@@ -199,7 +202,7 @@ vec3 directLight(vec3 L, vec3 radiance, vec3 N, vec3 V,
     float G = ggxG1(ndv, roughness)*ggxG1(ndlSpec, roughness);
     F = F0 + (vec3(1.0)-F0)*pow(1.0-vdh, 5.0);
     spec = (D*G)*F / max(4.0*ndv*ndlSpec, 1e-4);
-    spec = min(spec, vec3(1.5)); /* fire-light GGX spikes on smooth cloth read as white blobs */
+    spec = min(spec, vec3(1.5)) * specMul; /* fire-light GGX spikes on smooth cloth read as white blobs */
   }
   vec3 kd = (vec3(1.0)-F)*(1.0-metallic);
   if(snow){
@@ -469,7 +472,7 @@ void main(){
      keeping GGX D correct while diffuse matches lookdev intensities. */
   float moonVis = shadowVisibility(vWorldPos, N);
   col += directLight(uMoonDir, uMoonColor*uMoonIntensity*PI,
-                     N, V, albedo, roughness, metallic, F0) * moonVis;
+                     N, V, albedo, roughness, metallic, F0, 1.0) * moonVis;
   if(isSnowMaterial()){
     col += snowScatter(uMoonDir, uMoonColor*uMoonIntensity*PI, N, albedo) * moonVis;
     /* Cool blue-grey subsurface scatter in moon-shadowed snow troughs. */
@@ -491,17 +494,32 @@ void main(){
     /* v15: point slot 0 (fire) is shadowed by the single wide-angle
        perspective fire map; all other points stay unshadowed. */
     float vis = (i == 0) ? fireVisibility(vWorldPos, N) : 1.0;
+    /* v20 charcoal-preserving fire GGX: dark upright cloth/skin keeps a
+       matte warm rim (0.30x specular) instead of bright orange blobs;
+       snow, ground/rocks and bright banner cloth stay fully specular. */
+    float fireSpecUp = smoothstep(0.05, 0.65, N.y);
+    float fireSpecAlb = smoothstep(0.012, 0.034, dot(albedo, vec3(0.2126, 0.7152, 0.0722)));
+    float fireSpecMul = (i == 0) ? mix(1.0, mix(0.30, 1.0, fireSpecUp), 1.0 - fireSpecAlb) : 1.0;
     col += directLight(Lp/d, uPointColor[i]*att*PI,
-                       N, V, albedo, roughness, metallic, F0) * vis;
+                       N, V, albedo, roughness, metallic, F0,
+                       (i == 0) ? fireSpecMul : 1.0) * vis;
     if(isSnowMaterial()){
       col += min(snowScatter(Lp/d, uPointColor[i]*att*PI, N, albedo) * vis,
                  vec3(0.20));
     }
-    /* Warm in-scatter haze around fire (point slot 0 only): normal-
-       independent fill with the same 1/(1+d^2*k) falloff as the point
-       light, so fire glow reads on nearby rocks/stone even where direct
-       diffuse is shadowed. Reuses point 0; no new uniform. */
-    if(i == 0) col += uPointColor[i] * att * 0.025;
+    /* v20 shadow- and albedo-weighted fire in-scatter (point slot 0 only):
+       the old unshadowed albedo-independent 0.025 wash orange-washed dark
+       charcoal cloth/skin. Upright faces now get only 0.008 * vis, further
+       weighted by albedo luminance (0.35..1.0), while upward ground/rocks
+       and the immediate fire pool (d < 1.10..1.55 m) keep 0.025 so the
+       radial warm pool and timber shadow fan survive. Reuses point 0. */
+    float fireHazeUp = smoothstep(0.05, 0.65, N.y);
+    float fireHazePool = 1.0 - smoothstep(1.10, 1.55, d);
+    float fireHazeAlb = smoothstep(0.012, 0.034, dot(albedo, vec3(0.2126, 0.7152, 0.0722)));
+    if(i == 0)
+      col += uPointColor[i] * att
+           * mix(0.008 * vis * mix(0.35, 1.0, fireHazeAlb),
+                 0.025, max(fireHazeUp, fireHazePool));
   }
   /* Spotlights (headlamp cones): point attenuation + cone falloff.
      Shadows ignored in v1 (no shadowVisibility term). */
@@ -523,7 +541,7 @@ void main(){
     float cone = smoothstep(sp.w, sp.z, cosT);
     if(cone <= 0.0) continue;
     col += directLight(Lp/d, uSpotColor[i]*att*cone*PI,
-                       N, V, albedo, roughness, metallic, F0);
+                       N, V, albedo, roughness, metallic, F0, 1.0);
   }
   /* View-dependent snow sparkle (snow material only). uSnowSparkle>0
      gates the whole block: for non-snow materials the branch is uniform
@@ -591,6 +609,21 @@ void main(){
        satisfy strict-cyan G>1.25R && B>1.4R && G>0.85B after ACES +
        split-tone grade, instead of reading blue-dominant. */
     col += vec3(0.018, 0.115, 0.125) * (0.50 + 0.70*fres);
+  }
+  /* v20 charcoal moon rim: in the fire courtyard only (point slot 0 active,
+     so ridge is bit-identical), dark upright cloth/skin gets a restrained
+     cool sky/moon fill on its moon-facing side. Gated to dark albedo and
+     upright normals so bright banners, snow, ground and stone are untouched;
+     the fire's warm rim on the opposite edge is preserved by directLight. */
+  if(uPointIntensity[0] > 0.0){
+    float charcoalDark = 1.0 - smoothstep(0.012, 0.045,
+                       dot(albedo, vec3(0.2126, 0.7152, 0.0722)));
+    float charcoalMoon = smoothstep(-0.25, 0.70, dot(N, uMoonDir));
+    float charcoalFres = pow(1.0 - clamp(dot(N, V), 0.0, 1.0), 2.0);
+    float charcoalFill = charcoalDark * (1.0 - smoothstep(0.05, 0.65, N.y))
+                       * charcoalMoon * (0.40 + 0.60 * charcoalFres);
+    col += uSkyAmbient * uAmbientIntensity * 2.0
+         * vec3(0.50, 0.78, 1.45) * charcoalFill;
   }
   float dist = length(uCamPos - vWorldPos);
   float ff = fogFactorExp2(uFogDensity, dist);
@@ -1666,6 +1699,7 @@ void Renderer::shutdown(){
   fireShadowCaptured = false;
   fireShadowActive = false;
   cachedFireIntensity = 0.f;
+  skyClearColor = Vec3{0.f, 0.f, 0.f};
   heightTex = 0;
   maskTex = 0;
   maskOriginX = maskOriginZ = 0.f;
@@ -1721,11 +1755,19 @@ void Renderer::setViewport(int w, int h){
   glViewport(0, 0, w, h);
 }
 
+void Renderer::setSkyClearColor(const Vec3& color){
+  skyClearColor = color;
+}
+
 void Renderer::clear(const Vec3& color, float exposure) const{
   /* Match fogged geometry: ACES + exposure then sRGB-encode the linear
-     fog color, so empty sky/void == fully-fogged silhouettes. */
+     fog color, so empty sky/void == fully-fogged silhouettes. v20: an
+     opt-in skyClearColor (sum > 0) lifts only the clear color, decoupling
+     far voids through arches from near/mid ground fog. */
+  Vec3 c = (skyClearColor.x + skyClearColor.y + skyClearColor.z > 0.f)
+         ? skyClearColor : color;
   auto aces = [=](float x){ x*=exposure; return clampf((x*(2.51f*x+0.03f))/(x*(2.43f*x+0.59f)+0.14f), 0.f, 1.f); };
-  glClearColor(srgbEncodef(aces(color.x)), srgbEncodef(aces(color.y)), srgbEncodef(aces(color.z)), 1.0f);
+  glClearColor(srgbEncodef(aces(c.x)), srgbEncodef(aces(c.y)), srgbEncodef(aces(c.z)), 1.0f);
   glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 }
 
