@@ -26,9 +26,10 @@ Each agent works ONLY inside its assigned worktree:
 
 Main working tree `/root/After-Ash/native` is reserved for integration builds and shots. Do NOT run `make` or the game binary in your worktree; compile-check only to `/tmp/opencode/`.
 
-## Low-CPU mode (active while the author is gaming on-device)
-Use **`make -j1`** for builds and run heavy commands **one at a time**; keep to **one agent at a
-time**; never kill processes or run parallel sweeps. The game and proxy must stay responsive.
+## CPU mode
+Normal parallel mode (**`make -j4`**, disjoint worktrees, parallel agents) is active again as of
+v22. Low-CPU mode (`make -j1`, one agent at a time) is used only while the author is gaming
+on-device.
 
 ## Shared documentation contract
 - Every agent MUST write its own note file `/root/After-Ash/swarm-docs/<your-name>.md` before finishing:
