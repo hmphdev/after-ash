@@ -226,7 +226,7 @@ Mesh makeSoftTatteredBanner(Rng& rng, float w, float h) {
   const float folds = rng.range(2.65f, 3.35f);
   const float fPhase = rng.range(0.f, kPi * 2.f);
   const float fPhase2 = rng.range(0.f, kPi * 2.f);
-  const float foldAmp = w * rng.range(.095f, .120f);
+  const float foldAmp = w * rng.range(.072f, .092f);
   float colNoise[kCols + 1], smoothNoise[kCols + 1];
   for (int ix = 0; ix <= kCols; ++ix) colNoise[ix] = rng.range(-1.f, 1.f);
   for (int ix = 0; ix <= kCols; ++ix) {
@@ -1550,19 +1550,20 @@ Environment buildEnvironment(Rng& rng) {
      Rng (0xACED0Dxx / 0xACED0Exx), so the main rng stream, all baseline
      items, all 32 colliders, firePos and the two original banners stay
      bit-identical. No new colliders.
-     Three tall poles with narrow, deep-folded, rounded-hem cloth (mat8)
-     hang from slender crossbars IN FRONT of / ABOVE the palisade pickets,
-     clear of both misty arch openings and of hero/fire. v23 narrows each
-     cloth ~20-22%, adds deep vertical drape folds, moves UVs to the clean
-     weathered cloth strips (no dark sigil rings, no sawtooth tears), and
-     shifts the group slightly right/down so blue-grey arch mist reads
-     above and behind the left banner. */
+     Three tall poles with deep-folded, rounded-hem cloth (mat8) hang from
+     slender crossbars IN FRONT of / ABOVE the palisade pickets, clear of
+     both misty arch openings and of hero/fire. v23 narrowed each cloth
+     ~20-22% and added deep vertical drape folds, clean weathered-strip UVs
+     (no dark sigil rings, no sawtooth tears) and irregular rounded hems;
+     v24 widens the draped cloth ~18% while keeping those folds and hems so
+     cream warm-cloth coverage approaches p2 without becoming a flat sheet,
+     and holds the left arch mist visible above/behind the left banner. */
   {
     struct Pole { float x, z, topY, w, h, yaw; };
     const Pole poles[3] = {
-        {-1.36f, -0.85f, 2.54f, .70f, 1.48f,  .20f},
-        {-0.91f, -1.20f, 2.74f, .73f, 1.56f,  .13f},
-        {-0.45f, -1.65f, 2.58f, .69f, 1.44f,  .07f},
+        {-1.42f, -0.85f, 2.58f, .826f, 1.48f,  .20f},
+        {-0.70f, -1.20f, 2.74f, .861f, 1.56f,  .13f},
+        {-0.22f, -1.65f, 2.58f, .814f, 1.44f,  .07f},
     };
     Rng poleRng(0xACED0D01ull);
     std::vector<Mesh> wood;
