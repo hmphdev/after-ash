@@ -77,6 +77,13 @@ struct World {
      near layer 0.05/1.0, far layer 0.022/0.55 — no extra rng draws. */
   struct SnowP { Vec3 p; float vy, vx, phase; float size=0.05f; float fallScale=1.f; };
   std::vector<SnowP> snow;
+  /* Dedicated headlamp-cone blizzard particles (300): positions/velocities
+     derived from a sin-hash of the index at init (no rng draws, so
+     emberDat keeps its v11 per-seed values). advance() re-wraps them into
+     a 7x7x5m box 2.6m ahead of the hero each frame, and drawParticles
+     draws them BEFORE the capped general layers so cone snow never
+     starves under the far/round/streak caps. */
+  std::vector<SnowP> coneSnow;
   struct EmberP { float life, speed, drift, sway; };
   std::vector<EmberP> emberDat;
   unsigned emberVBO = 0, snowVBO = 0, streakVBO = 0;

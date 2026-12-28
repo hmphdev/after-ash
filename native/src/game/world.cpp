@@ -119,8 +119,21 @@ bool World::init(int w, int h, uint64_t seed_, std::string* err, bool ridge) {
   materials[20].doubleSide = true; materials[21].doubleSide = true;
   /* 22 rope: solid tan segments (drawRope), appended after scarfC */
   { Material m; m.albedoTint=L(0.46f,0.35f,0.18f); m.roughness=.9f; materials.push_back(m); }
-  /* 23 teal ice (ridge wall; unconditional — courtyard never references it) */
-  { Material m; m.albedoTint={0.050f,0.190f,0.290f}; m.roughness=.42f; m.metallic=0.f; m.doubleSide=true; m.iceSheen=1.0f; materials.push_back(m); }
+  /* 23 teal ice (ridge wall; unconditional — courtyard never references it).
+     v12: procedural ice PBR from ProceduralTextures (iceAlbedo/iceNormal/
+     iceRough, 256x256 — w12-assets contract). The locked albedoTint and
+     iceSheen=1.0 contract stay unchanged. */
+  {
+    unsigned iMap=uploadTexture(tex.iceAlbedo,true), iN=uploadTexture(tex.iceNormal,false), iR=uploadTexture(tex.iceRough,false);
+    Material m; m.map=iMap; m.normal=iN; m.rough=iR;
+    m.hasMap=m.hasNormal=m.hasRough=true;
+    /* v12 cyan recalibration: iceAlbedo has G/B ~0.791 (blue-dominant);
+       tint G/B ~1.29 -> linear G/B ~1.02 so ice reads strict cyan
+       (G>1.25R, B>1.4R, G>0.85B) instead of pure blue. */
+    m.albedoTint={0.042f,0.265f,0.205f}; m.normalScale=1.6f;
+    m.roughness=.22f; m.metallic=0.f; m.doubleSide=true; m.iceSheen=1.0f;
+    materials.push_back(m);
+  }
   /* footprint decal: opacity must stay <0.999 so drawSolid takes the
      SRC_ALPHA/ONE_MINUS_SRC_ALPHA branch (renderer.cpp) — at 1.0 blending
      is disabled and transparent texels (RGB 0) would draw as black quads. */
@@ -142,7 +155,7 @@ bool World::init(int w, int h, uint64_t seed_, std::string* err, bool ridge) {
      (mat 3) and snow drifts (mat 4) get one; other items stay invalid.
      Rock: low sphere scaled (1,0.68,1) approximates the flattened rock
      silhouette; drift: low-seg sphere. Both are used only beyond 22m
-     where exponential fog (density ~0.042) mostly hides the swap, and
+     where exponential fog (density ~0.040 base in v12) mostly hides the swap, and
      the choice is purely camera-distance so shots stay reproducible. */
   gpuEnvLod.clear();
   for(size_t i=0;i<env.items.size();i++){
@@ -182,15 +195,47 @@ bool World::init(int w, int h, uint64_t seed_, std::string* err, bool ridge) {
     sp.fallScale = far ? 0.55f : 1.0f;
     snow.push_back(sp);
   }
+  /* Dedicated cone snow: 300 particles, positions/velocities from a
+     sin-hash of the index (deterministic, NO rng draws so emberDat keeps
+     its v11 per-seed values). advance() wraps them into the 7x7x5m box
+     ahead of the hero; drawParticles draws them before capped layers. */
+  coneSnow.clear();
+  for(int i=1;i<=300;i++){
+    float fi = (float)i;
+    float h1 = std::fmod(std::abs(std::sin(fi*12.9898f)*43758.5453f), 1.f);
+    float h2 = std::fmod(std::abs(std::sin(fi*78.233f)*12543.21f), 1.f);
+    float h3 = std::fmod(std::abs(std::sin(fi*37.719f)*24634.6345f), 1.f);
+    SnowP sp;
+    sp.p = {(h1*2.f-1.f)*3.5f, h2*5.f, (h3*2.f-1.f)*3.5f};
+    sp.vy = .7f + h1*1.2f;
+    sp.vx = .15f + h2*.45f;
+    sp.phase = h3*6.28f;
+    sp.size = .05f;
+    sp.fallScale = 1.f;
+    coneSnow.push_back(sp);
+  }
   emberDat.clear();
   for(int i=0;i<110;i++) emberDat.push_back({rng.f01(), rng.range(.25f,.6f), rng.range(-.25f,.25f), rng.range(0,6.28f)});
 
   lights.moonIntensity = 1.2f;
   lights.ambientIntensity = 0.66f;
-  lights.skyAmbient = {0.032f, 0.051f, 0.083f};
-  lights.fogColor = {0.014f, 0.026f, 0.044f};
-  lights.points[0].color = {1.0f, 0.48f, 0.15f}; lights.points[0].range=6.5f;
+  /* v12 (w12-world): deep-black + desaturate pass. Moon/ambient/fog are
+     pushed toward neutral dark slate (B/R ~1.2-1.6, was 1.8-3.1) so ridge
+     snow reads neutral-cool instead of saturated blue, while the dark navy
+     sky is kept (fogColor stays navy, just darker ~sRGB(13,19,29)). Ambient
+     floor halved so shadowed corners recover deep blacks. */
+  lights.moonColor = {0.38f, 0.43f, 0.50f};
+  lights.skyAmbient = {0.022f, 0.028f, 0.038f};
+  lights.groundAmbient = {0.005f, 0.006f, 0.008f};
+  lights.fogColor = {0.0075f, 0.0105f, 0.016f};
+  /* Fire slot 0: wider warm reach (range 6.5 -> 9.5) so the amber pool
+     spreads across the ground like ref1; flame tint untouched. */
+  lights.points[0].color = {1.0f, 0.48f, 0.15f}; lights.points[0].range=9.5f;
   lights.points[0].pos={env.firePos.x,.75f,env.firePos.z};
+  /* v12 slot 1: low warm bounce off the brazier floor (warms ground/rock
+     shadow side); courtyard-only at draw time via pointCount. */
+  lights.points[1].color = {1.0f, 0.40f, 0.10f}; lights.points[1].range=5.f;
+  lights.points[1].pos={env.firePos.x, .22f, env.firePos.z};
   lights.pointCount=1;
   if(ridgeMode){
     /* Ridge pair walks AWAY from the SE camera along the crest (-u):
@@ -375,54 +420,88 @@ void World::advance(float dt){
     float ty = std::atan2(-(heroPos.x-companionPos.x), -(heroPos.z-companionPos.z));
     companionYaw = approachAngle(companionYaw, ty, dt*.6f);
   }
-  /* snow fall (used even without draw so probes match) */
+  /* snow fall (used even without draw so probes match). v12: wrap boxes are
+     recentred on the hero (±10m XZ, y 0..10) so flakes keep filling the
+     visible area, and the 300 dedicated cone particles wrap into a 7x7x5m
+     box 2.6m ahead of the hero (inside the headlamp cone). */
   float g = gust;
-  for(auto& p : snow){
+  Vec3 facingW{-std::sin(heroYaw), 0.f, -std::cos(heroYaw)};
+  Vec3 coneAnchor = heroPos + facingW*2.6f;
+  auto stepSnow = [&](SnowP& p, float windScale, float cx, float cz, float hx, float hz, float yLo, float yHi){
     /* far layer (fallScale 0.55) falls slower and drifts at 0.6x wind speed;
        sway terms keep their full amplitude (they are not wind-driven). */
-    float windScale = (p.fallScale < 0.99f) ? 0.6f : 1.0f;
     p.p.x += (p.vx*(.7f+g*2.2f)*windScale + std::sin(simTime*1.3f+p.phase)*.25f)*dt;
     p.p.y -= p.vy*p.fallScale*dt*(1.f+g*.25f);
     p.p.z += std::cos(simTime*.9f+p.phase)*.18f*dt;
-    if(p.p.y < 0){ p.p.y = 16.f + std::fmod(p.phase*7.3f,3.f); p.p.x = heroPos.x + std::sin(p.phase*13.7f)*24.f; p.p.z = heroPos.z + std::cos(p.phase*9.1f)*24.f; }
-    if(p.p.x > heroPos.x+28.f) p.p.x -= 56.f;
-  }
+    if(p.p.y < yLo){
+      p.p.y = yHi - std::fmod(p.phase*7.3f, yHi-yLo);
+      p.p.x = cx + std::sin(p.phase*13.7f)*hx;
+      p.p.z = cz + std::cos(p.phase*9.1f)*hz;
+    }
+    while(p.p.x > cx+hx) p.p.x -= 2.f*hx;
+    while(p.p.x < cx-hx) p.p.x += 2.f*hx;
+    while(p.p.z > cz+hz) p.p.z -= 2.f*hz;
+    while(p.p.z < cz-hz) p.p.z += 2.f*hz;
+  };
+  for(auto& p : snow) stepSnow(p, (p.fallScale < 0.99f) ? 0.6f : 1.0f, heroPos.x, heroPos.z, 10.f, 10.f, heroPos.y, heroPos.y+10.f);
+  for(auto& p : coneSnow) stepSnow(p, 1.0f, coneAnchor.x, coneAnchor.z, 3.5f, 3.5f, heroPos.y, heroPos.y+5.f);
   (void)h;
 }
 
 void World::drawFlames(float t, float flick, float g){
-  Mat4 I = Mat4::identity();
-  struct FL{ float s; uint32_t col; float op; float y; };
-  /* tint colors as linear-ish RGB (renderer sprite shader takes vec3 tint) */
-  /* v9: pale tints are luminance multipliers on the gradient-baked flame
-     texture (color lives in the texture now); pow2.2 conversion below kept. */
+  /* v12 (audit #1 + #4): kSpriteFS tonemaps t.rgb*uTint before additive
+     blend, so v11's ~1.0 linear tints + .20-.26 opacity capped the flame
+     at ~+40 sRGB (invisible inside the tripod). HDR tints (2.4..3.8) and
+     .70-.95 opacity restore a >=220 sRGB core with bloom halo. Sizes kept. */
+  struct FL{ float s; Vec3 tint; float op; float y; };
   FL defs[4] = {
-    {0.62f, 0xfff2e2u, .20f, .54f},
-    {0.40f, 0xffffffu, .26f, .62f},
-    {0.28f, 0xfff6e8u, .24f, .70f},
-    {0.12f, 0xffffffu, .12f, .76f},
+    {0.62f, {2.4f,1.05f,0.30f}, .70f, .54f},
+    {0.40f, {3.0f,1.50f,0.45f}, .80f, .62f},
+    {0.28f, {3.4f,1.80f,0.60f}, .85f, .70f},
+    {0.12f, {3.6f,2.00f,0.70f}, .95f, .76f},
   };
   if(!flameTexId) flameTexId = uploadTexture(tex.flame, true); /* member, set in init */
   for(int i=0;i<4;i++){
     float ph = (float)i*1.7f;
     float sc = defs[i].s * (1.f + std::sin(t*9.f+ph)*.18f + flick*.1f - g*.1f);
     Vec3 c = Vec3{env.firePos.x + std::sin(t*7.f+ph)*.02f, defs[i].y + std::sin(t*7.f+ph)*.03f, env.firePos.z};
-    /* hex is sRGB: convert to linear so the additive sprite doesn't blow out */
-    auto lin = [](float v){ return std::pow(v, 2.2f); };
-    Vec3 tint{
-      lin(((defs[i].col>>16)&255)/255.f),
-      lin(((defs[i].col>>8)&255)/255.f),
-      lin((defs[i].col&255)/255.f)
-    };
-    renderer.drawSprite(quadMesh, c, sc, sc*1.45f, tint, defs[i].op, flameTexId);
+    renderer.drawSprite(quadMesh, c, sc, sc*1.45f, defs[i].tint, defs[i].op, flameTexId);
   }
-  /* ember pool glow on ground */
+  /* 2 hot-core tongues (0.12-0.22m): extra HDR punch for a >=300px >=220 core */
+  for(int i=0;i<2;i++){
+    float ph = 5.3f + (float)i*2.1f;
+    float sc = (i==0 ? .22f : .12f) * (1.f + std::sin(t*11.f+ph)*.20f + flick*.12f);
+    Vec3 c{ env.firePos.x + std::sin(t*8.f+ph)*.035f,
+            .68f + (float)i*.08f + std::sin(t*9.f+ph)*.025f,
+            env.firePos.z + std::cos(t*7.f+ph)*.03f };
+    renderer.drawSprite(quadMesh, c, sc, sc*1.60f, {3.8f,2.20f,.85f}, .95f, flameTexId);
+  }
+  /* 2 gust-leaning licking tongues: roll toward projected wind (+X/-Z, down) */
+  {
+    Vec3 windXZ = Vec3{1.0f, 0.f, -0.35f}.normalized();
+    Vec3 wind3{windXZ.x, -.45f, windXZ.z};
+    float leanRoll = std::atan2(wind3.dot(camUp), wind3.dot(camRight)) * (0.35f + g*.45f);
+    for(int i=0;i<2;i++){
+      float ph = 3.1f + (float)i*2.7f;
+      float sc = (.30f + .12f*std::sin(t*8.f+ph)) * (1.f + g*.25f);
+      Vec3 c{ env.firePos.x + .06f + std::sin(t*9.f+ph)*.04f + g*.10f,
+              .72f + .06f*(float)i + std::cos(t*10.f+ph)*.03f,
+              env.firePos.z + std::cos(t*6.f+ph)*.04f };
+      renderer.drawSpriteRoll(quadMesh, c, sc*.75f, sc*1.35f, {2.8f,1.35f,.38f}, .80f - g*.12f, flameTexId, leanRoll);
+    }
+  }
+  /* Ember pool glow on ground: inner r .55m op .28, outer r 1.9m op .12
+     (discMesh radius 1.5m => scale .3667 / 1.2667). HDR amber warm bounce. */
   if(!glowTexId) glowTexId = uploadTexture(tex.glow, true); /* member, set in init */
-  Mat4 gm = Mat4::fromTRS({env.firePos.x, .03f, env.firePos.z}, { -3.14159265f/2.f,0,0 }, {0.9f,0.9f,0.9f});
-  Material em; em.map=glowTexId; em.hasMap=true; em.additive=true; em.opacity=.07f + flick*.025f + warm*.06f;
-  em.albedoTint={1.f,.54f,.19f};
-  renderer.drawSolid(discMesh, gm, em);
-  (void)I;
+  Mat4 gmIn = Mat4::fromTRS({env.firePos.x, .03f, env.firePos.z}, { -3.14159265f/2.f,0,0 }, {.3667f,.3667f,.3667f});
+  Material em; em.map=glowTexId; em.hasMap=true; em.additive=true;
+  em.opacity = .28f + flick*.05f + warm*.08f;
+  em.albedoTint = {2.2f,.95f,.28f};
+  renderer.drawSolid(discMesh, gmIn, em);
+  Mat4 gmOut = Mat4::fromTRS({env.firePos.x, .025f, env.firePos.z}, { -3.14159265f/2.f,0,0 }, {1.2667f,1.2667f,1.2667f});
+  em.opacity = .12f + flick*.03f + warm*.05f;
+  em.albedoTint = {1.8f,.62f,.16f};
+  renderer.drawSolid(discMesh, gmOut, em);
 }
 
 void World::drawLampCones(float t){
@@ -432,38 +511,48 @@ void World::drawLampCones(float t){
      seated in ridge mode, so lamp height (1.58 above it) is correct in
      both scenes. Glow sprites are billboards, so the beam reads from any
      camera angle; opacity decays exp(-t/3.2) while size grows linearly,
-     approximating a scattering cone. */
+     approximating a scattering cone. v12: same total additive budget
+     (~0.0833 vs v11 0.0850), redistributed for a brighter warm-white core
+     near the lamp and a tighter amber tail (beam SHAPE, not brightness). */
   if(!glowTexId) glowTexId = uploadTexture(tex.glow, true); /* member, set in init */
   if(!lampOn) return;
   const int STEPS = 7;
   /* hero cone (5.2m): v11 drastically cuts additive stacking — per-step
      opacity .016*exp(-d/3.2) with 7 smaller sprites so the beam reads as a
-     soft warm haze ahead of the hero instead of a clipped white blob. */
+     soft warm haze ahead of the hero instead of a clipped white blob.
+     v12: .0135*exp(-d/3.2)*(1.40-0.70*u) -> sum ~0.0473 (v11 .0486). */
   {
     Vec3 facing{-std::sin(heroYaw), 0, -std::cos(heroYaw)};
     Vec3 lampPos = heroPos + facing*.18f + Vec3{0, 1.58f, 0};
     Vec3 dir = (facing + Vec3{0, -.22f, 0}).normalized();
-    Vec3 tint{1.0f, 0.78f, 0.42f};
     for(int s=0;s<STEPS;s++){
       float d = 0.8f + (5.2f-0.8f) * (float)s/(float)(STEPS-1);
+      float u = (float)s/(float)(STEPS-1);
       Vec3 c = lampPos + dir*d;
-      float size = 0.22f + d*0.20f;
-      float op = .016f * std::exp(-d/3.2f);
+      float size = 0.18f + d*0.22f; /* tight core -> wider soft flare */
+      float coreW = 1.40f - 0.70f*u;
+      float op = .0135f * std::exp(-d/3.2f) * coreW;
       op *= 0.92f + 0.08f*std::sin(t*23.f + (float)s);
+      float core = std::exp(-d*d/2.2f);
+      Vec3 tint{1.0f, 0.86f + 0.10f*core, 0.58f + 0.26f*core};
       renderer.drawSprite(quadMesh, c, size, size*0.85f, tint, op, glowTexId);
     }
   }
-  /* companion cone (3.8m, dimmer, no flicker) */
+  /* companion cone (3.8m, dimmer, no flicker):
+     v12: .0093*exp(-d/3.2)*(1.30-0.60*u) -> sum ~0.0360 (v11 .0364). */
   {
     Vec3 facing{-std::sin(companionYaw), 0, -std::cos(companionYaw)};
     Vec3 lampPos = companionPos + facing*.18f + Vec3{0, 1.58f, 0};
     Vec3 dir = (facing + Vec3{0, -.38f, 0}).normalized();
-    Vec3 tint{1.0f, 0.72f, 0.40f};
     for(int s=0;s<STEPS;s++){
       float d = 0.7f + (3.8f-0.7f) * (float)s/(float)(STEPS-1);
+      float u = (float)s/(float)(STEPS-1);
       Vec3 c = lampPos + dir*d;
-      float size = 0.18f + d*0.16f;
-      float op = .010f * std::exp(-d/3.2f);
+      float size = 0.15f + d*0.18f;
+      float coreW = 1.30f - 0.60f*u;
+      float op = .0093f * std::exp(-d/3.2f) * coreW;
+      float core = std::exp(-d*d/2.2f);
+      Vec3 tint{1.0f, 0.80f + 0.10f*core, 0.52f + 0.24f*core};
       renderer.drawSprite(quadMesh, c, size, size*0.85f, tint, op, glowTexId);
     }
   }
@@ -480,9 +569,9 @@ void World::drawParticles(float t, float g){
      Streaks: elongated quads (sizeX>>sizeY) rolled by drawSpriteRoll so
      the long axis follows the projected wind — roll = atan2(wind3.U,
      wind3.R) against this frame's camRight/camUp (extracted from the
-     view matrix in stepAndDraw). wind3 = {windXZ.x, -0.18, windXZ.y}
+     view matrix in stepAndDraw). wind3 = {windXZ.x, -0.45, windXZ.y}
      with windXZ = normalize(1.0, -0.35): matching advance()'s +X drift
-     (plus a slight -Z), with -0.18 vertical so falling streaks tilt
+     (plus a slight -Z), with -0.45 vertical (v12, was -0.18) so falling streaks tilt
      DOWN-screen along their (falling) motion — U carries +Y, so a
      negative roll angle tips +X toward -U, i.e. downward on screen.
      Because the roll is per-camera, the same world wind projects to a
@@ -504,30 +593,56 @@ void World::drawParticles(float t, float g){
      dominant +X drift with a slight -Z, matching advance()'s snow motion
      (vx*(.7+g*2.2) along +X; z sway is a small cosine, no net -Z drift —
      the -0.35 term is the shared world-wind convention). wind3 adds
-     -0.18 vertical: falling streaks tilt downwind/down-screen along
-     their motion, so the long axis tips toward -U (negative roll).
-     Proof values: courtyard cam roll = -5.3deg (unchanged), ridge cam roll
-     = -18.0deg at az .62/el .64 (was -34.3deg at az 1.02/el .66). */
+     -0.45 vertical (v12, was -0.18): falling streaks tilt downwind/down-screen
+     along their motion, so the long axis tips toward -U (negative roll).
+     Proof values: courtyard cam roll = -18.0deg at az .22/el .55,
+     ridge cam roll = -28.8deg at az .62/el .64 (v11 was -5.3deg /
+     -18.0deg at wind3.y=-0.18). */
   float streakRoll = 0.f;
   {
     Vec3 windXZ = Vec3{1.0f, 0.f, -0.35f}.normalized();
-    Vec3 wind3{windXZ.x, -0.18f, windXZ.z};
+    Vec3 wind3{windXZ.x, -0.45f, windXZ.z};
     streakRoll = std::atan2(wind3.dot(camUp), wind3.dot(camRight));
   }
 
-  /* budget: far 170 + near round 150 + streaks 110 = 430 max calls
-     (drawSprite + drawSpriteRoll; embers <=110 more, ridge-gated). Caps
-     are checked before each draw so a layer can never starve the
+  /* v12 budget: dedicated cone layer (round<=120 + streak<=100) drawn
+     FIRST, then far 220 + near round 180 + streaks 220 = 620 general max
+     calls (drawSprite + drawSpriteRoll; embers <=110 more, ridge-gated).
+     Caps are checked before each draw so a layer can never starve the
      streaks that matter most. */
+  int coneRoundN=0, coneStreakN=0;
   int farN=0, roundN=0, streakN=0;
+  /* Dedicated cone snow (300 particles wrapped into the lamp's 7x7x5m
+     box by advance()): drawn BEFORE capped general layers so particles
+     that ignite inside the beam are never starved by low indices. */
+  if(lampOn){
+    for(size_t i=0;i<coneSnow.size();i++){
+      const SnowP& p = coneSnow[i];
+      if(p.p.y < heroPos.y || p.p.y > heroPos.y+5.f) continue;
+      Vec3 toP = p.p - lampPos;
+      float d = toP.length();
+      if(d<20.f && d>1e-4f && toP.normalized().dot(lampDir) > 0.68f){
+        Vec3 tint{1.7f, 1.35f, .95f};
+        if(coneRoundN<120){
+          renderer.drawSprite(quadMesh, p.p, p.size, p.size, tint, .60f, glowTexId);
+          coneRoundN++;
+        }
+        if((i%3)==0 && coneStreakN<100){
+          float sx = .55f + g*.75f;
+          renderer.drawSpriteRoll(quadMesh, p.p, sx, .045f, tint, 1.0f, streakTexId, streakRoll);
+          coneStreakN++;
+        }
+      }
+    }
+  }
   for(size_t i=0;i<snow.size();i++){
     const SnowP& p = snow[i];
     if(p.p.y<0||p.p.y>18) continue;
     bool isFar = p.fallScale < 0.99f;
     if(isFar){
-      if(farN>=170) continue;
-      /* shader fog fade (density .048+g*.032) does the depth dimming */
-      renderer.drawSprite(quadMesh, p.p, p.size, p.size, {0.45f,0.55f,0.72f}, .16f, glowTexId);
+      if(farN>=220) continue;
+      /* shader fog fade (density .040+g*.032) does the depth dimming */
+      renderer.drawSprite(quadMesh, p.p, p.size, p.size, {0.52f,0.58f,0.68f}, .20f, glowTexId);
       farN++;
       continue;
     }
@@ -544,21 +659,21 @@ void World::drawParticles(float t, float g){
       if(fd.length() < 6.5f) nearFire = true;
     }
     Vec3 tint; float roundOp, streakOp;
-    if(inCone){ tint={1.f,.96f,.88f}; roundOp=.55f; streakOp=.95f; }
+    if(inCone){ tint={1.7f,1.35f,.95f}; roundOp=.55f; streakOp=1.0f; }
     else if(nearFire){ tint={1.f,.62f,.26f}; roundOp=.45f; streakOp=.80f; }
-    else { tint={0.38f,0.46f,0.60f}; roundOp=.30f; streakOp=.25f; }
+    else { tint={.55f,.68f,.88f}; roundOp=.38f; streakOp=.38f; }
     /* round near flake: roll 0 (square-ish quad, rotation invisible) */
-    if(roundN<150){
+    if(roundN<180){
       renderer.drawSprite(quadMesh, p.p, p.size, p.size, tint, roundOp, glowTexId);
       roundN++;
     }
     /* streak subset (v9, unmissable): i%4==0 & near & y<14 => ~360 candidates
        before the y-filter/cap (3 of every 20 indices are near-layer multiples
-       of 4); cap 110 is the hard bound.
-       Length grows with gust: (0.42+g*0.45) ~0.42 calm .. ~0.87 at g=1. */
-    if((i%4)==0 && p.p.y<14.f && streakN<110){
-      float sx = 0.42f + g*0.45f;
-      renderer.drawSpriteRoll(quadMesh, p.p, sx, 0.030f, tint, streakOp, streakTexId, streakRoll);
+       of 4); cap 220 is the hard bound.
+       Length grows with gust: (0.55+g*0.75) ~0.55 calm .. ~1.30 at g=1. */
+    if((i%4)==0 && p.p.y<14.f && streakN<220){
+      float sx = 0.55f + g*0.75f;
+      renderer.drawSpriteRoll(quadMesh, p.p, sx, 0.045f, tint, streakOp, streakTexId, streakRoll);
       streakN++;
     }
   }
@@ -567,12 +682,18 @@ void World::drawParticles(float t, float g){
       auto& d = emberDat[i];
       float life = std::fmod(simTime*d.speed + d.sway, 1.f);
       float rise = life*3.1f;
+      /* v12 per-ember upward turbulence: sin(simTime + index) so the
+         plume reads organic instead of a uniform column (no rng draws). */
+      const float idx = (float)i;
+      float turbX = std::sin(simTime*1.1f + idx*2.399f) * (.10f + .22f*life);
+      float turbZ = std::cos(simTime*0.9f + idx*1.731f) * (.10f + .22f*life);
+      float turbY = std::sin(simTime*1.7f + idx*0.913f) * .05f;
       Vec3 c{
-        env.firePos.x + std::sin(d.sway+simTime*1.5f)*.12f + d.drift*life + g*life*2.4f,
-        .55f + rise,
-        env.firePos.z + std::cos(d.sway+simTime*1.2f)*.12f + g*life*.9f
+        env.firePos.x + std::sin(d.sway+simTime*1.5f)*.12f + d.drift*life + g*life*2.4f + turbX,
+        .55f + rise + turbY,
+        env.firePos.z + std::cos(d.sway+simTime*1.2f)*.12f + g*life*.9f + turbZ
       };
-      renderer.drawSprite(quadMesh, c, .038f, .038f, {1.f,.42f,.10f}, .42f-g*.08f, glowTexId);
+      renderer.drawSprite(quadMesh, c, .055f, .055f, {2.0f,.65f,.15f}, .65f-g*.10f, glowTexId);
     }
   }
 }
@@ -617,27 +738,42 @@ void World::stepAndDraw(float dt){
   /* fire light slot 0 */
   lights.points[0].pos = {env.firePos.x + std::sin(t*7.f)*.03f, .75f+flick*.02f, env.firePos.z + std::cos(t*6.f)*.03f};
   /* v9 base 8.5 (was 7.5); flick/gust/warm coeffs scaled x1.133 proportionally.
-     Blizzard round: flick coeff x1.4 -> 2.1 (1.51*1.4=2.114, rounded). */
-  lights.points[0].intensity = std::max(2.f, 8.5f + flick*2.1f - g*2.36f + warm*2.83f);
+     Blizzard round: flick coeff x1.4 -> 2.1 (1.51*1.4=2.114, rounded).
+     v12: base 12.5 (x1.47) + range 6.5->9.5 so the amber pool reaches
+     ~0.18W radius (ref1); flick 3.2 (2.1*1.47=3.09, rounded up), gust/warm
+     scaled proportionally; 15.5 cap keeps the brightest snow off >250 L. */
+  lights.points[0].intensity = std::min(15.5f, std::max(2.f, 12.5f + flick*3.2f - g*3.5f + warm*4.2f));
   if(ridgeMode) lights.points[0].intensity = 0.f;
-  lights.fogDensity = .048f + g*.032f;
+  /* v12 slot 1: low warm bounce, flicker-synced with the flame */
+  if(!ridgeMode){
+    lights.points[1].intensity = std::max(.6f, 3.5f + flick*0.9f - g*0.8f + warm*1.1f);
+  }
+  lights.fogDensity = .040f + g*.032f; /* v12 (was .048 + g*.032) */
   lights.exposure = 1.38f - std::min(.14f, g*.07f);
 
   /* headlamp spots (hero slot 0, companion slot 1) — set BEFORE
      beginFrame so they apply this frame. Spot-only (no point fill):
-     pointCount stays 1 (fire slot 0) to avoid double pools. */
-  lights.pointCount=1;
+     v12 pointCount = 2 courtyard (fire slot 0 + low warm bounce slot 1,
+     both flicker-synced) / 1 ridge (slot 0 intensity 0).
+     v12 spot fix (v11 clipped-white diagnosis): 13 -> 3.4 hero / 2.8
+     companion, shorter ranges 20->15 / 14->11, softer cosOuter
+     .84->.72 / .82->.70, warm-white tint {1,.88,.70} / {1,.84,.66}.
+     ACES + exposure 1.38 on snow albedo ~0.6-0.9 saturates above ~225
+     already near intensity 5, so we cut well below the suggested 4.5-6.0
+     to eliminate the 3.57% clipped blob (>250 L) while the wider cone
+     keeps a 2.4-4.5% warm forward pool (p99 target 195-218). */
+  lights.pointCount = ridgeMode ? 1 : 2;
   if(lampOn){
     Vec3 facing{-std::sin(heroYaw),0,-std::cos(heroYaw)};
     lights.spots[0].pos = heroPos + facing*.18f + Vec3{0,1.58f,0};
     lights.spots[0].dir = (facing + Vec3{0,-.22f,0}).normalized();
-    lights.spots[0].color={1.f,.96f,.88f}; lights.spots[0].intensity=13.f; lights.spots[0].range=20.f;
-    lights.spots[0].cosInner=.92f; lights.spots[0].cosOuter=.84f;
+    lights.spots[0].color={1.f,.88f,.70f}; lights.spots[0].intensity=3.4f; lights.spots[0].range=15.f;
+    lights.spots[0].cosInner=.90f; lights.spots[0].cosOuter=.72f;
     Vec3 facingC{-std::sin(companionYaw),0,-std::cos(companionYaw)};
     lights.spots[1].pos = companionPos + facingC*.18f + Vec3{0,1.58f,0};
     lights.spots[1].dir = (facingC + Vec3{0,-.38f,0}).normalized();
-    lights.spots[1].color={1.f,.9f,.75f}; lights.spots[1].intensity=13.f; lights.spots[1].range=14.f;
-    lights.spots[1].cosInner=.88f; lights.spots[1].cosOuter=.82f;
+    lights.spots[1].color={1.f,.84f,.66f}; lights.spots[1].intensity=2.8f; lights.spots[1].range=11.f;
+    lights.spots[1].cosInner=.86f; lights.spots[1].cosOuter=.70f;
     lights.spotCount=2;
   } else lights.spotCount=0;
 
