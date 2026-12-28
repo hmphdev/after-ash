@@ -27,6 +27,21 @@ Mesh makeQuad();                             /* XY unit quad facing +Z, -0.5..0.
    MUST move together by direction hash or the mesh tears into shards). */
 Mesh makeRock(float r, Rng& rng, float flattenY=0.68f);
 
+/* New gritty primitives (additive only; no existing RNG streams disturbed).
+   All closed solids are convex, flat-shaded, CCW outward, UVs in 0..1. */
+/* Irregular beveled/chipped slab (ice tooth or rubble), w x h x d, centered;
+   segs = number of random chip/bevel planes (clamped 2..16). */
+Mesh makeShatteredSlab(Rng& rng, float w, float h, float d, int segs);
+Mesh makeShatteredSlab(float w, float h, float d, int segs, Rng& rng);
+/* XY cloth strip facing +Z (centered, doubleSide-friendly), jagged hem and
+   gentle pinned-top wind wave; UV u across width, v 0 bottom..1 top. */
+Mesh makeTatteredBanner(Rng& rng, float w, float h);
+Mesh makeTatteredBanner(float w, float h, Rng& rng);
+/* Sharper, larger-facet fractured rock drop-in for makeRock: convex
+   icosahedron cut by random cleavage planes + flat underside. */
+Mesh makeShardRock(Rng& rng, float r, float flattenY=0.68f);
+Mesh makeShardRock(float r, Rng& rng, float flattenY=0.68f);
+
 void appendMesh(Mesh& dst, const Mesh& src); /* concat, indices offset */
 Mesh transformed(const Mesh& src, const Vec3& pos, const Vec3& eulerRad, const Vec3& scale);
 Mesh merged(const std::vector<Mesh>& parts);
