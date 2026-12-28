@@ -978,11 +978,11 @@ Environment buildEnvironment(Rng& rng) {
      bounding-sphere cull remains valid.
      v12 URGENT snow-sticker fix: v11's 12 white mat4 chips (clusters 3
      and 4) read as FLAT WHITE STICKERS on the ground. Clusters 0,1,2,4
-     are now dark faceted rubble (mat3); cluster 3 keeps only 2 tiny
-     snow crust chips (r*0.70, yScale .22, sunk so proud <=.04m), so
-     10 of 12 chips are dark rock and no bright ground stickers remain.
-     Cluster 4 (nearest the fire) is all dark rock, clearing the warm
-     light pool. All parts are seated on groundHeight(ch.x, ch.z). */
+     are dark faceted rubble (mat3); v13 converts cluster 3's last 2
+     sunken snow crust chips to dark mat3 rock too, so ALL 12 chips are
+     faceted rock and no bright white ground stickers remain in the
+     right midground. Cluster 4 (nearest the fire) stays dark rock,
+     clearing the warm light pool. All parts sit on groundHeight. */
   {
     struct Chunk { float x, z, r; };
     struct Cluster { int mat; int n; Chunk c[3]; };
@@ -993,7 +993,7 @@ Environment buildEnvironment(Rng& rng) {
                        {0, 0, 0}}},
         {kMatRock, 3, {{-1.25f, -.55f, .15f}, {-1.35f, -1.55f, .12f},
                        {-.75f, -3.15f, .19f}}},
-        {kMatSnow, 2, {{1.75f, -3.05f, .14f * .70f},
+        {kMatRock, 2, {{1.75f, -3.05f, .14f * .70f},
                        {1.05f, -3.75f, .13f * .70f}, {0, 0, 0}}},
         {kMatRock, 2, {{1.35f, 1.05f, .12f}, {.65f, 2.35f, .13f},
                        {0, 0, 0}}},
@@ -1006,11 +1006,11 @@ Environment buildEnvironment(Rng& rng) {
       for (int k = 0; k < cl.n; ++k) {
         const Chunk& ch = cl.c[k];
         float yaw = scatterRng.range(0.f, 2.f * kPi);
+        /* v13: no cluster uses kMatSnow any more (dead snow crust branch
+           kept verbatim for exact compiler/rng invariance of items 107-109).
+           rock: local min=-.25r, max~.80r, y=+.20r sinks -.05r. */
         Vec3 scl = (cl.mat == kMatSnow) ? Vec3{1.1f, .22f, .95f}
                                         : Vec3{1.f, 1.f, 1.f};
-        /* rock: local min=-.25r, max~.80r, y=.20r sinks -.05r.
-           snow crust: r<=.098, yScale .22 -> top ~.18r=.018m;
-           centre sunk -.005 -> proud ~.013m (<=.04m). */
         float y = groundHeight(ch.x, ch.z) +
                   ((cl.mat == kMatSnow) ? -.005f : ch.r * .20f);
         parts.push_back(transformed(makeRock(ch.r, scatterRng),
@@ -1021,15 +1021,18 @@ Environment buildEnvironment(Rng& rng) {
     }
   }
 
-  /* ---- v12 Ref-1 dark upper-frame framing silhouettes + dense ground
-     rubble / masonry chips / dry-grass tufts ----
+  /* ---- v12/v13 Ref-1 dark upper-frame framing silhouettes + dense
+     ground rubble / dark masonry shards / dark shard clusters ----
      ALL draws here use LOCAL Rng seeds (0xACED07xx..0xACED09xx), so the
      main rng stream, all existing item indices, banner indices and the
      28 baseline colliders stay bit-identical; only appended items and
-     up to 2 extra colliders are added (112 -> 132 items, 28 -> 30
-     colliders). Nothing is placed in the hero corridor (x -.1..1.1,
-     z -1.8..1.2) or within 1.2m of the fire; all z>3.5 items sit at
-     x>=3.0 (fire distance >=4.5m). */
+     4 extra colliders are added (112 -> 132 items, 28 -> 32 colliders).
+     v13 replaces the flat brown rectangular box chips and woodDark
+     cone "stick" tufts with smaller, deeper-seated faceted dark shard
+     rocks (makeRock, local Rng), so no flat brown boards/sticks remain.
+     Nothing is placed in the hero corridor (x -.1..1.1, z -1.8..1.2)
+     or within 1.2m of the fire; all z>3.5 items sit at x>=3.0
+     (fire distance >=4.5m). */
   {
     /* closer dark broken pier, upper-left frame (NDC x ~-.9..-.7,
        y ~.33..1.05) */
@@ -1127,13 +1130,16 @@ Environment buildEnvironment(Rng& rng) {
                                       {0, rubbleRng.range(0.f, kPi), 0},
                                       {1, 1, 1}));
         } else {
-          /* broken angular masonry chip */
-          parts.push_back(transformed(
-              makeBox(rr * rubbleRng.range(1.2f, 2.0f), rr * .85f,
-                      rr * rubbleRng.range(.9f, 1.6f)),
-              {px, gy + rr * .30f, pz},
-              {rubbleRng.range(-.18f, .18f), rubbleRng.range(0.f, kPi),
-               rubbleRng.range(-.20f, .20f)}, {1, 1, 1}));
+          /* v13: irregular dark masonry SHARD instead of a flat
+             rectangular box/board: makeRock with local Rng, radius
+             ~35% smaller (rr*.65), y-scale .85 and centre sunk
+             -sr*.06 so the shard base is ~-.05m and proud <=.11m
+             (old flat box: up to .56m wide, proud ~.20m). */
+          float sr = rr * .65f;
+          parts.push_back(transformed(makeRock(sr, rubbleRng),
+                                      {px, gy - sr * .06f, pz},
+                                      {0, rubbleRng.range(0.f, kPi), 0},
+                                      {1.15f, .85f, .90f}));
         }
       }
       addItem(env, merged(parts), {0, 0, 0}, {0, 0, 0}, {1, 1, 1},
@@ -1141,35 +1147,42 @@ Environment buildEnvironment(Rng& rng) {
       if (s.col) env.colliders.push_back({s.x, s.z, s.r * 1.35f});
     }
 
-    /* 7 dry grass / debris tufts (mat6 woodDark) near rocks, palisade
-       and foreground edges; thin splayed tapered blades, no colliders. */
+    /* 7 dark ground shard clusters (v13: replaces the 7 mat6 woodDark
+       dry-grass "stick" tufts near rocks, palisade and foreground edges).
+       3 small irregular faceted dark rocks (makeRock, local Rng) per
+       spot: radius s.r*.65 (~35% smaller than the old .26-.32m tuft
+       footprint / .20-.40m blade height), sunken to gy - sr*.06
+       (old cone base gy-.02; new base ~-.05m, proud <=.12m, ~50%+
+       deeper seating). Material kMatRock so no brown sticks remain. */
     const Spot tufts[7] = {
-        {-2.45f, -1.55f, .30f, kMatWoodDark, false},
-        {-1.10f, -3.10f, .28f, kMatWoodDark, false},
-        {1.65f, -1.10f, .26f, kMatWoodDark, false},
-        {2.45f, -1.60f, .30f, kMatWoodDark, false},
-        {-2.30f, 1.25f, .28f, kMatWoodDark, false},
-        {1.85f, 2.10f, .32f, kMatWoodDark, false},
-        {-1.15f, 3.10f, .30f, kMatWoodDark, false},
+        {-2.45f, -1.55f, .30f, kMatRock, false},
+        {-1.10f, -3.10f, .28f, kMatRock, false},
+        {1.65f, -1.10f, .26f, kMatRock, false},
+        {2.45f, -1.60f, .30f, kMatRock, false},
+        {-2.30f, 1.25f, .28f, kMatRock, false},
+        {1.85f, 2.10f, .32f, kMatRock, false},
+        {-1.15f, 3.10f, .30f, kMatRock, false},
     };
     Rng tuftRng(0xACED0901ull);
     for (int ti = 0; ti < 7; ++ti) {
       const Spot& s = tufts[ti];
-      std::vector<Mesh> blades;
+      std::vector<Mesh> shards;
+      shards.reserve(3);
       float gy = groundHeight(s.x, s.z);
-      for (int k = 0; k < 6; ++k) {
-        float a = (float)k / 6.f * 2.f * kPi + tuftRng.range(-.25f, .25f);
-        float h = tuftRng.range(.20f, .40f);
-        float tilt = tuftRng.range(.20f, .55f);
-        float rad = tuftRng.range(.012f, .022f);
-        Vec3 dir = Mat4::fromTRS({0, 0, 0}, {0, a, tilt}, {1, 1, 1})
-                       .transformPoint({0, 1, 0});
-        Vec3 ctr{dir.x * h * .5f, h * .5f - .02f, dir.z * h * .5f};
-        blades.push_back(transformed(makeCone(rad, h, 4),
-                                     ctr, {0, a, tilt}, {1, 1, 1}));
+      for (int k = 0; k < 3; ++k) {
+        float a = tuftRng.range(0.f, 2.f * kPi);
+        float d = (k == 0) ? 0.f : tuftRng.range(.03f, .08f);
+        float ox = std::cos(a) * d, oz = std::sin(a) * d;
+        float oy = groundHeight(s.x + ox, s.z + oz) - gy;
+        float rr = s.r * .65f * tuftRng.range(.55f, 1.f);
+        /* local offsets (item pos carries the spot origin) */
+        shards.push_back(transformed(makeRock(rr, tuftRng),
+                                     {ox, oy - rr * .06f, oz},
+                                     {0, tuftRng.range(0.f, kPi), 0},
+                                     {1.05f, .85f, .90f}));
       }
-      addItem(env, merged(blades), {s.x, gy, s.z}, {0, 0, 0}, {1, 1, 1},
-              kMatWoodDark, false);
+      addItem(env, merged(shards), {s.x, gy, s.z}, {0, 0, 0}, {1, 1, 1},
+              kMatRock, false);
     }
   }
 
