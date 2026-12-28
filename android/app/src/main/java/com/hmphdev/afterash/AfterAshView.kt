@@ -3,10 +3,10 @@ package com.hmphdev.afterash
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
-import android.opengl.EGLConfig
 import android.opengl.GLSurfaceView
 import android.view.MotionEvent
 import android.view.View
+import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 import kotlin.math.hypot
 import kotlin.math.min
@@ -32,7 +32,7 @@ class JoystickOverlay(
         strokeWidth = 3f * resources.displayMetrics.density
     }
     private val knobPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xAAFFFFFF
+        color = 0xAAFFFFFF.toInt()
         style = Paint.Style.FILL
     }
 
