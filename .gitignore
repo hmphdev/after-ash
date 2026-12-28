@@ -1,3 +1,4 @@
 shots-out/
 *.o
 native/afterash
+native/obj/

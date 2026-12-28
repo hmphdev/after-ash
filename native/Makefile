@@ -1,4 +1,5 @@
 # After Ash native — plain g++ (no cmake on this box). C++20, GLES3.
+# Per-TU object caching + -MMD -MP header deps; safe with make -j$(nproc).
 CXX      ?= g++
 CXXFLAGS ?= -std=c++20 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc
 LDFLAGS  ?= -lEGL -lGLESv2 -lm -lpthread
@@ -18,16 +19,27 @@ SRCS := \
 
 TARGET := afterash
 
+OBJDIR := obj
+OBJS   := $(patsubst src/%.cpp,$(OBJDIR)/%.o,$(SRCS))
+DEPS   := $(OBJS:.o=.d)
+
 .PHONY: all clean shot
 
 all: $(TARGET)
 
-$(TARGET): $(SRCS)
-	$(CXX) $(CXXFLAGS) $(SRCS) -o $@ $(LDFLAGS)
+$(TARGET): $(OBJS)
+	$(CXX) $(OBJS) -o $@ $(LDFLAGS)
+
+$(OBJDIR)/%.o: src/%.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -MMD -MP -MF $(@:.o=.d) -c $< -o $@
 
 shot: $(TARGET)
 	mkdir -p ../shots-out
-	./$(TARGET) shot ../shots-out/shot.png 6 360 720
+	./$(TARGET) shot ../shots-out/shot.png 6 768 432
 
 clean:
 	rm -f $(TARGET)
+	rm -rf $(OBJDIR)
+
+-include $(DEPS)
