@@ -85,6 +85,14 @@ uniform sampler2D uShadowMap;
 uniform mat4 uShadowVP;
 uniform float uShadowEnabled;
 uniform float uShadowTexel;
+/* v15 fire point-shadow (point slot 0, single wide-angle 2D perspective map). */
+uniform sampler2D uFireShadowMap;
+uniform mat4 uFireShadowVP;
+uniform float uFireShadowEnabled;
+uniform float uFireShadowTexel;
+/* v15 cheap height-derived depth (stone/ground; uParallaxScale=0 -> unused). */
+uniform sampler2D uHeightMap;
+uniform float uParallaxScale;
 uniform vec3 uPointPos[4];
 uniform vec3 uPointColor[4];
 uniform float uPointIntensity[4];
@@ -190,26 +198,46 @@ float snowFBM(vec2 p){
   v += amp * snowValueNoise(p);
   return clamp(v/0.875, 0.0, 1.0);
 }
-vec3 perturbNormal(vec3 N, vec3 nmap){
+/* Screen-space derivative tangent basis (shared by v15 parallax and the
+   normal-map perturb below). Returns false on degenerate UVs. */
+bool tangentBasis(vec3 N, out vec3 T, out vec3 B){
   vec3 dp1 = dFdx(vWorldPos);
   vec3 dp2 = dFdy(vWorldPos);
   vec2 duv1 = dFdx(vUv);
   vec2 duv2 = dFdy(vUv);
   vec3 dp2perp = cross(dp2, N);
   vec3 dp1perp = cross(N, dp1);
-  vec3 T = dp2perp*duv1.x + dp1perp*duv2.x;
-  vec3 B = dp2perp*duv1.y + dp1perp*duv2.y;
-  if(dot(T,T) + dot(B,B) < 1e-12) return N;
-  float invmax = inversesqrt(max(dot(T,T), dot(B,B)));
-  vec3 nrm = (T*invmax)*nmap.x + (B*invmax)*nmap.y + N*nmap.z;
+  T = dp2perp*duv1.x + dp1perp*duv2.x;
+  B = dp2perp*duv1.y + dp1perp*duv2.y;
+  float m2 = max(dot(T,T), dot(B,B));
+  if(m2 < 1e-12) return false;
+  float invmax = inversesqrt(m2);
+  T *= invmax; B *= invmax;
+  return true;
+}
+vec3 perturbNormal(vec3 N, vec3 nmap, vec3 T, vec3 B){
+  vec3 nrm = T*nmap.x + B*nmap.y + N*nmap.z;
   float l2 = dot(nrm, nrm);
   return l2 > 1e-10 ? nrm*inversesqrt(l2) : N;
 }
+/* v15 snow subsurface scatter: ~20-30% wrapped diffuse concentrated at
+   the terminator (where directLight's hard ndl cuts off), tinted cool
+   blue-grey in shadow so snow reads translucent rather than plastic.
+   radiance uses the same PI-scaled convention as directLight. */
+vec3 snowScatter(vec3 L, vec3 radiance, vec3 N, vec3 albedo){
+  float ndl = dot(N, L);
+  float wrap = clamp((ndl + 0.35)/1.35, 0.0, 1.0);
+  float terminator = wrap * (1.0 - clamp(ndl, 0.0, 1.0));
+  vec3 subTint = mix(vec3(0.55, 0.72, 1.05), vec3(1.0), 0.35);
+  return albedo * (radiance/PI) * terminator * 0.25 * subTint;
+}
 float shadowVisibility(vec3 worldPos, vec3 nrm){
-  /* Moon-only PCF: receiver offset along the shading normal, then a 3x3
-     texel kernel (~1.875 texel radius, 1.25x softer penumbra than v11's
-     1.5); outside the shadow map -> lit. Bias/receiver offset unchanged
-     to keep acne and peter-panning stable. */
+  /* v15 moon PCF: 5x5 separable tent (weights 1,2,3,2,1 in each axis),
+     tap spacing 1.5..3.5 texels by shadow-space depth -> 10-23cm full
+     5x5 support (~5-12cm tent-effective) on a 2048 map (v14: 3x3 box at
+     1.875 texels, 6.2cm full support). Receiver offset
+     and slope bias are unchanged from v14 -> no added peter-panning.
+     Outside the shadow map -> lit. */
   if(uShadowEnabled < 0.5) return 1.0;
   float ndl = clamp(dot(nrm, uMoonDir), 0.0, 1.0);
   float slope = clamp(1.0 - ndl, 0.0, 1.0);
@@ -221,18 +249,81 @@ float shadowVisibility(vec3 worldPos, vec3 nrm){
      uvz.z < 0.0 || uvz.z > 1.0) return 1.0;
   float bias = clamp(0.0012 + 0.004*slope, 0.0, 0.01);
   float z = uvz.z - bias;
-  vec2 tx = vec2(uShadowTexel) * 1.875;
+  float radius = mix(1.5, 3.5, smoothstep(0.15, 0.85, uvz.z));
+  vec2 tx = vec2(uShadowTexel) * radius;
   float vis = 0.0;
-  for(int ix=-1; ix<=1; ix++){
-    for(int iy=-1; iy<=1; iy++){
+  float wsum = 0.0;
+  for(int ix=-2; ix<=2; ix++){
+    float wx = 3.0 - abs(float(ix));
+    for(int iy=-2; iy<=2; iy++){
+      float w = wx * (3.0 - abs(float(iy)));
       float d = texture(uShadowMap, clamp(uvz.xy + vec2(float(ix), float(iy))*tx, 0.0, 1.0)).x;
-      vis += (z > d) ? 0.0 : 1.0;
+      vis += w * ((z > d) ? 0.0 : 1.0);
+      wsum += w;
     }
   }
-  return vis / 9.0;
+  return vis / wsum;
+}
+float fireVisibility(vec3 worldPos, vec3 nrm){
+  /* v15 fire point-shadow: single wide-angle 2D perspective depth map
+     taken from point slot 0 (no 6 cube faces). Returns 1.0 (fully lit)
+     when disabled (ridge mode / intensity<=0 / target unavailable) or
+     outside the frustum. Slope-scaled normal offset + bias keep acne and
+     peter-panning in check on relief ground; 3x3 tent PCF (1-2-1) keeps
+     the radial timber/brazier-rib shadow fan crisp. */
+  if(uFireShadowEnabled < 0.5 || uPointIntensity[0] <= 0.0) return 1.0;
+  vec3 toFire = uPointPos[0] - worldPos;
+  float d = length(toFire);
+  if(d < 1e-4) return 1.0;
+  vec3 L = toFire / d;
+  float slope = clamp(1.0 - abs(dot(nrm, L)), 0.0, 1.0);
+  vec3 p = worldPos + nrm * (0.012 + 0.025*slope);
+  vec4 sc = uFireShadowVP * vec4(p, 1.0);
+  if(sc.w <= 0.0) return 1.0;
+  vec3 uvz = sc.xyz / sc.w * 0.5 + 0.5;
+  if(uvz.x < 0.0 || uvz.x > 1.0 || uvz.y < 0.0 || uvz.y > 1.0 ||
+     uvz.z < 0.0 || uvz.z > 1.0) return 1.0;
+  /* Perspective near=.12/far=9: 0.001 uvz ~= 1.1mm at 0.75m depth,
+     ~17mm at 3m, so this bias is ~0.3-1.6mm on ground and ~5-21mm high up. */
+  float bias = clamp(0.0003 + 0.0012*slope, 0.0, 0.004);
+  float z = uvz.z - bias;
+  vec2 tx = vec2(uFireShadowTexel) * 1.35;
+  float vis = 0.0;
+  float wsum = 0.0;
+  for(int ix=-1; ix<=1; ix++){
+    float wx = 2.0 - abs(float(ix));
+    for(int iy=-1; iy<=1; iy++){
+      float w = wx * (2.0 - abs(float(iy)));
+      float sd = texture(uFireShadowMap, clamp(uvz.xy + vec2(float(ix), float(iy))*tx, 0.0, 1.0)).x;
+      vis += w * ((z > sd) ? 0.0 : 1.0);
+      wsum += w;
+    }
+  }
+  return vis / wsum;
 }
 void main(){
-  vec4 albedoTex = texture(uMap, vUv);
+  vec3 N0 = normalize(vNormal);
+  if(!gl_FrontFacing) N0 = -N0;
+  vec3 V = normalize(uCamPos - vWorldPos);
+  vec3 T = vec3(1.0, 0.0, 0.0);
+  vec3 B = vec3(0.0, 1.0, 0.0);
+  bool hasTB = (uParallaxScale > 0.0 || uHasNormal > 0.5)
+             ? tangentBasis(N0, T, B) : false;
+  vec2 uv = vUv;
+  float creviceAO = 1.0;
+  /* v15 cheap height-derived depth (stone/ground): 2-step parallax along
+     the view tangent with only 2 uHeightMap taps, plus crevice AO from
+     the parallax-corrected height. Gated off completely at scale=0. */
+  if(uParallaxScale > 0.0){
+    float h0 = texture(uHeightMap, uv).r;
+    vec2 vt = vec2(dot(V, T), dot(V, B)) / max(dot(V, N0), 0.35);
+    vt = clamp(vt, vec2(-1.5), vec2(1.5));
+    vec2 uv1 = uv - vt * (h0 * uParallaxScale);
+    float h1 = texture(uHeightMap, uv1).r;
+    uv = uv - vt * (h1 * uParallaxScale);
+    creviceAO = mix(0.62, 1.0, smoothstep(0.15, 0.55, h1));
+  }
+  vec4 albedoTex = texture(uMap, uv);
   vec3 albedo = albedoTex.rgb * uTint;
   /* World snow mask (boot prints + scrape trails, materials that opt in
      via uUseSnowMask): muv maps world XZ into the mask coverage square
@@ -253,15 +344,14 @@ void main(){
       albedo = mix(albedo, vec3(0.50, 0.60, 0.75), rim*0.22);
     }
   }
-  float roughness = clamp(mix(uRoughness, texture(uRoughMap, vUv).g, uHasRough),
+  float roughness = clamp(mix(uRoughness, texture(uRoughMap, uv).g, uHasRough),
                           0.04, 1.0);
   float metallic = clamp(uMetallic, 0.0, 1.0);
-  vec3 N = normalize(vNormal);
-  if(!gl_FrontFacing) N = -N;
+  vec3 N = N0;
   if(uHasNormal > 0.5){
-    vec3 nmap = texture(uNormalMap, vUv).rgb*2.0 - 1.0;
+    vec3 nmap = texture(uNormalMap, uv).rgb*2.0 - 1.0;
     nmap.xy *= uNormalScale;
-    N = perturbNormal(N, nmap);
+    if(hasTB) N = perturbNormal(N, nmap, T, B);
   }
   /* FBM snow/ground detail (snow mat4 sparkle=1 and ground mat0
      useSnowMask=1; stone/rock unaffected). Insertion point: AFTER the
@@ -281,12 +371,29 @@ void main(){
     N = normalize(N - grad * 0.13);
     albedo *= (0.965 + 0.07*hc);
   }
-  vec3 V = normalize(uCamPos - vWorldPos);
+  /* v15 snow micro-relief (snow material only): 2 wind-ripple waves at
+     ~2-2.5x the FBM frequency (0.13-0.15m wavelength) + 0.08m granular
+     powder gradient (3 snowValueNoise taps), normal tilt ~0.05-0.08. */
+  if(isSnowMaterial()){
+    vec2 rp = vWorldPos.xz;
+    float p1 = dot(rp, vec2(39.0, 14.0));
+    float p2 = dot(rp, vec2(-18.0, 44.0)) + 1.7;
+    float g0 = snowValueNoise(rp * 12.5);
+    float gx = snowValueNoise(rp * 12.5 + vec2(0.05, 0.0)) - g0;
+    float gz = snowValueNoise(rp * 12.5 + vec2(0.0, 0.05)) - g0;
+    vec3 micro = vec3(0.75*cos(p1) + 0.45*cos(p2) + 2.0*gx, 0.0,
+                      0.27*cos(p1) - 1.10*cos(p2) + 2.0*gz);
+    N = normalize(N - micro * 0.06);
+    albedo *= (0.975 + 0.05*g0);
+  }
+  /* Crevice AO from height: darkens albedo in mortar seams (affecting both
+     direct and ambient) and is multiplied into hemi below. */
+  albedo *= mix(0.82, 1.0, creviceAO);
   vec3 F0 = mix(vec3(0.04), albedo, metallic);
   /* Fake AO (supplements moon PCF shadow map): down-facing + low = darker ambient. */
   float aoN = 0.80 + 0.20*(N.y*0.5+0.5);
   float aoH = clamp(0.78 + vWorldPos.y*0.045, 0.62, 1.0);
-  float ao = aoN*aoH;
+  float ao = aoN*aoH*creviceAO;
   vec3 hemi = mix(uGroundAmbient, uSkyAmbient, N.y*0.5+0.5)
             * uAmbientIntensity * ao;
   /* Snow only: bluer hemisphere keeps moon-unlit troughs blue. */
@@ -296,9 +403,14 @@ void main(){
      tint-only surfaces (cloth tints given as sRGB fractions) don't blow out. */
   /* Radiance scaled by PI: cancels the /PI in the diffuse term below,
      keeping GGX D correct while diffuse matches lookdev intensities. */
+  float moonVis = shadowVisibility(vWorldPos, N);
   col += directLight(uMoonDir, uMoonColor*uMoonIntensity*PI,
-                     N, V, albedo, roughness, metallic, F0)
-       * shadowVisibility(vWorldPos, N);
+                     N, V, albedo, roughness, metallic, F0) * moonVis;
+  if(isSnowMaterial()){
+    col += snowScatter(uMoonDir, uMoonColor*uMoonIntensity*PI, N, albedo) * moonVis;
+    /* Cool blue-grey subsurface scatter in moon-shadowed snow troughs. */
+    col += hemi * vec3(0.06, 0.09, 0.16) * (1.0 - moonVis);
+  }
   for(int i=0;i<4;i++){
     if(i >= uPointCount) break;
     float inten = uPointIntensity[i];
@@ -312,8 +424,15 @@ void main(){
     float window = 1.0 - d/rng;
     window *= window;
     float att = inten * window / (1.0 + d2*(3.0/(rng*rng)));
+    /* v15: point slot 0 (fire) is shadowed by the single wide-angle
+       perspective fire map; all other points stay unshadowed. */
+    float vis = (i == 0) ? fireVisibility(vWorldPos, N) : 1.0;
     col += directLight(Lp/d, uPointColor[i]*att*PI,
-                       N, V, albedo, roughness, metallic, F0);
+                       N, V, albedo, roughness, metallic, F0) * vis;
+    if(isSnowMaterial()){
+      col += min(snowScatter(Lp/d, uPointColor[i]*att*PI, N, albedo) * vis,
+                 vec3(0.20));
+    }
     /* Warm in-scatter haze around fire (point slot 0 only): normal-
        independent fill with the same 1/(1+d^2*k) falloff as the point
        light, so fire glow reads on nearby rocks/stone even where direct
@@ -347,30 +466,49 @@ void main(){
      per draw and the driver skips the hashes entirely. World-space cells
      keep glints glued to the surface as the camera moves. */
   if(uSnowSparkle > 0.0){
-    vec3 cell = floor(vWorldPos * 14.0);
+    /* v15: finer cells (14 -> 16/m) and denser gate (.996..1 -> .993..1,
+       0.4% -> 0.7% of cells) for a powdery sparkle without star-dots. */
+    vec3 cell = floor(vWorldPos * 16.0);
     float h1 = sparkHash(cell + vec3(0.0, 0.0, 0.0));
-    float gate = smoothstep(0.996, 1.0, h1);
+    float gate = smoothstep(0.993, 1.0, h1);
     if(gate > 0.0){
       float h2 = sparkHash(cell + vec3(19.19, 7.13, 3.71));
       float h3 = sparkHash(cell + vec3(4.37, 23.11, 9.53));
       float h4 = sparkHash(cell + vec3(11.31, 2.97, 17.41));
+      vec3 nSpark = normalize(N + 0.55 * (vec3(h2, h3, h4) - 0.5) * 2.0);
       /* Cheap moon-visibility replicate (shadow result wasn't saved):
          faces turned from the moon get no glints. */
-      float moonVis = max(dot(N, uMoonDir), 0.0);
+      float moonVisDot = max(dot(N, uMoonDir), 0.0);
       /* Wrapped moon side for the glint tint (and to keep faint terminator
          glints): cool skylight on the shadow side, warm on the lit side. */
       float wrapMoon = clamp((dot(N, uMoonDir) + 0.35) / 1.35, 0.0, 1.0);
       if(wrapMoon > 0.0){
-        vec3 nSpark = normalize(N + 0.55 * (vec3(h2, h3, h4) - 0.5) * 2.0);
         float g = pow(max(dot(reflect(-V, nSpark), uMoonDir), 0.0), 8.0);
         vec3 moonRad = uMoonColor * uMoonIntensity;
         vec3 glintTint = mix(vec3(0.45, 0.62, 1.05), vec3(1.0, 0.88, 0.68), wrapMoon);
         /* v12: ~25% dimmer than v11's (2.5*g + 0.15) / cap 1.2 so snow
            reads as fine glints instead of star-like white dots around the
-           hero in court shots. Gate (smoothstep .996,1.0) and the
-           uSnowSparkle material gate are unchanged. */
-        vec3 glint = uSnowSparkle * gate * moonVis * moonRad * (1.9 * g + 0.11) * glintTint;
+           hero in court shots. */
+        vec3 glint = uSnowSparkle * gate * moonVisDot * moonRad * (1.9 * g + 0.11) * glintTint;
         col += min(glint, vec3(0.95));
+      }
+      /* v15: fire-lit snow glints (point slot 0), respecting the fire
+         shadow map so the radial shadow fan also reads on snow. */
+      if(uPointIntensity[0] > 0.0){
+        vec3 Lf = uPointPos[0] - vWorldPos;
+        float df = length(Lf);
+        float rngF = max(uPointRange[0], 0.001);
+        if(df > 1e-4 && df < rngF){
+          vec3 Lfn = Lf / df;
+          float wf = 1.0 - df/rngF; wf *= wf;
+          float attf = uPointIntensity[0] * wf / (1.0 + df*df*(3.0/(rngF*rngF)));
+          float visf = fireVisibility(vWorldPos, N);
+          float gf = pow(max(dot(reflect(-V, nSpark), Lfn), 0.0), 8.0);
+          vec3 fireGlint = uSnowSparkle * gate * max(dot(N, Lfn), 0.0) * visf
+                         * uPointColor[0] * attf * (1.9 * gf + 0.11)
+                         * vec3(1.0, 0.86, 0.66);
+          col += min(fireGlint, vec3(0.95));
+        }
       }
     }
   }
@@ -447,6 +585,7 @@ uniform float uTime;
 uniform float uVignette;
 uniform float uGrain;
 uniform float uBloom;
+uniform float uStipple;
 in vec2 vUv;
 out vec4 fragColor;
 float hash12(vec2 p){
@@ -494,18 +633,19 @@ void main(){
     col = col + uBloom*blur;
   }
   /* Painterly grade (display-referred, after bloom, before vignette/grain):
-     1) Softened shadow-floor toe (.74 vs .50) + gentle S-curve + neutral
-        shadow pedestal so p10 lands ~14-17 and %<12 ~3-6 without crushing
-        the dark arch silhouettes; released above lum .34 so fire/lamp
+     1) Softened shadow-floor toe (.77 vs .74) + gentle S-curve + neutral
+        shadow pedestal keeps p10 ~14-15 and %<12 ~5 without crushing the
+        dark arch silhouettes; released above lum .34 so fire/lamp
         highlights are protected. 2) Blue-cast neutralization at 60% of v12
         weight on low-lum blue snow via unchanged B/G guard: teal ice
         (b/g<=1.18) stays cyan, dark navy sky keeps its hue. 3) Split-tone:
-        warm amber highlights at .25 (was .55; no added warmth), deep navy
-        shadows at .45 (was .65). 4) Gentle shoulder over lum .82 (no hard
-        clipping). */
+        warm amber highlights at .25, deep navy shadows at .45, plus a
+        strictly gated warm highlight boost (r>b*.95, lum>.45) that pushes
+        headlamp/fire R/B warmer without touching dark snow or cyan ice.
+        4) Gentle shoulder over lum .82 (no hard clipping). */
   float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
   float toe = smoothstep(0.0, 0.34, lum);
-  float shadowMul = mix(0.74, 1.0, toe);
+  float shadowMul = mix(0.77, 1.0, toe);
   float sCurve = mix(lum, lum*lum*(3.0-2.0*lum), 0.10);
   col *= shadowMul * (sCurve / max(lum, 1e-4));
   float lum1 = dot(col, vec3(0.2126, 0.7152, 0.0722));
@@ -518,6 +658,13 @@ void main(){
   lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
   col *= mix(vec3(1.0), vec3(1.06, 0.99, 0.92),
              smoothstep(0.35, 0.85, lum)*0.25);
+  /* Targeted warm highlight boost: bright warm-ish pixels only (lum>.45
+     and r>0.95*b) gain R/B so the headlamp beam and fire core read warm
+     white; dark blue snow (lum<.35) and strict-cyan ice (r/b<.6) get 0. */
+  float warmHi = smoothstep(0.45, 0.85, lum)
+               * smoothstep(0.95, 1.05, col.r / max(col.b, 1e-3));
+  col.r *= 1.0 + 0.06*warmHi;
+  col.b *= 1.0 - 0.06*warmHi;
   col = mix(col, col*vec3(0.96, 0.96, 1.02) + vec3(0.0, 0.0, 0.004),
             (1.0 - smoothstep(0.10, 0.45, lum))*0.45);
   col *= 1.0 - 0.10 * smoothstep(0.82, 1.0,
@@ -529,6 +676,28 @@ void main(){
   float vg = smoothstep(0.45, 0.95, length(q)*1.42);
   col *= 1.0 - uVignette*vg;
   float frame = floor(uTime*24.0);
+  /* v15 optional halftone/stipple grain (24fps via hash12): positive-only
+     specks in dark blue sky (cannot raise %<12), zero-mean dither in
+     midtones; cyan ice and bright warm cores excluded by guards. */
+  if(uStipple > 0.0){
+    float lumS = dot(col, vec3(0.2126, 0.7152, 0.0722));
+    float blueSky = smoothstep(1.05, 1.35, col.b/max(col.g, 1e-3))
+                  * (1.0 - smoothstep(0.07, 0.20, lumS));
+    float midBand = smoothstep(0.10, 0.28, lumS)
+                  * (1.0 - smoothstep(0.50, 0.80, lumS));
+    float cyanGuard = 1.0 - 0.85
+                      * smoothstep(0.95, 1.25, col.b/max(col.r, 1e-3))
+                      * smoothstep(1.20, 1.40, col.g/max(col.r, 1e-3));
+    vec2 sPx = floor(vUv*uRes*0.5); /* 2x2 px stipple cells */
+    float hS = hash12(sPx + vec2(frame*3.71, frame*11.3));
+    float darkSpeck = step(0.62, hS) * ((hS - 0.62)/0.38)
+                    * uStipple * blueSky * cyanGuard;
+    /* hash12 mean ~0.374 on this coordinate range (bias of the sin-free
+       hash), so subtract its measured mean to keep midtone dither zero-mean. */
+    float midDither = (hash12(sPx + vec2(frame*13.7, frame*5.3)) - 0.374)
+                    * (uStipple*1.5) * midBand * cyanGuard;
+    col += vec3(darkSpeck + midDither);
+  }
   vec2 px = floor(vUv*uRes);
   col.r += (grainChannel(px, frame, 0.0)-0.5)*uGrain;
   col.g += (grainChannel(px, frame, 1.0)-0.5)*uGrain;
@@ -685,6 +854,8 @@ struct SolidLocs {
   GLint pointCount=-1, pointPos=-1, pointColor=-1, pointIntensity=-1, pointRange=-1;
   GLint spotCount=-1, spotPos=-1, spotDir=-1, spotColor=-1, spotParam=-1;
   GLint shadowVP=-1, shadowEnabled=-1, shadowTexel=-1;
+  GLint fireShadowVP=-1, fireShadowEnabled=-1, fireShadowTexel=-1;
+  GLint parallaxScale=-1;
   GLint snowMask=-1, maskOrigin=-1, maskCoverage=-1, maskOn=-1, useSnowMask=-1, iceSheen=-1;
 };
 struct DepthLocs {
@@ -699,7 +870,7 @@ struct SpriteLocs {
   GLint center=-1, size=-1, roll=-1, tint=-1, opacity=-1, fogDensity=-1, exposure=-1;
 };
 struct PostLocs {
-  GLint scene=-1, res=-1, time=-1, vignette=-1, grain=-1, bloom=-1;
+  GLint scene=-1, res=-1, time=-1, vignette=-1, grain=-1, bloom=-1, stipple=-1;
 };
 SolidLocs gSolidLocs;
 FlatLocs gFlatLocs;
@@ -868,6 +1039,37 @@ bool makeShadowTarget(unsigned& texOut, unsigned& fboOut, int size){
 void destroyShadowTarget(unsigned& tex, unsigned& fbo){
   if(tex){ glDeleteTextures(1, &tex); tex = 0; }
   if(fbo){ glDeleteFramebuffers(1, &fbo); fbo = 0; }
+}
+
+/* Shared depth-only pass setup (moon and fire shadow targets). Suspends
+   caller's FBO + viewport, clears depth, and binds progDepth with the
+   pass's VP. Culling disabled so winding can never invert the shadow mask. */
+void setupDepthTarget(unsigned fbo, int size, const Mat4& vp, unsigned progDepth,
+                      const DepthLocs& locs, int savedViewport[4], int& savedFramebuffer){
+  glGetIntegerv(GL_VIEWPORT, savedViewport);
+  glGetIntegerv(GL_FRAMEBUFFER_BINDING, &savedFramebuffer);
+  glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+  glViewport(0, 0, size, size);
+  glEnable(GL_DEPTH_TEST);
+  glDepthFunc(GL_LESS);
+  glDepthMask(GL_TRUE);
+  glDisable(GL_BLEND);
+  glDisable(GL_CULL_FACE);
+  glClearDepthf(1.0f);
+  glClear(GL_DEPTH_BUFFER_BIT);
+  glUseProgram(progDepth);
+  if(locs.shadowVP >= 0) glUniformMatrix4fv(locs.shadowVP, 1, GL_FALSE, vp.m);
+}
+
+void restoreDepthTarget(const int savedViewport[4], int savedFramebuffer){
+  glUseProgram(0);
+  glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)savedFramebuffer);
+  glViewport(savedViewport[0], savedViewport[1], savedViewport[2], savedViewport[3]);
+  glDepthMask(GL_TRUE);
+  glEnable(GL_CULL_FACE);
+  glCullFace(GL_BACK);
+  glFrontFace(GL_CCW);
+  glDisable(GL_BLEND);
 }
 
 float srgbEncodef(float c){
@@ -1088,6 +1290,10 @@ bool Renderer::init(std::string* err){
   S.shadowVP = uloc(progSolid, "uShadowVP");
   S.shadowEnabled = uloc(progSolid, "uShadowEnabled");
   S.shadowTexel = uloc(progSolid, "uShadowTexel");
+  S.fireShadowVP = uloc(progSolid, "uFireShadowVP");
+  S.fireShadowEnabled = uloc(progSolid, "uFireShadowEnabled");
+  S.fireShadowTexel = uloc(progSolid, "uFireShadowTexel");
+  S.parallaxScale = uloc(progSolid, "uParallaxScale");
   S.snowMask = uloc(progSolid, "uSnowMask");
   S.maskOrigin = uloc(progSolid, "uMaskOrigin");
   S.maskCoverage = uloc(progSolid, "uMaskCoverage");
@@ -1129,12 +1335,22 @@ bool Renderer::init(std::string* err){
   glUniform1i(uloc(progSolid, "uRoughMap"), 2);
   glUniform1i(uloc(progSolid, "uShadowMap"), 3);
   glUniform1i(uloc(progSolid, "uSnowMask"), 4);
-  /* Shadow target: prefer 2048, fall back to 1024, else shadows off
+  glUniform1i(uloc(progSolid, "uHeightMap"), 5);
+  glUniform1i(uloc(progSolid, "uFireShadowMap"), 6);
+  /* Moon shadow target: prefer 2048, fall back to 1024, else shadows off
      (uShadowEnabled=0 -> fully lit). Never fatal. */
   shadowReady = false;
   if(progDepth){
     if(makeShadowTarget(shadowTex, shadowFBO, 2048)){ shadowSize = 2048; shadowReady = true; }
     else if(makeShadowTarget(shadowTex, shadowFBO, 1024)){ shadowSize = 1024; shadowReady = true; }
+  }
+  /* Fire shadow target: 1024, fallback 512; incomplete FBO simply leaves
+     fire shadows off (uFireShadowEnabled=0). Never fatal. */
+  fireShadowReady = false;
+  fireShadowCaptured = false;
+  if(progDepth){
+    if(makeShadowTarget(fireShadowTex, fireShadowFBO, 1024)){ fireShadowSize = 1024; fireShadowReady = true; }
+    else if(makeShadowTarget(fireShadowTex, fireShadowFBO, 512)){ fireShadowSize = 512; fireShadowReady = true; }
   }
   glUseProgram(progSprite);
   glUniform1i(uloc(progSprite, "uTex"), 0);
@@ -1146,6 +1362,7 @@ bool Renderer::init(std::string* err){
     P.vignette = uloc(progPost, "uVignette");
     P.grain = uloc(progPost, "uGrain");
     P.bloom = uloc(progPost, "uBloom");
+    P.stipple = uloc(progPost, "uStipple");
     glUseProgram(progPost);
     glUniform1i(P.scene, 0);
     glGenVertexArrays(1, &postVao);
@@ -1170,6 +1387,13 @@ void Renderer::shutdown(){
   shadowSize = 0;
   shadowReady = false;
   shadowActive = false;
+  destroyShadowTarget(fireShadowTex, fireShadowFBO);
+  fireShadowSize = 0;
+  fireShadowReady = false;
+  fireShadowCaptured = false;
+  fireShadowActive = false;
+  cachedFireIntensity = 0.f;
+  heightTex = 0;
   maskTex = 0;
   maskOriginX = maskOriginZ = 0.f;
   maskCoverage = 14.f;
@@ -1191,6 +1415,10 @@ void Renderer::setSnowMask(unsigned tex, float originX, float originZ, float cov
   maskOriginZ = originZ;
   maskCoverage = coverage;
   maskValid = (tex != 0 && coverage > 0.f);
+}
+
+void Renderer::setHeightMap(unsigned tex){
+  heightTex = tex;
 }
 
 void Renderer::setViewport(int w, int h){
@@ -1227,6 +1455,7 @@ void Renderer::beginFrame(const Mat4& viewProj, const Lights& lights){
   int pc = lights.pointCount;
   if(pc < 0) pc = 0;
   if(pc > 4) pc = 4;
+  cachedFireIntensity = (pc > 0) ? lights.points[0].intensity : 0.f;
   float ptPos[12] = {0};
   float ptCol[12] = {0};
   float ptInt[4] = {0,0,0,0};
@@ -1277,6 +1506,12 @@ void Renderer::beginFrame(const Mat4& viewProj, const Lights& lights){
     glUniformMatrix4fv(S.shadowVP, 1, GL_FALSE, shadowVP.m);
     glUniform1f(S.shadowEnabled, shadowReady ? 1.f : 0.f);
     glUniform1f(S.shadowTexel, shadowSize > 0 ? 1.f/(float)shadowSize : 0.f);
+    /* Fire shadows strictly gated on point slot 0 intensity > 0 (ridge mode
+       has fire intensity 0 -> zero fire shadow contribution). */
+    glUniformMatrix4fv(S.fireShadowVP, 1, GL_FALSE, fireShadowVP.m);
+    glUniform1f(S.fireShadowEnabled,
+                (fireShadowReady && fireShadowCaptured && cachedFireIntensity > 0.f) ? 1.f : 0.f);
+    glUniform1f(S.fireShadowTexel, fireShadowSize > 0 ? 1.f/(float)fireShadowSize : 0.f);
     glUniform1i(S.pointCount, pc);
     glUniform3fv(S.pointPos, 4, ptPos);
     glUniform3fv(S.pointColor, 4, ptCol);
@@ -1334,6 +1569,10 @@ void Renderer::drawSolid(const GpuMesh& gm, const Mat4& model, const Material& m
   glUniform1f(S.maskOn, maskValid ? 1.f : 0.f);
   glUniform2f(S.maskOrigin, maskOriginX, maskOriginZ);
   glUniform1f(S.maskCoverage, maskCoverage);
+  /* Height parallax: per-material map overrides the shared default; scale
+     is forced to 0 unless a usable height texture exists (default 0.0). */
+  unsigned hTex = (mat.hasHeight && mat.height) ? (unsigned)mat.height : heightTex;
+  glUniform1f(S.parallaxScale, (mat.parallaxScale > 0.f && hTex) ? mat.parallaxScale : 0.f);
 
   glActiveTexture(GL_TEXTURE0);
   glBindTexture(GL_TEXTURE_2D, (mat.hasMap && mat.map) ? mat.map : gWhiteTex);
@@ -1345,6 +1584,10 @@ void Renderer::drawSolid(const GpuMesh& gm, const Mat4& model, const Material& m
   glBindTexture(GL_TEXTURE_2D, shadowReady ? shadowTex : gWhiteTex);
   glActiveTexture(GL_TEXTURE4);
   glBindTexture(GL_TEXTURE_2D, (maskValid && maskTex) ? (GLuint)maskTex : gBlackTex);
+  glActiveTexture(GL_TEXTURE5);
+  glBindTexture(GL_TEXTURE_2D, hTex ? (GLuint)hTex : gWhiteTex);
+  glActiveTexture(GL_TEXTURE6);
+  glBindTexture(GL_TEXTURE_2D, fireShadowReady ? fireShadowTex : gWhiteTex);
   glActiveTexture(GL_TEXTURE0);
 
   if(mat.additive){
@@ -1374,25 +1617,8 @@ void Renderer::drawSolid(const GpuMesh& gm, const Mat4& model, const Material& m
 bool Renderer::beginShadowPass(const Mat4& shadowVP_){
   if(!shadowReady || !progDepth || !shadowFBO) return false;
   shadowVP = shadowVP_;
-  glGetIntegerv(GL_VIEWPORT, savedViewport);
-  glGetIntegerv(GL_FRAMEBUFFER_BINDING, &savedFramebuffer);
-  glBindFramebuffer(GL_FRAMEBUFFER, shadowFBO);
-  glViewport(0, 0, shadowSize, shadowSize);
-  glEnable(GL_DEPTH_TEST);
-  glDepthFunc(GL_LESS);
-  glDepthMask(GL_TRUE);
-  glDisable(GL_BLEND);
-  /* Winding (see kDepthVS note): the pipeline's right-handed
-     glFrontFace(GL_CCW) convention applies; culling is disabled
-     entirely, so the depth render is correct regardless of screen
-     winding and doubles as a back-face depth render (good for
-     shadow acne). */
-  glDisable(GL_CULL_FACE);
-  glClearDepthf(1.0f);
-  glClear(GL_DEPTH_BUFFER_BIT);
-  glUseProgram(progDepth);
-  if(gDepthLocs.shadowVP >= 0)
-    glUniformMatrix4fv(gDepthLocs.shadowVP, 1, GL_FALSE, shadowVP.m);
+  setupDepthTarget(shadowFBO, shadowSize, shadowVP, progDepth,
+                   gDepthLocs, savedViewport, savedFramebuffer);
   shadowActive = true;
   return true;
 }
@@ -1400,18 +1626,55 @@ bool Renderer::beginShadowPass(const Mat4& shadowVP_){
 void Renderer::endShadowPass(){
   if(!shadowActive) return;
   shadowActive = false;
-  glUseProgram(0);
-  glBindFramebuffer(GL_FRAMEBUFFER, savedFramebuffer);
-  glViewport(savedViewport[0], savedViewport[1], savedViewport[2], savedViewport[3]);
-  glDepthMask(GL_TRUE);
-  glEnable(GL_CULL_FACE);
-  glCullFace(GL_BACK);
-  glFrontFace(GL_CCW);
-  glDisable(GL_BLEND);
+  restoreDepthTarget(savedViewport, savedFramebuffer);
+  /* If a fire pass was nested inside, put depth state back on its FBO/VP. */
+  if(fireShadowActive && fireShadowFBO){
+    glBindFramebuffer(GL_FRAMEBUFFER, fireShadowFBO);
+    glViewport(0, 0, fireShadowSize, fireShadowSize);
+    glUseProgram(progDepth);
+    if(gDepthLocs.shadowVP >= 0)
+      glUniformMatrix4fv(gDepthLocs.shadowVP, 1, GL_FALSE, fireShadowVP.m);
+    glDisable(GL_CULL_FACE);
+  }
+}
+
+bool Renderer::beginFireShadowPass(const Mat4& fireVP){
+  if(!fireShadowReady || !progDepth || !fireShadowFBO) return false;
+  fireShadowVP = fireVP;
+  fireShadowCaptured = true;
+  /* Upload fire uniforms here too so beginFrame order does not matter. */
+  if(progSolid){
+    const SolidLocs& S = gSolidLocs;
+    glUseProgram(progSolid);
+    glUniformMatrix4fv(S.fireShadowVP, 1, GL_FALSE, fireShadowVP.m);
+    glUniform1f(S.fireShadowEnabled,
+                (cachedFireIntensity > 0.f) ? 1.f : 0.f);
+    glUniform1f(S.fireShadowTexel,
+                fireShadowSize > 0 ? 1.f/(float)fireShadowSize : 0.f);
+  }
+  setupDepthTarget(fireShadowFBO, fireShadowSize, fireShadowVP, progDepth,
+                   gDepthLocs, fireSavedViewport, fireSavedFramebuffer);
+  fireShadowActive = true;
+  return true;
+}
+
+void Renderer::endFireShadowPass(){
+  if(!fireShadowActive) return;
+  fireShadowActive = false;
+  restoreDepthTarget(fireSavedViewport, fireSavedFramebuffer);
+  /* If moon pass was still active (nested case), restore its FBO/VP. */
+  if(shadowActive && shadowFBO){
+    glBindFramebuffer(GL_FRAMEBUFFER, shadowFBO);
+    glViewport(0, 0, shadowSize, shadowSize);
+    glUseProgram(progDepth);
+    if(gDepthLocs.shadowVP >= 0)
+      glUniformMatrix4fv(gDepthLocs.shadowVP, 1, GL_FALSE, shadowVP.m);
+    glDisable(GL_CULL_FACE);
+  }
 }
 
 void Renderer::drawDepth(const GpuMesh& gm, const Mat4& model){
-  if(!shadowActive || !progDepth || !gm.valid()) return;
+  if(!(shadowActive || fireShadowActive) || !progDepth || !gm.valid()) return;
   glUseProgram(progDepth);
   if(gDepthLocs.model >= 0)
     glUniformMatrix4fv(gDepthLocs.model, 1, GL_FALSE, model.m);
@@ -1451,8 +1714,8 @@ void Renderer::drawFlat(const GpuMesh& gm, const Mat4& model, const Vec3& color)
   drawMesh(gm);
 }
 
-void Renderer::drawPost(float time, float vignette, float grain, float bloom){
-  if(shadowActive) return; /* never copy the depth-only shadow FBO */
+void Renderer::drawPost(float time, float vignette, float grain, float bloom, float stipple){
+  if(shadowActive || fireShadowActive) return; /* never copy a depth-only shadow FBO */
   if(!progPost || !postVao) return;
   int W = vpW, H = vpH;
   if(W <= 0 || H <= 0) return;
@@ -1493,6 +1756,7 @@ void Renderer::drawPost(float time, float vignette, float grain, float bloom){
   glUniform1f(P.vignette, vignette);
   glUniform1f(P.grain, grain);
   glUniform1f(P.bloom, bloom);
+  glUniform1f(P.stipple, stipple);
   glBindVertexArray(postVao);
   glDrawArrays(GL_TRIANGLES, 0, 3);
   glBindVertexArray(0);

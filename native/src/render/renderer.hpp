@@ -22,12 +22,19 @@ struct Material {
   float snowSparkle = 0.f;   /* view-dependent snow glints: 0=off, ~1=full */
   bool useSnowMask = false;  /* sample world snow mask (prints/scrapes) into albedo */
   float iceSheen = 0.f;      /* teal grazing sheen on unlit ice wall/strip/slabs: 0=off, >0.5=on */
+  /* v15 cheap height-derived depth (stone/ground only): optional per-material
+     height texture + UV parallax scale. Default 0 -> existing draws unchanged.
+     R channel = height (bright = proud brick, dark = recessed mortar). */
+  bool hasHeight = false;
+  unsigned height = 0;
+  float parallaxScale = 0.f;
 };
 
 /* Light rig — values are the locked lookdev constants, mirrored from the
-   Three.js scene (docs/LOOKDEV.md). One directional (moon), hemispheric
-   sky/ground ambient, up to 4 point lights (fire = slot 0, animated),
-   up to 2 spotlights (headlamp cones, unshadowed in v1). */
+   Three.js scene (docs/LOOKDEV.md). One directional (moon, PCF shadow map),
+   hemispheric sky/ground ambient, up to 4 point lights (fire = slot 0,
+   animated, single wide-angle perspective shadow map in v15), up to 2
+   spotlights (headlamp cones, unshadowed). */
 struct Lights {
   Vec3 moonDir{0.42f, 0.72f, 0.28f};      /* normalized, pointing FROM scene TO moon */
   Vec3 moonColor{0.32f, 0.42f, 0.58f};    /* linear */
@@ -90,6 +97,21 @@ struct Renderer {
   unsigned shadowFBO = 0;
   int shadowSize = 0;       /* 0 = unavailable (fallback / FBO incomplete) */
   bool shadowReady = false;
+  /* Fire point-shadow state (v15): second depth target for point slot 0,
+     single wide-angle perspective VP (no cube faces). */
+  unsigned fireShadowTex = 0;
+  unsigned fireShadowFBO = 0;
+  int fireShadowSize = 0;       /* 1024, 512 fallback, 0 = unavailable */
+  bool fireShadowReady = false;
+  bool fireShadowCaptured = false; /* true once a beginFireShadowPass succeeded */
+  Mat4 fireShadowVP = Mat4::identity();
+  int fireSavedViewport[4] = {0,0,0,0};
+  int fireSavedFramebuffer = 0;
+  bool fireShadowActive = false;
+  float cachedFireIntensity = 0.f; /* last beginFrame point[0].intensity */
+  /* Optional shared height texture (unit 5) for materials with
+     parallaxScale>0 but no per-material height map; owned by World. */
+  unsigned heightTex = 0;
   /* Post pass state: viewport px tracked via setViewport, lazily-sized
      RGBA8 copy target + empty VAO for the gl_VertexID triangle. */
   int vpW = 0, vpH = 0;
@@ -119,11 +141,22 @@ struct Renderer {
      coverage centre in world XZ, coverage = square size in metres).
      Called by World each frame before drawing; no GL calls here. */
   void setSnowMask(unsigned tex, float originX, float originZ, float coverage);
+  /* Publish a default height texture (unit 5) for parallax materials that
+     do not set Material.height. No GL calls; 0 disables the default. */
+  void setHeightMap(unsigned tex);
   void clear(const Vec3& color, float exposure = 1.25f) const;
   void beginFrame(const Mat4& viewProj, const Lights& lights);
   /* --- PCF shadow pass (moon directional light) --- */
   bool beginShadowPass(const Mat4& shadowVP_);
   void endShadowPass();
+  /* --- Fire point-shadow pass (point slot 0, single 2D perspective map) ---
+     Call once per frame when lights.points[0].intensity > 0 (courtyard only),
+     before beginFrame (order-independent: uniforms upload on both paths).
+     Reuses beginShadowPass machinery with a second 1024/512 depth target;
+     drawDepth renders into whichever shadow pass is active. Non-fatal if the
+     FBO is incomplete (fire shadows simply stay off). */
+  bool beginFireShadowPass(const Mat4& fireVP);
+  void endFireShadowPass();
   void drawDepth(const GpuMesh& gm, const Mat4& model);
   void drawSolid(const GpuMesh& gm, const Mat4& model, const Material& mat);
   void drawFlat(const GpuMesh& gm, const Mat4& model, const Vec3& color);
@@ -140,9 +173,10 @@ struct Renderer {
      (world already does). bloom is display-referred (post-tonemap)
      cheap bloom: weighted 17-tap bright-pass blur (soft outer halo)
      added with weight bloom (0 = off). Grade: softened shadow-floor toe
-     + neutral shadow pedestal + blue-cast neutralization + warm highlights
-     / navy shadows. */
-  void drawPost(float time, float vignette = 0.30f, float grain = 0.045f, float bloom = 0.30f);
+     + neutral shadow pedestal + blue-cast neutralization + split-tone warm
+     highlights (with strictly gated warm highlight boost) / navy shadows. */
+  void drawPost(float time, float vignette = 0.30f, float grain = 0.045f,
+                float bloom = 0.30f, float stipple = 0.020f);
   /* Billboarded sprite: center + sizeXZ world units, yaw-locked to camera. */
   void drawSprite(const GpuMesh& quad, const Vec3& center, float sizeX, float sizeY,
                   const Vec3& tint, float opacity, unsigned tex);
