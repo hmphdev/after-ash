@@ -144,13 +144,17 @@ bool World::init(int w, int h, uint64_t seed_, std::string* err, bool ridge) {
   auto clothMat = [&](Vec3 tint, float rough){
     Material m; m.albedoTint=tint; m.roughness=rough; m.normal=clothNid; m.hasNormal=true; m.normalScale=.45f; return m;
   };
-  /* v16: hero coat ~2x darker so the close fire range 5.2 / base 7.2 reads
-     dark charcoal instead of tan; companion coat darkened slightly to match.
-     Skin darkened so the face does not blow warm; mat 20 scarf stays vivid red. */
-  materials.push_back(clothMat(L(0.10f,0.11f,0.14f), .88f)); /* 9 hero coat */
-  materials.push_back(clothMat(L(0.40f,0.31f,0.16f), .9f));   /* 10 comp coat (muted ochre) */
-  materials.push_back(clothMat(L(0.16f,0.18f,0.22f), .9f));   /* 11 dark cloth */
-  { Material m; m.albedoTint=L(0.58f,0.43f,0.32f); m.roughness=.68f; materials.push_back(m); } /* 12 skin */
+  /* v19: hero coat darkened again (v16 L(.10,.11,.14) -> L(.055,.065,.085))
+     so the close fire range 5.2 / base 7.2 reads charcoal rather than tan.
+     mat 11 is the dominant coat body/trim in buildFigure(9,11,...): darken it
+     in the courtyard too (L(.16,.18,.22) -> L(.08,.09,.11)) while leaving the
+     ridge scene's mat 11 byte-identical to v18. Skin cooled/desaturated
+     (L(.58,.43,.32) -> L(.52,.44,.40)); mat 20 scarf stays vivid red and
+     mat 13 hair stays near-black. */
+  materials.push_back(clothMat(L(0.055f,0.065f,0.085f), .88f)); /* 9 hero coat */
+  materials.push_back(clothMat(L(0.40f,0.31f,0.16f), .9f));     /* 10 comp coat (muted ochre) */
+  materials.push_back(clothMat(ridgeMode ? L(0.16f,0.18f,0.22f) : L(0.08f,0.09f,0.11f), .9f)); /* 11 dark cloth */
+  { Material m; m.albedoTint=L(0.52f,0.44f,0.40f); m.roughness=.68f; materials.push_back(m); } /* 12 skin */
   materials.push_back(clothMat(L(0.10f,0.08f,0.06f), .95f));  /* 13 hair */
   materials.push_back(clothMat(L(0.29f,0.20f,0.13f), .72f));  /* 14 leather */
   materials.push_back(clothMat(L(0.28f,0.23f,0.16f), .92f));  /* 15 pack hero */
@@ -293,7 +297,7 @@ bool World::init(int w, int h, uint64_t seed_, std::string* err, bool ridge) {
   lights.moonColor = {0.46f, 0.52f, 0.61f};
   lights.skyAmbient = {0.027f, 0.034f, 0.046f};
   lights.groundAmbient = {0.0075f, 0.009f, 0.012f};
-  lights.fogColor = {0.0075f, 0.0105f, 0.016f};
+  lights.fogColor = {0.0075f, 0.0105f, 0.016f}; /* ridge default; courtyard overridden in stepAndDraw */
   /* Fire slot 0: v14 range 6.8 -> 5.2 (and base intensity 6.5 -> 7.2 in
      stepAndDraw) so the amber pool concentrates around the brazier while
      outer ground fades back to blue-slate; flame tint untouched. */
@@ -829,7 +833,12 @@ void World::stepAndDraw(float dt){
   if(!ridgeMode){
     lights.points[1].intensity = std::max(.6f, 1.2f + flick*0.3f - g*0.3f + warm*0.4f);
   }
-  lights.fogDensity = .045f + g*.032f; /* v13 (was .040 + g*.032) */
+  /* v19 misty blue-grey depth through the courtyard arches (p1/p11): lift
+     fogColor ~1.9x and density .045 -> .058 for the courtyard only; the ridge
+     keeps its v13 dark abyss (.045 + g*.032, fogColor {0.0075,.0105,.016}). */
+  lights.fogDensity = (ridgeMode ? .045f : .058f) + g*.032f;
+  lights.fogColor = ridgeMode ? Vec3{0.0075f, 0.0105f, 0.016f}
+                              : Vec3{0.014f, 0.0205f, 0.030f};
   lights.exposure = 1.38f - std::min(.14f, g*.07f);
 
   /* headlamp spots (hero slot 0, companion slot 1) — set BEFORE
@@ -841,7 +850,7 @@ void World::stepAndDraw(float dt){
      {1,.72,.42}/{1,.68,.38} (cone tints {1,.72,.38}/{1,.68,.34} kept), so
      the burst stays broad warm-white without clipping (p99 ~215-225,
      %>250 <0.2%, largest CC <200px, L>170 R/B >=1.05). */
-  lights.pointCount = (ridgeMode && lampOn) ? 4 : (ridgeMode ? 1 : 2);
+  lights.pointCount = (ridgeMode && lampOn) ? 4 : (ridgeMode ? 1 : 3);
   if(lampOn){
     Vec3 facing{-std::sin(heroYaw),0,-std::cos(heroYaw)};
     lights.spots[0].pos = heroPos + facing*.18f + Vec3{0,1.58f,0};
@@ -865,6 +874,16 @@ void World::stepAndDraw(float dt){
       lights.points[3].range = 3.5f;
     }
   } else lights.spotCount=0;
+  /* v19 courtyard-only subtle cool moonlight rim/fill (point slot 2, unused
+     by fire/headlamp): placed on the heroine's moon-facing shaded side so the
+     dark charcoal coat and pale skin pick up slate-blue instead of pure fire
+     orange. Fire slot 0 range/intensity and moon directional light untouched. */
+  if(!ridgeMode){
+    lights.points[2].pos = heroPos + Vec3{0.85f, 1.40f, 0.55f};
+    lights.points[2].color = {0.45f, 0.65f, 1.0f};
+    lights.points[2].intensity = 0.8f;
+    lights.points[2].range = 2.5f;
+  }
 
   /* Snow mask upkeep, before any main-pass draws this frame: recenter on
      the hero once he drifts >3.5m from the mask origin (whole-texel shift,
