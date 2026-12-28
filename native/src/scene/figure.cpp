@@ -51,6 +51,10 @@
  * tapered locks and stronger wind locks plus a slimmer V jaw and enlarged
  * high-contrast eyes/brows/lashes/lower neck scarf keep the face readable
  * at 3-4px/eye.
+ * v24 768x432 face-readability pass: ~20% larger mat25 sclera + catchlights
+ * and mat26 irises/lashes/brows with higher dark-vs-white contrast, plus a
+ * slimmer cranium and a forward-projecting tapered cone jaw/cheek plane that
+ * turns the lower face into a pale V-oval instead of a square block.
  * Sole 0.0000, height 1.70-1.74, zero hair-vs-eye occlusion, dark torso
  * >=65%, scarf aspect/dy, contrapposto rest pose and determinism preserved.
  */
@@ -354,96 +358,98 @@ Figure buildFigure(int coatMat, int darkMat, int skinMat, int hairMat, int leath
       darkMat, torsoPiv);
 
   /* ---- HEAD & FACE (head-local, headPiv y=1.50, face front -Z) ----
-   * Cranium ellipsoid r=.115 scaled (.86,1.07,.95): rx=.0989, ry=.12305,
-   * rz=.10925, centre y=.101 -> top figure y 1.7241. Narrower oval cranium
-   * and sharper V jaw avoid the square pale face block at 768x432. At eye
-   * height local y=.1145, x=+/-.0365 the face front is z ~ -.100, so all
-   * eye features sit at z <= -.106 (proud of the face by 6..16mm). */
+   * Cranium ellipsoid r=.115 scaled (.73,1.02,.95): rx=.0840, ry=.1173,
+   * rz=.10925, centre y=.101 -> top figure y 1.7241. v24 adds a forward-
+   * projecting tapered cone jaw/cheek plane below the eye line so the pale
+   * lower face reads as a narrow V-oval at 768x432 instead of a square block.
+   * At eye height local y=.1145, x=+/-.0365 the face front is z ~ -.100, so
+   * all eye features sit at z <= -.106 (proud of the face by 6..16mm). */
   add("head", merged({
       /* neck + stand collar (the collar ring itself is coatMat below) */
       P(makeCylinder(.042f, .052f, .16f, 10), {0.f, -.03f, 0.f}),
-      /* cranium */
-      PES(makeSphere(.115f, 16, 12), {0.f, .101f, 0.f}, kZero, {.82f, 1.02f, .95f}),
-      /* tapered V jaw / chin mass (slim oval, never a square block) */
-      PES(makeCylinder(.068f, .021f, .115f, 12), {0.f, .012f, -.014f}, kZero, {1.00f, 1.f, .92f}),
-      PES(makeSphere(.028f, 10, 8), {0.f, -.028f, -.034f}, kZero, {1.00f, .78f, 1.15f}),
-      /* subtle cheekbone planes */
-      PES(makeSphere(.027f, 10, 8), {-.048f, .060f, -.056f}, kZero, {1.05f, .70f, .50f}),
-      PES(makeSphere(.027f, 10, 8), {.048f, .060f, -.056f}, kZero, {1.05f, .70f, .50f}),
+      /* slimmer cranium */
+      PES(makeSphere(.115f, 16, 12), {0.f, .101f, 0.f}, kZero, {.73f, 1.02f, .95f}),
+      /* tapered V jaw / cheek plane (proud of the cranium below y=.085,
+         narrowing to a pointed chin at y=-.035; top stays below eyes) */
+      PES(makeCone(.054f, .120f, 12), {0.f, .025f, -.078f}, {0.f, 0.f, kPi}, {1.00f, 1.f, .78f}),
+      PES(makeSphere(.019f, 10, 8), {0.f, -.032f, -.045f}, kZero, {1.00f, .85f, 1.10f}),
+      /* subtle cheekbone planes, narrowed for a V-oval read */
+      PES(makeSphere(.024f, 10, 8), {-.042f, .060f, -.056f}, kZero, {.88f, .66f, .50f}),
+      PES(makeSphere(.024f, 10, 8), {.042f, .060f, -.056f}, kZero, {.88f, .66f, .50f}),
       /* chin highlight facet (slightly up-tilted catchlight plane) */
-      PE(makeBox(.028f, .014f, .008f), {0.f, -.012f, -.074f}, {.32f, 0.f, 0.f}),
+      PE(makeBox(.020f, .012f, .008f), {0.f, -.012f, -.086f}, {.32f, 0.f, 0.f}),
       /* ears at x +/- .098 with slight outward cant */
       PES(makeSphere(.028f, 8, 6), {-.098f, .078f, .008f}, {0.f, -.18f, 0.f}, {.42f, 1.12f, .65f}),
       PES(makeSphere(.028f, 8, 6), {.098f, .078f, .008f}, {0.f, .18f, 0.f}, {.42f, 1.12f, .65f}),
       /* nose bridge + small tip wedge */
       makeRibbon({{0.f, .114f, -.105f, .0065f, .006f, 0},
                   {0.f, .095f, -.109f, .0058f, .007f, 0},
-                  {0.f, .079f, -.116f, .0095f, .009f, 0}}),
-      PES(makeSphere(.012f, 8, 6), {0.f, .076f, -.115f}, kZero, {1.0f, .72f, .90f})}),
+                  {0.f, .079f, -.121f, .0095f, .009f, 0}}),
+      PES(makeSphere(.012f, 8, 6), {0.f, .076f, -.120f}, kZero, {1.0f, .72f, .90f})}),
       skinMat, headPiv);
 
-  /* 9b. Eye whites (mat25): enlarged .036 x .023m sclera on each side,
+  /* 9b. Eye whites (mat25): enlarged .043 x .0275m sclera on each side,
    * seated proud of the face at x +/- .0365, y .1145 (figure 1.6145) so a
-   * clear white field survives downsampling to ~3-4px/eye at 768x432. */
+   * clear white field survives downsampling to ~4-5px/eye at 768x432. */
   add("eyeWhites", merged({
-      PE(makeBox(.036f, .023f, .010f), {-.0365f, .1145f, -.1065f}, {0.f, -.18f, -.06f}),
-      PE(makeBox(.036f, .023f, .010f), {.0365f, .1145f, -.1065f}, {0.f, .18f, .06f})}),
+      PE(makeBox(.043f, .0275f, .011f), {-.0365f, .1145f, -.1065f}, {0.f, -.18f, -.06f}),
+      PE(makeBox(.043f, .0275f, .011f), {.0365f, .1145f, -.1065f}, {0.f, .18f, .06f})}),
       kEyeWhite, headPiv);
 
-  /* 9c. Dark face features (mat26): bold rounded .0092m iris, thick winged
+  /* 9c. Dark face features (mat26): bold rounded .0110m iris, thick winged
    * upper lash + lower lash, strong angled arched brows for a readable
-   * expression at 3-4px/eye, and tiny nostril shadows. */
+   * expression at 4-5px/eye, and tiny nostril shadows. */
   add("faceDark", merged({
       /* rounded irises (dark ellipsoid, proud of the sclera) */
-      PES(makeSphere(.0092f, 8, 6), {-.0370f, .1130f, -.1132f}, kZero, {.95f, 1.00f, .45f}),
-      PES(makeSphere(.0092f, 8, 6), {.0370f, .1130f, -.1132f}, kZero, {.95f, 1.00f, .45f}),
+      PES(makeSphere(.0110f, 8, 6), {-.0370f, .1130f, -.1135f}, kZero, {.95f, 1.00f, .45f}),
+      PES(makeSphere(.0110f, 8, 6), {.0370f, .1130f, -.1135f}, kZero, {.95f, 1.00f, .45f}),
       /* upper lash / lid line: inner -> outer, bold and winged upward */
-      makeRibbon({{-.018f, .1250f, -.1135f, .0024f, .0032f, 1},
-                  {-.036f, .1275f, -.1155f, .0030f, .0036f, 1},
-                  {-.053f, .1295f, -.1095f, .0024f, .0030f, 1},
-                  {-.061f, .1320f, -.1015f, .0008f, .0016f, 1}}),
-      makeRibbon({{.018f, .1250f, -.1135f, .0024f, .0032f, 1},
-                  {.036f, .1275f, -.1155f, .0030f, .0036f, 1},
-                  {.053f, .1295f, -.1095f, .0024f, .0030f, 1},
-                  {.061f, .1320f, -.1015f, .0008f, .0016f, 1}}),
+      makeRibbon({{-.015f, .1275f, -.1140f, .0029f, .0038f, 1},
+                  {-.036f, .1300f, -.1160f, .0036f, .0043f, 1},
+                  {-.056f, .1320f, -.1095f, .0029f, .0036f, 1},
+                  {-.066f, .1345f, -.1015f, .0010f, .0019f, 1}}),
+      makeRibbon({{.015f, .1275f, -.1140f, .0029f, .0038f, 1},
+                  {.036f, .1300f, -.1160f, .0036f, .0043f, 1},
+                  {.056f, .1320f, -.1095f, .0029f, .0036f, 1},
+                  {.066f, .1345f, -.1015f, .0010f, .0019f, 1}}),
       /* lower lash line */
-      makeRibbon({{-.020f, .1025f, -.1095f, .0011f, .0020f, 1},
-                  {-.036f, .1018f, -.1120f, .0014f, .0022f, 1},
-                  {-.051f, .1030f, -.1065f, .0010f, .0018f, 1}}),
-      makeRibbon({{.020f, .1025f, -.1095f, .0011f, .0020f, 1},
-                  {.036f, .1018f, -.1120f, .0014f, .0022f, 1},
-                  {.051f, .1030f, -.1065f, .0010f, .0018f, 1}}),
+      makeRibbon({{-.018f, .1000f, -.1100f, .0013f, .0024f, 1},
+                  {-.036f, .0990f, -.1125f, .0017f, .0026f, 1},
+                  {-.057f, .1005f, -.1065f, .0012f, .0022f, 1}}),
+      makeRibbon({{.018f, .1000f, -.1100f, .0013f, .0024f, 1},
+                  {.036f, .0990f, -.1125f, .0017f, .0026f, 1},
+                  {.057f, .1005f, -.1065f, .0012f, .0022f, 1}}),
       /* bold angled brows (~.020m above the lash line) */
-      makeRibbon({{-.015f, .1405f, -.1025f, .0020f, .0030f, 1},
-                  {-.031f, .1445f, -.1005f, .0032f, .0036f, 1},
-                  {-.047f, .1470f, -.0955f, .0032f, .0036f, 1},
-                  {-.059f, .1460f, -.0895f, .0022f, .0028f, 1},
-                  {-.065f, .1420f, -.0850f, .0008f, .0016f, 1}}),
-      makeRibbon({{.015f, .1405f, -.1025f, .0020f, .0030f, 1},
-                  {.031f, .1445f, -.1005f, .0032f, .0036f, 1},
-                  {.047f, .1470f, -.0955f, .0032f, .0036f, 1},
-                  {.059f, .1460f, -.0895f, .0022f, .0028f, 1},
-                  {.065f, .1420f, -.0850f, .0008f, .0016f, 1}}),
+      makeRibbon({{-.009f, .1425f, -.1030f, .0024f, .0036f, 1},
+                  {-.028f, .1465f, -.1010f, .0038f, .0043f, 1},
+                  {-.049f, .1490f, -.0960f, .0038f, .0043f, 1},
+                  {-.061f, .1480f, -.0900f, .0026f, .0034f, 1},
+                  {-.068f, .1440f, -.0850f, .0010f, .0019f, 1}}),
+      makeRibbon({{.009f, .1425f, -.1030f, .0024f, .0036f, 1},
+                  {.028f, .1465f, -.1010f, .0038f, .0043f, 1},
+                  {.049f, .1490f, -.0960f, .0038f, .0043f, 1},
+                  {.061f, .1480f, -.0900f, .0026f, .0034f, 1},
+                  {.068f, .1440f, -.0850f, .0010f, .0019f, 1}}),
       /* tiny nostril shadows under the nose tip */
-      P(makeBox(.006f, .0035f, .003f), {-.007f, .071f, -.111f}),
-      P(makeBox(.006f, .0035f, .003f), {.007f, .071f, -.111f})}),
+      P(makeBox(.006f, .0035f, .003f), {-.007f, .071f, -.117f}),
+      P(makeBox(.006f, .0035f, .003f), {.007f, .071f, -.117f})}),
       kEyeIris, headPiv);
 
-  /* 9c2. Eye catchlights (mat25): slightly enlarged white glint dot on the
+  /* 9c2. Eye catchlights (mat25): enlarged white glint dot on the
    * upper-inner quadrant of each iris, proud of the iris face. */
   add("eyeCatch", merged({
-      PES(makeSphere(.0036f, 6, 5), {-.0342f, .1165f, -.1160f}, kZero, {1.f, 1.f, .55f}),
-      PES(makeSphere(.0036f, 6, 5), {.0342f, .1165f, -.1160f}, kZero, {1.f, 1.f, .55f})}),
+      PES(makeSphere(.0044f, 6, 5), {-.0342f, .1165f, -.1170f}, kZero, {1.f, 1.f, .55f}),
+      PES(makeSphere(.0044f, 6, 5), {.0342f, .1165f, -.1170f}, kZero, {1.f, 1.f, .55f})}),
       kEyeWhite, headPiv);
 
   /* 9d. Lips (mat27): muted dark rose mouth line + subtle lower lip
-   * shadow, seated proud of the lower-face ellipsoid. */
+   * shadow, seated proud of the tapered V-jaw plane. */
   add("lips", merged({
-      makeRibbon({{-.018f, .050f, -.095f, .0018f, .0026f, 1},
-                  {-.006f, .0475f, -.099f, .0030f, .0032f, 1},
-                  {.006f, .0475f, -.099f, .0030f, .0032f, 1},
-                  {.018f, .050f, -.095f, .0018f, .0026f, 1}}),
-      P(makeBox(.020f, .0035f, .003f), {0.f, .039f, -.096f})}),
+      makeRibbon({{-.018f, .050f, -.108f, .0020f, .0028f, 1},
+                  {-.006f, .0475f, -.112f, .0033f, .0034f, 1},
+                  {.006f, .0475f, -.112f, .0033f, .0034f, 1},
+                  {.018f, .050f, -.108f, .0020f, .0028f, 1}}),
+      P(makeBox(.020f, .0038f, .003f), {0.f, .039f, -.109f})}),
       kLip, headPiv);
 
   /* 9e. Tapered dark sideburn strands (hairMat): strictly outside
