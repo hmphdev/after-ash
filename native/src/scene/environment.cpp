@@ -20,6 +20,9 @@ constexpr int kMatWood = 5;
 constexpr int kMatWoodDark = 6;
 constexpr int kMatIron = 7;
 constexpr int kMatBanner = 8;
+/* kMatSnowPatch (24) lives in scene/environment.hpp as the shared slot
+   contract with World::init / Renderer — no duplicate definition here
+   (an aa::anonymous-namespace duplicate would make lookup ambiguous). */
 
 void addItem(Environment& env, Mesh mesh, const Vec3& pos, const Vec3& euler,
              const Vec3& scale, int materialId, bool castShadow = true) {
@@ -303,13 +306,15 @@ Environment buildEnvironment(Rng& rng) {
          seeded from cr so the main stream (and every downstream item)
          stays bit-identical to the sphere-cap draws. */
       Vec3 w{rk.x + std::cos(ang) * off,
-             rk.r * .874f - .10f * cr + groundHeight(rk.x, rk.z),
+             rk.r * .874f - .10f * cr - .015f + groundHeight(rk.x, rk.z),
              rk.z + std::sin(ang) * off};
       Rng capRng(0xACED0101ull + (uint64_t)c * 977ull +
                  (uint64_t)std::lround(cr * 10000.f));
       Mesh cap = makeRock(cr, capRng);
+      /* v16: cold, feathered snow-patch material + .015m deeper seat so
+         these dusted rock-top caps blend into the night-lit stone. */
       addItem(env, cap, w, {0, rng.range(0.f, kPi), 0}, {1, .14f, 1},
-              kMatSnow, false);
+              kMatSnowPatch, false);
     }
   }
 
@@ -341,9 +346,12 @@ Environment buildEnvironment(Rng& rng) {
       float dz = (i == 4) ? -.15f : 0.f;
       Rng patchRng(0xACED0300ull + (uint64_t)i * 977ull +
                    (uint64_t)std::lround(d.r * 10000.f));
+      /* v16: flatten .22 -> .16 and sink .015m so the drifts read as
+         dusted snow patches rather than thick bright mounds, now on the
+         cold soft-edged mat-24 slot. */
       addItem(env, makeRock(rr, patchRng),
-              {d.x + dx, .02f + groundHeight(d.x + dx, d.z + dz), d.z + dz},
-              {0, 0, 0}, {1.25f, .22f, 1.f}, kMatSnow, false);
+              {d.x + dx, .005f + groundHeight(d.x + dx, d.z + dz), d.z + dz},
+              {0, 0, 0}, {1.25f, .16f, 1.f}, kMatSnowPatch, false);
     }
   }
 
@@ -613,8 +621,12 @@ Environment buildEnvironment(Rng& rng) {
           float r22 = cyaw * cj - syaw * cs * sj;
           Vec3 eul{std::atan2(r21, r22), std::asin(clampf(-r20, -1.f, 1.f)),
                    std::atan2(r10, r00)};
+          /* v16: courtyards caps share the cold feathered mat-24 snow
+             slot (only elevated snow-tree loads stay on bright mat 4).
+             Cap thickness is already .05m sunk .016/.018 into the host,
+             so no extra y-flattening is applied here. */
           addItem(env, capMesh, w, eul, {a.scale, a.scale, a.scale},
-                  kMatSnow, false);
+                  kMatSnowPatch, false);
         }
       }
 
@@ -791,18 +803,26 @@ Environment buildEnvironment(Rng& rng) {
     }
   }
 
-  /* ---- campfire (v12: Ref-1 iron brazier basket + larger stone ring) ----
+  /* ---- campfire (v16: Ref-1 small open iron basket, .65x around firePos) ----
      firePos stays EXACT (-.55,0,1.75); main-stream rng draw count/order is
-     identical to v11 (ring stone r/yaw, logs a+off, no new main draws). */
+     identical to v11 (ring stone r/yaw, logs a+off, no new main draws).
+     The close v16 camera made the v14 basket dominate the foreground, so
+     the ring, crossed logs and iron tripod/basket are uniformly scaled
+     .65x about firePos (item transforms only — meshes/rng stay identical,
+     all castShadow=true for the radial fire-shadow fan, collider r=1.05
+     unchanged). World::drawFlames sprite heights should drop to ~.36-.51m. */
   {
+    constexpr float kBrazierScale = .65f;
     for (int i = 0; i < 9; ++i) {
       float a = (float)i / 9.f * 2.f * kPi;
       float r = rng.range(.20f, .30f);
       float yaw = rng.range(0.f, 2.f * kPi);
-      float rx = fire.x + std::cos(a) * .64f, rz = fire.z + std::sin(a) * .64f;
+      float rx = fire.x + std::cos(a) * .64f * kBrazierScale;
+      float rz = fire.z + std::sin(a) * .64f * kBrazierScale;
       addItem(env, makeRock(r, rng),
-              {rx, .13f + groundHeight(rx, rz), rz},
-              {0, yaw, 0}, {1, 1, 1}, kMatRock);
+              {rx, .13f * kBrazierScale + groundHeight(rx, rz), rz},
+              {0, yaw, 0},
+              {kBrazierScale, kBrazierScale, kBrazierScale}, kMatRock);
     }
     /* logs (merged, dark wood) */
     {
@@ -816,7 +836,8 @@ Environment buildEnvironment(Rng& rng) {
                                    {1, 1, 1}));
       }
       addItem(env, merged(logs), {fire.x, groundHeight(fire.x, fire.z), fire.z},
-              {0, 0, 0}, {1, 1, 1}, kMatWoodDark);
+              {0, 0, 0},
+              {kBrazierScale, kBrazierScale, kBrazierScale}, kMatWoodDark);
     }
     /* iron brazier (v14: Ref-1 solid dark iron basket, flame-dominant):
        same 3-leg tripod and hub, now firmer legs (.018/.024), plus a SOLID
@@ -857,7 +878,8 @@ Environment buildEnvironment(Rng& rng) {
                                    {1, 1, 1}));
       }
       addItem(env, merged(iron), {fire.x, groundHeight(fire.x, fire.z), fire.z},
-              {0, 0, 0}, {1, 1, 1}, kMatIron);
+              {0, 0, 0},
+              {kBrazierScale, kBrazierScale, kBrazierScale}, kMatIron);
     }
     env.colliders.push_back({fire.x, fire.z, 1.05f});
   }
@@ -986,8 +1008,9 @@ Environment buildEnvironment(Rng& rng) {
       Rng driftRng(0xACED0201ull + (uint64_t)i * 977ull +
                    (uint64_t)std::lround(cr * 10000.f));
       Mesh drift = makeRock(cr, driftRng);
-      addItem(env, drift, {x, groundHeight(x, z), z}, {0, 0, 0},
-              {1.35f, .30f, 1.05f}, kMatSnow, false);
+      /* v16: flatten .30 -> .18, sink .015m, cold feathered mat 24. */
+      addItem(env, drift, {x, groundHeight(x, z) - .015f, z}, {0, 0, 0},
+              {1.35f, .18f, 1.05f}, kMatSnowPatch, false);
     }
   }
 
