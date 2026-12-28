@@ -494,32 +494,37 @@ void main(){
     col = col + uBloom*blur;
   }
   /* Painterly grade (display-referred, after bloom, before vignette/grain):
-     1) hue-preserving shadow-floor crush + gentle S-curve (target p10
-        ~15-18, %<12 ~2-6%); fully released above lum .34 so fire/lamp
-        highlights are protected. 2) Blue-cast neutralization on low-lum
-        blue snow via B/G guard: teal ice (b/g<=1.18) stays cyan, dark
-        navy sky keeps its hue. 3) Split-tone: warm amber highlights,
-        deep navy shadows. 4) Gentle shoulder over lum .82 (no hard
+     1) Softened shadow-floor toe (.74 vs .50) + gentle S-curve + neutral
+        shadow pedestal so p10 lands ~14-17 and %<12 ~3-6 without crushing
+        the dark arch silhouettes; released above lum .34 so fire/lamp
+        highlights are protected. 2) Blue-cast neutralization at 60% of v12
+        weight on low-lum blue snow via unchanged B/G guard: teal ice
+        (b/g<=1.18) stays cyan, dark navy sky keeps its hue. 3) Split-tone:
+        warm amber highlights at .25 (was .55; no added warmth), deep navy
+        shadows at .45 (was .65). 4) Gentle shoulder over lum .82 (no hard
         clipping). */
   float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
   float toe = smoothstep(0.0, 0.34, lum);
-  float shadowMul = mix(0.50, 1.0, toe);
-  float sCurve = mix(lum, lum*lum*(3.0-2.0*lum), 0.18);
+  float shadowMul = mix(0.74, 1.0, toe);
+  float sCurve = mix(lum, lum*lum*(3.0-2.0*lum), 0.10);
   col *= shadowMul * (sCurve / max(lum, 1e-4));
   float lum1 = dot(col, vec3(0.2126, 0.7152, 0.0722));
   float blueDom = smoothstep(1.18, 1.48, col.b / max(col.g, 1e-3));
   float midN = smoothstep(0.12, 0.26, lum1) * (1.0 - smoothstep(0.70, 0.95, lum1));
   float darkN = smoothstep(0.015, 0.04, lum1) * (1.0 - smoothstep(0.08, 0.14, lum1));
-  col.b *= 1.0 - (0.34*midN + 0.22*darkN) * blueDom;
-  col.r += (0.060*midN + 0.012*darkN) * blueDom;
-  col.g += 0.014 * midN * blueDom;
+  col.b *= 1.0 - (0.204*midN + 0.132*darkN) * blueDom;
+  col.r += (0.036*midN + 0.0072*darkN) * blueDom;
+  col.g += 0.0084 * midN * blueDom;
   lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
   col *= mix(vec3(1.0), vec3(1.06, 0.99, 0.92),
-             smoothstep(0.35, 0.85, lum)*0.55);
+             smoothstep(0.35, 0.85, lum)*0.25);
   col = mix(col, col*vec3(0.96, 0.96, 1.02) + vec3(0.0, 0.0, 0.004),
-            (1.0 - smoothstep(0.10, 0.45, lum))*0.65);
+            (1.0 - smoothstep(0.10, 0.45, lum))*0.45);
   col *= 1.0 - 0.10 * smoothstep(0.82, 1.0,
                                  dot(col, vec3(0.2126, 0.7152, 0.0722)));
+  float sh = dot(col, vec3(0.2126, 0.7152, 0.0722));
+  col += vec3(0.024*(1.0 - smoothstep(0.0, 0.18, sh))
+            + 0.006*(1.0 - smoothstep(0.0, 0.05, sh)));
   vec2 q = vUv - 0.5;
   float vg = smoothstep(0.45, 0.95, length(q)*1.42);
   col *= 1.0 - uVignette*vg;
