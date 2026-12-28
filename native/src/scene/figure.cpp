@@ -192,22 +192,22 @@ Figure buildFigure(int coatMat, int darkMat, int skinMat, int hairMat, int leath
           PE(makeBox(.075f, .26f, .024f), {.032f, -.205f, -.112f}, {-.05f, 0.f, .02f})}),
       scarfMat, headPiv);
 
-  /* Scarf tail: three-segment tapered ribbon sweeping from the neck
-   * around the figure's RIGHT side (+X, since facing -Z) and down its
-   * front-right, so at hero courtyard yaw 2.85 the red streams LEFT
-   * and down on screen (v10's back-left tail read as a short right-
-   * pointing stub). Widths .09/.075/.055 kept; droop Rx and yaw Ry
-   * twists (.55/1.84, .80/2.49, 1.20/-3.00) bend smoothly around the
-   * shoulder (joint corner gaps ~0) and end at local tip
-   * (+.284,-.352,-.186): horiz .339, dy -.352. At yaw 2.85 that is
-   * screen (-.339,-.313), ~43deg down-left; at ridge yaw 1.06 it is
-   * screen (+.177,-.110), a down-right diagonal with world dy -.352
-   * (the two cameras see the horizontal sweep from opposite sides).
-   * `scarfSway` still adds Rx. */
+  /* Scarf tail: two ends of the wrapped scarf in one mesh, widths kept
+   * .09/.075/.055 and joint corner gaps <=.001. Box 0 is the short
+   * back-hanging end (+Z, Rx .71/Ry .53) so the ridge companion still
+   * shows red down the back; boxes 1-2 are the long streaming end
+   * sweeping around the figure's RIGHT side (+X, since facing -Z) and
+   * down its front-right, so at hero courtyard yaw 2.85 the red
+   * streams LEFT and down on screen (v10's back-left tip read as a
+   * short right-pointing stub). Tip local (+.219,-.354,-.215):
+   * horiz .307, dy -.354; screen (-.296,-.344) ~49deg down-left at
+   * yaw 2.85 and (+.106,-.112) ~43deg down-right at ridge yaw 1.06
+   * (best vertical compromise across the two ~80deg-apart camera
+   * baselines). `scarfSway` still adds Rx. */
   f.scarfTail = add("scarfTail", merged({
-                      PE(makeBox(.09f, .02f, .2829f), {.146f, -.0707f, .0659f}, {.4238f, 1.0121f, 0.f}),
-                      PE(makeBox(.075f, .02f, .1359f), {.2415f, -.1658f, .1136f}, {.7885f, 2.4627f, 0.f}),
-                      PE(makeBox(.055f, .02f, .2574f), {.2834f, -.2858f, -.0541f}, {.5209f, 3.0782f, 0.f})}),
+                      PE(makeBox(.09f, .02f, .211f), {.0811f, -.0897f, .0828f}, {.7078f, .5308f, 0.f}),
+                      PE(makeBox(.075f, .02f, .2525f), {.175f, -.0918f, -.0562f}, {.7455f, 2.4503f, 0.f}),
+                      PE(makeBox(.055f, .02f, .1815f), {.224f, -.2717f, -.178f}, {1.1438f, -3.0008f, 0.f})}),
                     scarfMat, {-.10f, 1.465f, .10f});
 
   /* Arms: slim coat sleeves + small shoulder pads; elbow group adds
