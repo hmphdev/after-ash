@@ -12,7 +12,7 @@
  * pivot + R*v in figure space.
  *
  * Proportions (slim tailored heroine, ~52% legs): hip pivot y=0.88, knee 0.46,
- * head ellipsoid r=0.115 scaled (0.92,1.08,0.95) centred y~1.599 (top ~1.723),
+ * head ellipsoid r=0.115 scaled (0.92,1.05,0.95) centred y~1.601 (top ~1.722),
  * shoulder pivots x=+/-0.195. Facing -Z with +Y up, the figure's left is -X
  * (forward x up = +X = right), so the wind, hair locks and forked red scarf
  * sweep toward +X/-Z (screen LEFT at courtyard yaw 2.85).
@@ -27,17 +27,25 @@
  *   Elbow/knee angles are relative to their parent joint; arm/leg swings
  *   are absolute in figure space. Yaw: front dir = (-sin yaw, 0, -cos yaw).
  *
- * v15 silhouette rebuild: no flat rectangular cloak board, no sub-pixel hair
- * fringe, no white stick sword. Tailored dark charcoal coat (darkMat) with
- * coatMat lapels/placket/split skirt, leather double-belt + pouches, 4 tapered
- * wind-raked cloak drapes, 8 tapered wind-swept hair locks, 2 forked
- * horizontal red scarf tails, dark iron blade, and a contrapposto rest bias
- * in poseFigure (upper-body twist + shoulder tilt + asymmetric limbs).
+ * v17 anime-heroine face + detail rebuild: replaces the old eye-zone ban with
+ * real facial construction (sculpted cranium/jaw/cheeks/ears, sclera + iris +
+ * upper/lower lashes + angled brows, nose bridge/tip, lips, chin plane) using
+ * the World material contract (25 eyeWhite, 26 eyeIris, 27 lip). Swept bangs
+ * frame the forehead above the brows and every hair vertex stays clear of the
+ * eye features; 10 wind-swept tapered locks + side curtains + tied-back braid
+ * sweep LEFT. Clothing gains stitched lapel edges, real buckle frames,
+ * epaulettes, pouch flap seams, fingerless gloves, boot buckles and a heeled
+ * sole, while preserving the v15c 4-panel tapered cloak, contrapposto rest
+ * pose, sole 0.0000, height 1.70-1.74 and full determinism.
  */
 
 namespace aa {
 namespace {
 constexpr float kPi = 3.14159265f;
+/* World material slots appended after 0..24 (see world.cpp). */
+constexpr int kEyeWhite = 25;
+constexpr int kEyeIris  = 26;
+constexpr int kLip      = 27;
 const Vec3 kZero{0.f, 0.f, 0.f};
 const Vec3 kOne{1.f, 1.f, 1.f};
 const Vec3 kAxisX{1.f, 0.f, 0.f};
@@ -54,8 +62,8 @@ struct RibStation {
  * (orthogonalised against the local centerline tangent T); thickness axis
  * V = T x U. Ring order [+U+V, +U-V, -U-V, -U+V] with side quads (a,d,c,b)
  * and caps (-T at start, +T at end) gives CCW outward winding for ANY
- * progression direction: downward drapes, horizontal scarf tails and
- * wind-swept hair locks all use the same builder. */
+ * progression direction: downward drapes, horizontal scarf tails,
+ * eyelashes/brows/lips and wind-swept hair locks share this builder. */
 Mesh makeRibbon(std::initializer_list<RibStation> st) {
   Mesh m;
   const int n = (int)st.size();
@@ -100,6 +108,18 @@ Mesh makeRibbon(std::initializer_list<RibStation> st) {
   addTri(ring[(size_t)(n - 1)][0], ring[(size_t)(n - 1)][2], ring[(size_t)(n - 1)][1]);
   addTri(ring[(size_t)(n - 1)][0], ring[(size_t)(n - 1)][3], ring[(size_t)(n - 1)][2]);
   return m;
+}
+
+/* Closed rectangular buckle frame (4 bars + central prong) centered at origin,
+ * facing -Z. Used for the double belt and the thigh-high boot straps. */
+Mesh makeBuckle(float w, float h, float d, float bar) {
+  auto P = [](const Mesh& m, const Vec3& pos) { return transformed(m, pos, kZero, kOne); };
+  return merged({
+      P(makeBox(w, bar, d), {0.f, (h - bar) * .5f, 0.f}),
+      P(makeBox(w, bar, d), {0.f, -(h - bar) * .5f, 0.f}),
+      P(makeBox(bar, h, d), {-(w - bar) * .5f, 0.f, 0.f}),
+      P(makeBox(bar, h, d), {(w - bar) * .5f, 0.f, 0.f}),
+      P(makeBox(w * .55f, bar * .7f, d * .6f), {0.f, 0.f, -d * .2f})});
 }
 } // namespace
 
@@ -176,6 +196,40 @@ Figure buildFigure(int coatMat, int darkMat, int skinMat, int hairMat, int leath
       PE(makeBox(.040f, .20f, .014f), {0.f, -.18f, -.125f}, {.14f, 0.f, 0.f})}),
       coatMat, torsoPiv);
 
+  /* 3b. Stitched lapel/placket edging (leatherMat): narrow warm contrast
+   * piping traces both lapel leaves and the coat front split. */
+  add("stitching", merged({
+      makeRibbon({{-.136f, .405f, -.094f, .0026f, .0024f, 1},
+                  {-.097f, .315f, -.122f, .0026f, .0024f, 1},
+                  {-.040f, .205f, -.124f, .0024f, .0022f, 1},
+                  {-.014f, .175f, -.116f, .0020f, .0020f, 1}}),
+      makeRibbon({{.136f, .405f, -.094f, .0026f, .0024f, 1},
+                  {.097f, .315f, -.122f, .0026f, .0024f, 1},
+                  {.040f, .205f, -.124f, .0024f, .0022f, 1},
+                  {.014f, .175f, -.116f, .0020f, .0020f, 1}}),
+      PE(makeBox(.0030f, .21f, .0030f), {-.023f, .070f, -.109f}, {-.05f, 0.f, 0.f}),
+      PE(makeBox(.0030f, .21f, .0030f), {.023f, .070f, -.109f}, {-.05f, 0.f, 0.f}),
+      makeRibbon({{-.105f, .040f, -.092f, .0024f, .0022f, 1},
+                  {-.145f, -.12f, -.102f, .0024f, .0022f, 1},
+                  {-.205f, -.35f, -.098f, .0020f, .0020f, 1}}),
+      makeRibbon({{.105f, .040f, -.092f, .0024f, .0022f, 1},
+                  {.155f, -.12f, -.102f, .0024f, .0022f, 1},
+                  {.255f, -.34f, -.098f, .0020f, .0020f, 1}})}),
+      leatherMat, torsoPiv);
+
+  /* 3c. Shoulder epaulettes (coatMat) with brass studs: slanted shoulder
+   * tabs that break the shoulder dome and read as tailored uniform. */
+  add("epaulettes", merged({
+      PE(makeBox(.082f, .020f, .074f), {-.175f, .432f, -.008f}, {0.f, .12f, -.26f}),
+      PE(makeBox(.082f, .020f, .074f), {.175f, .432f, -.008f}, {0.f, -.12f, .26f}),
+      PE(makeBox(.062f, .012f, .062f), {-.190f, .446f, .002f}, {0.f, .12f, -.26f}),
+      PE(makeBox(.062f, .012f, .062f), {.190f, .446f, .002f}, {0.f, -.12f, .26f})}),
+      coatMat, torsoPiv);
+  add("epauletteStuds", merged({
+      P(makeSphere(.009f, 8, 6), {-.164f, .448f, -.025f}),
+      P(makeSphere(.009f, 8, 6), {.164f, .448f, -.025f})}),
+      brassMat, torsoPiv);
+
   /* 4. Dark waistband + keepers (darkMat, elliptical torus lies in XZ). */
   add("belt", merged({
       PES(makeTorus(.116f, .023f, 16, 6), {0.f, .048f, 0.f}, kZero, {1.08f, 1.f, .78f}),
@@ -183,8 +237,9 @@ Figure buildFigure(int coatMat, int darkMat, int skinMat, int hairMat, int leath
       PE(makeBox(.036f, .14f, .016f), {.095f, -.008f, -.095f}, {0.f, -.22f, 0.f})}),
       darkMat, torsoPiv);
 
-  /* 5. Double leather belt straps + side pouches (leatherMat): two narrow
-   * horizontal bands across the waist front and two strapped hip pouches. */
+  /* 5. Double leather belt straps + THREE strapped hip pouches with flap
+   * seams (leatherMat): two narrow horizontal bands across the waist front,
+   * two side pouches and a smaller front-left field pouch. */
   add("pouches", merged({
       P(makeBox(.215f, .026f, .014f), {0.f, .072f, -.103f}),
       P(makeBox(.220f, .026f, .014f), {0.f, .012f, -.101f}),
@@ -192,13 +247,26 @@ Figure buildFigure(int coatMat, int darkMat, int skinMat, int hairMat, int leath
       P(makeBox(.068f, .088f, .048f), {.145f, .010f, -.005f}),
       PE(makeBox(.058f, .020f, .052f), {-.145f, .052f, -.008f}, {.08f, 0.f, 0.f}),
       PE(makeBox(.058f, .020f, .052f), {.145f, .052f, -.008f}, {.08f, 0.f, 0.f}),
-      P(makeBox(.052f, .070f, .042f), {-.105f, -.008f, -.086f})}),
+      P(makeBox(.052f, .070f, .042f), {-.105f, -.008f, -.086f}),
+      PE(makeBox(.046f, .016f, .046f), {-.105f, .024f, -.088f}, {.10f, 0.f, 0.f}),
+      /* hanging strap ends below the two belt bars */
+      PE(makeBox(.022f, .095f, .012f), {.062f, .020f, -.108f}, {0.f, 0.f, -.14f})}),
       leatherMat, torsoPiv);
 
-  /* 6. Two small brass buckles on the double belt. */
+  /* 5b. Pouch flap seam piping + belt rivets (brassMat). */
+  add("pouchTrim", merged({
+      P(makeBox(.058f, .0035f, .004f), {-.145f, .042f, -.034f}),
+      P(makeBox(.058f, .0035f, .004f), {.145f, .042f, -.034f}),
+      P(makeBox(.046f, .0035f, .004f), {-.105f, .016f, -.109f}),
+      P(makeSphere(.006f, 6, 5), {-.145f, .043f, -.036f}),
+      P(makeSphere(.006f, 6, 5), {.145f, .043f, -.036f}),
+      P(makeSphere(.006f, 6, 5), {-.105f, .017f, -.111f})}),
+      brassMat, torsoPiv);
+
+  /* 6. Two real brass buckle frames on the double belt. */
   add("buckle", merged({
-      P(makeBox(.052f, .034f, .022f), {0.f, .072f, -.112f}),
-      P(makeBox(.052f, .034f, .022f), {0.f, .012f, -.110f})}),
+      P(makeBuckle(.052f, .034f, .016f, .006f), {0.f, .072f, -.115f}),
+      P(makeBuckle(.052f, .034f, .016f, .006f), {0.f, .012f, -.113f})}),
       brassMat, torsoPiv);
 
   /* 7. Slim bedroll / field satchel at +Z (packMat), tucked close to the
@@ -240,66 +308,180 @@ Figure buildFigure(int coatMat, int darkMat, int skinMat, int hairMat, int leath
                   {.040f, -.360f, .210f, .036f, .006f, 0}})}),
       darkMat, torsoPiv);
 
-  /* 9. Head (skinMat): neck, enlarged ellipsoid r=.115 (radii .1058,
-   * .1242, .10925; centre head-local y=.099 -> top figure y 1.7232),
-   * and a small nose wedge proud of the face front. */
+  /* ---- HEAD & FACE (head-local, headPiv y=1.50, face front -Z) ----
+   * Cranium ellipsoid r=.115 scaled (.92,1.05,.95): rx=.1058, ry=.12075,
+   * rz=.10925, centre y=.101 -> top figure y 1.7218. At eye height local
+   * y=.115, x=+/-.036 the face front is z ~ -.102, so all eye features are
+   * seated at z <= -.105 (proud of the face by 3..13mm). */
   add("head", merged({
+      /* neck + stand collar (the collar ring itself is coatMat below) */
       P(makeCylinder(.042f, .052f, .16f, 10), {0.f, -.03f, 0.f}),
-      PES(makeSphere(.115f, 14, 12), {0.f, .099f, 0.f}, kZero, {.92f, 1.08f, .95f}),
-      PE(makeCone(.013f, .028f, 6), {0.f, .084f, -.106f}, {-1.5708f, 0.f, 0.f})}),
+      /* cranium */
+      PES(makeSphere(.115f, 16, 12), {0.f, .101f, 0.f}, kZero, {.92f, 1.05f, .95f}),
+      /* tapered V jaw / chin mass */
+      PES(makeCylinder(.088f, .040f, .115f, 12), {0.f, .012f, -.012f}, kZero, {1.00f, 1.f, .90f}),
+      PES(makeSphere(.040f, 10, 8), {0.f, -.028f, -.032f}, kZero, {1.02f, .72f, 1.15f}),
+      /* subtle cheekbone planes */
+      PES(makeSphere(.032f, 10, 8), {-.060f, .060f, -.064f}, kZero, {1.35f, .85f, .65f}),
+      PES(makeSphere(.032f, 10, 8), {.060f, .060f, -.064f}, kZero, {1.35f, .85f, .65f}),
+      /* chin highlight facet (slightly up-tilted catchlight plane) */
+      PE(makeBox(.032f, .014f, .008f), {0.f, -.010f, -.078f}, {.32f, 0.f, 0.f}),
+      /* ears at x +/- .105 with slight outward cant */
+      PES(makeSphere(.028f, 8, 6), {-.104f, .078f, .008f}, {0.f, -.18f, 0.f}, {.42f, 1.12f, .65f}),
+      PES(makeSphere(.028f, 8, 6), {.104f, .078f, .008f}, {0.f, .18f, 0.f}, {.42f, 1.12f, .65f}),
+      /* nose bridge + small tip wedge */
+      makeRibbon({{0.f, .114f, -.107f, .0055f, .006f, 0},
+                  {0.f, .095f, -.111f, .0050f, .007f, 0},
+                  {0.f, .079f, -.118f, .0085f, .009f, 0}}),
+      PES(makeSphere(.011f, 8, 6), {0.f, .076f, -.117f}, kZero, {1.0f, .72f, .90f})}),
       skinMat, headPiv);
 
-  /* 10. Hair (hairMat): dense back mass + EIGHT larger tapered sweeping
-   * locks (.10-.15m) flying LEFT (+X) with the wind, plus two cheek-curtain
-   * locks and two tapered back locks. Locks crossing the central forehead
-   * keep their bottom edge y >= .120 (> dense eye-zone top .115); side
-   * curtains keep inner |x| >= .064 (> central face .058). All ribbon
-   * stations use u=(0,1,0) so the tapered width is vertical/diagonal. */
+  /* 9b. Eye whites (mat25): two closed thin boxes, .028 x .018 x .010m,
+   * seated just proud of the face front at x +/- .036, y .115 (figure 1.615),
+   * canted outward around Y to hug the face and rolled around Z for the
+   * anime eye slant (outer corner slightly higher). */
+  add("eyeWhites", merged({
+      PE(makeBox(.028f, .018f, .010f), {-.036f, .115f, -.105f}, {0.f, -.20f, -.08f}),
+      PE(makeBox(.028f, .018f, .010f), {.036f, .115f, -.105f}, {0.f, .20f, .08f})}),
+      kEyeWhite, headPiv);
+
+  /* 9c. Dark face features (mat26): iris/pupil inset on each sclera
+   * (.012m), thick upper eyelash/lid ribbon (~.006m), thin lower lash,
+   * and distinct angled brows ~.020m above the eyes, plus nostril hints. */
+  add("faceDark", merged({
+      /* irises */
+      PE(makeBox(.012f, .013f, .004f), {-.036f, .114f, -.1115f}, {0.f, -.20f, -.08f}),
+      PE(makeBox(.012f, .013f, .004f), {.036f, .114f, -.1115f}, {0.f, .20f, .08f}),
+      /* upper lash / lid line: inner -> outer, winged upward */
+      makeRibbon({{-.019f, .1235f, -.1115f, .0020f, .0030f, 1},
+                  {-.036f, .1260f, -.1135f, .0032f, .0032f, 1},
+                  {-.051f, .1285f, -.1090f, .0024f, .0028f, 1},
+                  {-.058f, .1310f, -.1020f, .0008f, .0018f, 1}}),
+      makeRibbon({{.019f, .1235f, -.1115f, .0020f, .0030f, 1},
+                  {.036f, .1260f, -.1135f, .0032f, .0032f, 1},
+                  {.051f, .1285f, -.1090f, .0024f, .0028f, 1},
+                  {.058f, .1310f, -.1020f, .0008f, .0018f, 1}}),
+      /* lower lash line */
+      makeRibbon({{-.021f, .1050f, -.109f, .0010f, .0022f, 1},
+                  {-.036f, .1040f, -.111f, .0014f, .0024f, 1},
+                  {-.050f, .1055f, -.106f, .0010f, .0020f, 1}}),
+      makeRibbon({{.021f, .1050f, -.109f, .0010f, .0022f, 1},
+                  {.036f, .1040f, -.111f, .0014f, .0024f, 1},
+                  {.050f, .1055f, -.106f, .0010f, .0020f, 1}}),
+      /* angled brows (~.020m above the lash line) */
+      makeRibbon({{-.016f, .141f, -.100f, .0018f, .0025f, 1},
+                  {-.036f, .145f, -.096f, .0030f, .0030f, 1},
+                  {-.056f, .149f, -.090f, .0022f, .0025f, 1},
+                  {-.062f, .150f, -.085f, .0008f, .0015f, 1}}),
+      makeRibbon({{.016f, .141f, -.100f, .0018f, .0025f, 1},
+                  {.036f, .145f, -.096f, .0030f, .0030f, 1},
+                  {.056f, .149f, -.090f, .0022f, .0025f, 1},
+                  {.062f, .150f, -.085f, .0008f, .0015f, 1}}),
+      /* tiny nostril shadows under the nose tip */
+      P(makeBox(.005f, .003f, .003f), {-.007f, .071f, -.112f}),
+      P(makeBox(.005f, .003f, .003f), {.007f, .071f, -.112f})}),
+      kEyeIris, headPiv);
+
+  /* 9d. Lips (mat27): muted dark rose mouth line + subtle lower lip
+   * shadow, seated proud of the lower-face ellipsoid. */
+  add("lips", merged({
+      makeRibbon({{-.017f, .050f, -.097f, .0014f, .0022f, 1},
+                  {-.006f, .0475f, -.101f, .0024f, .0028f, 1},
+                  {.006f, .0475f, -.101f, .0024f, .0028f, 1},
+                  {.017f, .050f, -.097f, .0014f, .0022f, 1}}),
+      P(makeBox(.018f, .003f, .003f), {0.f, .040f, -.099f})}),
+      kLip, headPiv);
+
+  /* 9e. Outer eye-socket / sideburn frame (darkMat): strictly outside
+   * |x| >= .068 so the eye features are never overlapped. */
+  add("faceDetail", merged({
+      PE(makeBox(.012f, .036f, .010f), {-.070f, .100f, -.076f}, {0.f, .10f, 0.f}),
+      PE(makeBox(.012f, .036f, .010f), {.070f, .100f, -.076f}, {0.f, -.10f, 0.f}),
+      PE(makeBox(.010f, .048f, .009f), {-.072f, .068f, -.074f}, {0.f, .10f, 0.f}),
+      PE(makeBox(.010f, .048f, .009f), {.072f, .068f, -.074f}, {0.f, -.10f, 0.f}),
+      PE(makeBox(.010f, .100f, .012f), {-.082f, .020f, -.068f}, {0.f, .10f, .05f}),
+      PE(makeBox(.010f, .100f, .012f), {.082f, .020f, -.068f}, {0.f, -.10f, -.05f})}),
+      darkMat, headPiv);
+
+  /* 10. Hair (hairMat): dense crown/back volume, 4 swept bangs framing the
+   * forehead ABOVE the brows (bottom y >= .155 everywhere in the central
+   * face, so eye occlusion is 0), 10 tapered wind-swept locks flying LEFT
+   * (+X), two outer cheek curtains (inner |x| >= .079), two dense back
+   * locks, and a tied-back low braid sweeping left. Ribbon stations use
+   * axis=1 (vertical width) for horizontal locks/bangs and axis=0 (X width)
+   * for downward curtains; all have CCW outward normals. */
   add("hair", merged({
       /* dense crown + back hair mass */
-      PES(makeSphere(.114f, 14, 12), {0.f, .100f, .068f}, kZero, {1.00f, 1.02f, 1.00f}),
-      /* 8 tapered wind-swept locks toward +X */
-      makeRibbon({{-.055f, .175f, -.035f, .036f, .017f, 1},
-                  {.020f, .180f, -.058f, .042f, .015f, 1},
-                  {.085f, .178f, -.042f, .026f, .011f, 1},
-                  {.115f, .162f, -.025f, .005f, .005f, 1}}),
-      makeRibbon({{-.050f, .156f, -.080f, .033f, .015f, 1},
-                  {.020f, .158f, -.098f, .034f, .013f, 1},
-                  {.080f, .148f, -.080f, .024f, .010f, 1},
-                  {.110f, .132f, -.060f, .005f, .005f, 1}}),
-      makeRibbon({{-.085f, .138f, -.040f, .036f, .016f, 1},
-                  {-.015f, .162f, -.070f, .038f, .014f, 1},
-                  {.050f, .160f, -.068f, .024f, .010f, 1},
-                  {.075f, .142f, -.048f, .005f, .005f, 1}}),
-      makeRibbon({{.080f, .155f, -.048f, .036f, .017f, 1},
-                  {.140f, .145f, -.028f, .033f, .014f, 1},
-                  {.195f, .122f, -.002f, .020f, .010f, 1},
-                  {.225f, .102f, .018f, .005f, .005f, 1}}),
-      makeRibbon({{-.010f, .172f, .038f, .034f, .016f, 1},
-                  {.065f, .175f, .042f, .036f, .014f, 1},
-                  {.125f, .168f, .062f, .022f, .010f, 1},
-                  {.155f, .152f, .080f, .005f, .005f, 1}}),
-      makeRibbon({{.082f, .062f, -.052f, .032f, .016f, 1},
-                  {.130f, .036f, -.038f, .028f, .013f, 1},
-                  {.178f, .006f, -.015f, .018f, .009f, 1},
-                  {.198f, -.012f, .000f, .004f, .004f, 1}}),
-      makeRibbon({{-.086f, .072f, -.038f, .032f, .016f, 1},
-                  {-.094f, .008f, -.042f, .029f, .013f, 1},
-                  {-.084f, -.062f, -.028f, .019f, .009f, 1},
-                  {-.070f, -.110f, -.010f, .004f, .004f, 1}}),
-      makeRibbon({{.040f, .095f, .088f, .034f, .016f, 1},
-                  {.110f, .075f, .102f, .032f, .014f, 1},
-                  {.172f, .050f, .118f, .019f, .009f, 1},
-                  {.198f, .032f, .130f, .004f, .004f, 1}}),
-      /* two cheek-framing curtains, inner |x| >= .064 */
-      makeRibbon({{-.090f, .112f, -.038f, .025f, .018f, 0},
-                  {-.092f, .015f, -.050f, .024f, .017f, 0},
-                  {-.086f, -.085f, -.038f, .017f, .014f, 0},
-                  {-.076f, -.165f, -.012f, .005f, .008f, 0}}),
-      makeRibbon({{.090f, .112f, -.038f, .025f, .018f, 0},
-                  {.092f, .015f, -.050f, .024f, .017f, 0},
-                  {.086f, -.085f, -.038f, .017f, .014f, 0},
-                  {.076f, -.165f, -.012f, .005f, .008f, 0}}),
+      PES(makeSphere(.114f, 14, 12), {0.f, .103f, .058f}, kZero, {1.02f, 1.04f, 1.00f}),
+      /* forehead cap: bottom y >= .136, strictly above the brows/eyes */
+      PES(makeSphere(.105f, 12, 8), {0.f, .180f, -.022f}, kZero, {1.00f, .42f, .75f}),
+      /* 4 swept bangs framing the forehead without covering the eyes */
+      makeRibbon({{-.090f, .192f, -.052f, .018f, .011f, 1},
+                  {-.040f, .186f, -.086f, .020f, .010f, 1},
+                  {.010f, .175f, -.096f, .014f, .009f, 1},
+                  {.045f, .164f, -.090f, .004f, .005f, 1}}),
+      makeRibbon({{-.075f, .180f, -.068f, .016f, .010f, 1},
+                  {-.025f, .183f, -.096f, .017f, .009f, 1},
+                  {.025f, .176f, -.100f, .012f, .008f, 1},
+                  {.060f, .166f, -.088f, .004f, .004f, 1}}),
+      makeRibbon({{.085f, .188f, -.052f, .015f, .010f, 1},
+                  {.055f, .180f, -.082f, .016f, .009f, 1},
+                  {.025f, .172f, -.096f, .009f, .007f, 1},
+                  {.005f, .165f, -.096f, .003f, .004f, 1}}),
+      makeRibbon({{-.035f, .202f, -.056f, .014f, .009f, 1},
+                  {.005f, .195f, -.093f, .015f, .008f, 1},
+                  {.045f, .180f, -.098f, .010f, .007f, 1},
+                  {.075f, .169f, -.086f, .003f, .004f, 1}}),
+      /* 10 tapered wind-swept locks toward +X */
+      makeRibbon({{-.075f, .196f, -.030f, .020f, .012f, 1},
+                  {.000f, .198f, -.055f, .022f, .011f, 1},
+                  {.075f, .191f, -.045f, .016f, .009f, 1},
+                  {.135f, .176f, -.025f, .004f, .004f, 1}}),
+      makeRibbon({{-.060f, .182f, -.062f, .016f, .012f, 1},
+                  {.010f, .184f, -.080f, .018f, .010f, 1},
+                  {.075f, .178f, -.065f, .013f, .009f, 1},
+                  {.125f, .162f, -.040f, .004f, .004f, 1}}),
+      makeRibbon({{-.090f, .168f, -.040f, .018f, .013f, 1},
+                  {-.020f, .180f, -.072f, .017f, .011f, 1},
+                  {.045f, .176f, -.068f, .012f, .009f, 1},
+                  {.100f, .160f, -.045f, .004f, .004f, 1}}),
+      makeRibbon({{.078f, .178f, -.035f, .020f, .013f, 1},
+                  {.140f, .168f, -.015f, .018f, .011f, 1},
+                  {.200f, .145f, .010f, .012f, .008f, 1},
+                  {.235f, .125f, .030f, .004f, .004f, 1}}),
+      makeRibbon({{-.020f, .202f, .045f, .020f, .014f, 1},
+                  {.060f, .200f, .050f, .020f, .012f, 1},
+                  {.130f, .190f, .068f, .014f, .009f, 1},
+                  {.175f, .172f, .085f, .004f, .004f, 1}}),
+      makeRibbon({{.082f, .098f, -.035f, .018f, .014f, 1},
+                  {.140f, .072f, -.020f, .016f, .011f, 1},
+                  {.195f, .042f, .005f, .010f, .008f, 1},
+                  {.220f, .022f, .020f, .003f, .003f, 1}}),
+      makeRibbon({{-.092f, .098f, -.032f, .018f, .014f, 1},
+                  {-.100f, .032f, -.038f, .016f, .011f, 1},
+                  {-.092f, -.045f, -.022f, .011f, .008f, 1},
+                  {-.075f, -.110f, -.005f, .003f, .003f, 1}}),
+      makeRibbon({{.040f, .126f, .090f, .020f, .014f, 1},
+                  {.115f, .101f, .105f, .018f, .012f, 1},
+                  {.180f, .071f, .120f, .011f, .008f, 1},
+                  {.215f, .051f, .132f, .003f, .003f, 1}}),
+      makeRibbon({{-.105f, .160f, -.018f, .012f, .010f, 1},
+                  {-.040f, .178f, -.048f, .013f, .009f, 1},
+                  {.030f, .175f, -.052f, .010f, .008f, 1},
+                  {.085f, .158f, -.035f, .003f, .003f, 1}}),
+      makeRibbon({{-.095f, .058f, -.010f, .016f, .012f, 1},
+                  {-.105f, -.008f, -.005f, .014f, .010f, 1},
+                  {-.095f, -.078f, .015f, .009f, .007f, 1},
+                  {-.075f, -.128f, .030f, .003f, .003f, 1}}),
+      /* two cheek-framing curtains, inner |x| >= .079 */
+      makeRibbon({{.100f, .125f, -.035f, .021f, .014f, 0},
+                  {.104f, .020f, -.040f, .021f, .013f, 0},
+                  {.098f, -.080f, -.028f, .015f, .010f, 0},
+                  {.088f, -.165f, -.005f, .004f, .006f, 0}}),
+      makeRibbon({{-.100f, .125f, -.035f, .021f, .014f, 0},
+                  {-.104f, .020f, -.040f, .021f, .013f, 0},
+                  {-.098f, -.080f, -.028f, .015f, .010f, 0},
+                  {-.088f, -.165f, -.005f, .004f, .006f, 0}}),
       /* dense back locks descending behind the neck */
       makeRibbon({{-.060f, .115f, .095f, .045f, .015f, 0},
                   {-.050f, .005f, .115f, .055f, .014f, 0},
@@ -308,37 +490,35 @@ Figure buildFigure(int coatMat, int darkMat, int skinMat, int hairMat, int leath
       makeRibbon({{.055f, .115f, .095f, .045f, .015f, 0},
                   {.070f, .000f, .115f, .052f, .014f, 0},
                   {.090f, -.125f, .130f, .036f, .011f, 0},
-                  {.105f, -.185f, .135f, .006f, .006f, 0}})}),
+                  {.105f, -.185f, .135f, .006f, .006f, 0}}),
+      /* tied-back low braid sweeping LEFT (+X), with braided swell beads */
+      makeRibbon({{.012f, .058f, .105f, .022f, .016f, 1},
+                  {.075f, .032f, .125f, .026f, .015f, 1},
+                  {.145f, -.004f, .140f, .022f, .013f, 1},
+                  {.210f, -.044f, .148f, .014f, .010f, 1},
+                  {.255f, -.074f, .145f, .004f, .005f, 1}}),
+      PES(makeSphere(.022f, 8, 6), {.058f, .038f, .120f}, kZero, {1.15f, .85f, .90f}),
+      PES(makeSphere(.021f, 8, 6), {.112f, .014f, .133f}, kZero, {1.15f, .85f, .90f}),
+      PES(makeSphere(.018f, 8, 6), {.176f, -.024f, .144f}, kZero, {1.15f, .85f, .90f})}),
       hairMat, headPiv);
+  add("hairTie", P(makeTorus(.024f, .006f, 10, 5), {.022f, .050f, .112f}),
+      leatherMat, headPiv);
 
-  /* 11. Face structure (darkMat): brow bar + angled brow wedges above
-   * the eye zone (lowest y >= .123), small outer-eye socket and nose-side
-   * shadow wedges and sideburns outside |x| >= .062. Zero samples proud
-   * of the head ellipsoid inside the protected eye / central face zones. */
-  add("faceDetail", merged({
-      PE(makeBox(.044f, .012f, .008f), {-.028f, .135f, -.102f}, {0.f, 0.f, .10f}),
-      PE(makeBox(.044f, .012f, .008f), {.028f, .135f, -.102f}, {0.f, 0.f, -.10f}),
-      PE(makeBox(.014f, .034f, .012f), {-.070f, .098f, -.080f}, {0.f, .10f, 0.f}),
-      PE(makeBox(.014f, .034f, .012f), {.070f, .098f, -.080f}, {0.f, -.10f, 0.f}),
-      PE(makeBox(.012f, .045f, .010f), {-.070f, .070f, -.078f}, {0.f, .10f, 0.f}),
-      PE(makeBox(.012f, .045f, .010f), {.070f, .070f, -.078f}, {0.f, -.10f, 0.f}),
-      PE(makeBox(.014f, .120f, .016f), {-.080f, .025f, -.074f}, {0.f, .10f, .05f}),
-      PE(makeBox(.014f, .120f, .016f), {.080f, .025f, -.074f}, {0.f, -.10f, -.05f})}),
-      darkMat, headPiv);
-
-  /* 12. Hood: small open shoulder-cape cone BEHIND the neck (coatMat),
+  /* 11. Hood: small open shoulder-cape cone BEHIND the neck (coatMat),
    * tilted back so the whole cone stays at z >= -0.045 (face plane ~-.109). */
   add("hood", PE(makeCone(.16f, .20f, 12, true), {0.f, .07f, .14f}, {.45f, 0.f, 0.f}),
       coatMat, headPiv);
 
-  /* 13. Scarf wrap (scarfMat): slim torus around the neck + small front
-   * knot tab; the two streaming tails start inside this ring. */
+  /* 12. Scarf wrap (scarfMat): slim torus around the neck + layered wrap
+   * folds + small front knot tab; the two streaming tails start inside. */
   add("scarfWrap", merged({
       PES(makeTorus(.098f, .032f, 16, 6), {0.f, -.038f, -.025f}, {.16f, 0.f, 0.f}, {1.06f, 1.f, .85f}),
-      PE(makeBox(.070f, .085f, .024f), {.055f, -.070f, -.082f}, {-.08f, .10f, .05f})}),
+      PES(makeTorus(.092f, .020f, 14, 5), {0.f, -.068f, -.020f}, {.26f, 0.f, 0.f}, {1.04f, 1.f, .82f}),
+      PE(makeBox(.070f, .085f, .024f), {.055f, -.070f, -.082f}, {-.08f, .10f, .05f}),
+      PE(makeBox(.058f, .032f, .018f), {-.030f, -.062f, -.088f}, {.10f, -.08f, -.06f})}),
       scarfMat, headPiv);
 
-  /* 14. Forked horizontal red scarf (scarfMat): TWO distinct tapered
+  /* 13. Forked horizontal red scarf (scarfMat): TWO distinct tapered
    * tails streaming LEFT (figure +X -> screen left at courtyard yaw 2.85).
    * Upper tail runs nearly horizontal (~.39m lateral reach, .10m wide);
    * lower tail forks downward to dy = -.320 with ~.34m lateral reach.
@@ -357,7 +537,7 @@ Figure buildFigure(int coatMat, int darkMat, int skinMat, int hairMat, int leath
                   {.360f, -.326f, -.125f, .005f, .004f, 1}})}),
       scarfMat, scarfPiv);
 
-  /* 15. Arms: tapered dark charcoal upper sleeves + coatMat forearm
+  /* 14. Arms: tapered dark charcoal upper sleeves + coatMat forearm
    * outer tone, small shoulder caps, dark gauntlet cuffs. */
   auto armMesh = [&] {
     return merged({
@@ -383,13 +563,31 @@ Figure buildFigure(int coatMat, int darkMat, int skinMat, int hairMat, int leath
   add("cuffL", cuffMesh(), darkMat, elbLP);
   add("cuffR", cuffMesh(), darkMat, elbRP);
 
-  /* 16. Slender dark iron sword (darkMat blade + guard, leather grip,
+  /* 14b. Fingerless leather gloves + exposed skin fingertips (elbow frame). */
+  auto gloveMesh = [&] {
+    return merged({
+        P(makeCylinder(.036f, .030f, .068f, 10), {0.f, -.268f, 0.f}),
+        P(makeBox(.056f, .030f, .028f), {0.f, -.305f, -.006f}),
+        PE(makeBox(.030f, .014f, .010f), {0.f, -.285f, -.030f}, {.25f, 0.f, 0.f})});
+  };
+  auto fingerMesh = [&] {
+    return merged({
+        P(makeBox(.048f, .026f, .024f), {0.f, -.330f, -.008f}),
+        P(makeBox(.014f, .030f, .018f), {-.028f, -.322f, -.010f})});
+  };
+  add("gloveL", gloveMesh(), leatherMat, elbLP);
+  add("gloveR", gloveMesh(), leatherMat, elbRP);
+  add("fingersL", fingerMesh(), skinMat, elbLP);
+  add("fingersR", fingerMesh(), skinMat, elbRP);
+
+  /* 15. Slender dark iron sword (darkMat blade + guard, leather grip,
    * brass pommel/guard band), angled naturally down at the right side.
    * Blade width .050m, total blade length ~.75m, tip stays above ground. */
   if (withSword) {
     add("swordBlade", merged({
             PE(makeBox(.050f, .62f, .014f), {0.f, -.66f, -.045f}, {.20f, 0.f, 0.f}),
-            PES(makeCone(.025f, .13f, 4), {0.f, -1.035f, -.093f}, {kPi + .20f, 0.f, 0.f}, {1.f, 1.f, .45f})}),
+            PES(makeCone(.025f, .13f, 4), {0.f, -1.035f, -.093f}, {kPi + .20f, 0.f, 0.f}, {1.f, 1.f, .45f}),
+            PE(makeBox(.006f, .52f, .004f), {0.f, -.66f, -.053f}, {.20f, 0.f, 0.f})}),
         darkMat, elbRP);
     add("swordFitting", merged({
             PE(makeBox(.095f, .018f, .026f), {0.f, -.318f, -.015f}, {.10f, 0.f, 0.f}),
@@ -404,9 +602,10 @@ Figure buildFigure(int coatMat, int darkMat, int skinMat, int hairMat, int leath
         leatherMat, elbRP);
   }
 
-  /* 17. Legs + thigh-high boots: dark cloth thigh/shin, thigh-high boot
+  /* 16. Legs + thigh-high boots: dark cloth thigh/shin, thigh-high boot
    * upper on the hip pivot (bootTopL/R) and lower boot/foot on the knee
-   * pivot. Sole bottom is exactly 0.0000 with the leg straight. */
+   * pivot. Straps + brass buckles + heeled soles. Sole bottom is exactly
+   * 0.0000 with the leg straight. */
   auto thighMesh = [&] { return PES(makeCylinder(.060f, .047f, .42f, 12), {0.f, -.21f, 0.f}, kZero, {1.f, 1.f, .92f}); };
   auto shinMesh = [&] {
     return merged({
@@ -425,19 +624,31 @@ Figure buildFigure(int coatMat, int darkMat, int skinMat, int hairMat, int leath
         PES(makeSphere(.042f, 12, 10), {0.f, -.40f, -.008f}, kZero, {.92f, .80f, 1.15f}),
         P(makeBox(.078f, .055f, .235f), {0.f, -.4225f, -.045f}),
         PES(makeSphere(.038f, 10, 8), {0.f, -.43f, -.135f}, kZero, {.98f, .62f, 1.f}),
-        P(makeBox(.082f, .025f, .20f), {0.f, -.4475f, -.06f}),
-        P(makeBox(.070f, .045f, .055f), {0.f, -.4375f, .058f}),
+        /* heeled sole: front pad (y=-.4500) and raised arch +
+           rear heel block (y=-.4600 bottom) so the sole sits at 0.0000 */
+        P(makeBox(.082f, .020f, .165f), {0.f, -.4400f, -.065f}),
+        P(makeBox(.070f, .060f, .055f), {0.f, -.4300f, .058f}),
         P(makeTorus(.054f, .012f, 14, 6), {0.f, -.048f, 0.f}),
         P(makeBox(.022f, .042f, .012f), {0.f, -.066f, -.054f})});
+  };
+  auto bootTopBuckle = [&] {
+    return P(makeBuckle(.028f, .022f, .010f, .004f), {0.f, -.072f, -.064f});
+  };
+  auto bootBuckle = [&] {
+    return P(makeBuckle(.028f, .022f, .010f, .004f), {0.f, -.066f, -.062f});
   };
   f.legL = add("legL", thighMesh(), darkMat, legLP);
   f.legR = add("legR", thighMesh(), darkMat, legRP);
   add("bootTopL", bootTopMesh(), bootMat, legLP);
   add("bootTopR", bootTopMesh(), bootMat, legRP);
+  add("bootTopBuckleL", bootTopBuckle(), brassMat, legLP);
+  add("bootTopBuckleR", bootTopBuckle(), brassMat, legRP);
   f.kneeL = add("kneeL", shinMesh(), darkMat, kneeLP);
   f.kneeR = add("kneeR", shinMesh(), darkMat, kneeRP);
   add("bootL", bootMesh(), bootMat, kneeLP);
   add("bootR", bootMesh(), bootMat, kneeRP);
+  add("bootBuckleL", bootBuckle(), brassMat, kneeLP);
+  add("bootBuckleR", bootBuckle(), brassMat, kneeRP);
 
   return f;
 }
@@ -456,7 +667,10 @@ std::vector<Mat4> poseFigure(const Figure& f, const Vec3& origin, float yaw, con
   constexpr float kIdleLegR = -.06f;
   constexpr float kIdleTwist = .12f;
   constexpr float kIdleTilt = .045f;
-  const float idleLift = -0.16f * std::sin(kIdleLegR) - 0.88f * (1.f - std::cos(kIdleLegR));
+  /* v17: +.00793 compensates the lowered heel block (sole bottom at
+     boot-local -.4600 rather than the v15c -.4475) so the planted right
+     heel lands at exactly 0.0000. */
+  const float idleLift = -0.16f * std::sin(kIdleLegR) - 0.88f * (1.f - std::cos(kIdleLegR)) - 0.00793f;
 
   Vec3 o = origin;
   o.y += p.bobY + idleLift;
@@ -500,14 +714,14 @@ std::vector<Mat4> poseFigure(const Figure& f, const Vec3& origin, float yaw, con
     Mat4& dst = out[(size_t)i];
     if (nm == "armL") dst = armLMat;
     else if (nm == "armR") dst = armRMat;
-    else if (nm == "elbowL" || nm == "cuffL") dst = elbowLMat;
-    else if (nm == "elbowR" || nm == "cuffR") dst = elbowRMat;
+    else if (nm == "elbowL" || nm == "cuffL" || nm == "gloveL" || nm == "fingersL") dst = elbowLMat;
+    else if (nm == "elbowR" || nm == "cuffR" || nm == "gloveR" || nm == "fingersR") dst = elbowRMat;
     else if (nm == "swordBlade" || nm == "swordFitting" || nm == "swordGuard" || nm == "swordGrip")
       dst = elbowRMat; /* sword rides the right-elbow frame unchanged */
-    else if (nm == "legL" || nm == "bootTopL") dst = legLMat;
-    else if (nm == "legR" || nm == "bootTopR") dst = legRMat;
-    else if (nm == "kneeL" || nm == "bootL") dst = kneeLMat;
-    else if (nm == "kneeR" || nm == "bootR") dst = kneeRMat;
+    else if (nm == "legL" || nm == "bootTopL" || nm == "bootTopBuckleL") dst = legLMat;
+    else if (nm == "legR" || nm == "bootTopR" || nm == "bootTopBuckleR") dst = legRMat;
+    else if (nm == "kneeL" || nm == "bootL" || nm == "bootBuckleL") dst = kneeLMat;
+    else if (nm == "kneeR" || nm == "bootR" || nm == "bootBuckleR") dst = kneeRMat;
     else if (nm == "scarfTail") dst = scarfTailMat;
     else dst = base * upper * T(part.pivot); /* upper-body static in figure space */
   }
