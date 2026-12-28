@@ -82,13 +82,21 @@ Figure buildFigure(int coatMat, int darkMat, int skinMat, int hairMat, int leath
           PE(makeBox(.052f, .28f, .018f), {0.f, -.16f, -.132f}, {.13f, 0.f, 0.f})}),
       coatMat, torsoPiv);
 
-  /* Belt: slim dark-leather torus hugging the elliptical waist, two side
-   * hip pouches and one small forward-left pouch with a flap to break up
-   * the flat tan coat front. The torus ring already lies in XZ (flat,
-   * axis +Y), so no X rotation — only an elliptical squash. All leather;
-   * the brass buckle is its own part. */
+  /* Belt (v14): dark cloth/leather waist band + two dark keeper straps,
+   * moved from leatherMat to darkMat so the waist is the darkest of the
+   * torso's luminance bands. The torus ring already lies in XZ (flat,
+   * axis +Y), so no X rotation — only an elliptical squash. The warm
+   * leather hip pouches are now their own part, and the brass buckle
+   * stays separate. */
   add("belt", merged({
           PES(makeTorus(.115f, .022f, 16, 6), {0.f, .045f, 0.f}, kZero, {1.07f, 1.f, .76f}),
+          PE(makeBox(.042f, .15f, .018f), {-.088f, -.012f, -.098f}, {0.f, .22f, 0.f}),
+          PE(makeBox(.042f, .15f, .018f), {.088f, -.012f, -.098f}, {0.f, -.22f, 0.f})}),
+      darkMat, torsoPiv);
+
+  /* Warm leather hip pouches (split out of belt so darkMat covers the
+   * waistband while the pouches keep a warmer mid-tone band). */
+  add("pouches", merged({
           P(makeBox(.07f, .09f, .05f), {-.14f, .02f, -.005f}),
           P(makeBox(.07f, .09f, .05f), {.14f, .02f, -.005f}),
           P(makeBox(.058f, .078f, .046f), {-.105f, -.005f, -.082f}),
@@ -99,6 +107,26 @@ Figure buildFigure(int coatMat, int darkMat, int skinMat, int hairMat, int leath
    * torso front there ~ -.095): back face embedded, front face proud. */
   add("buckle", P(makeBox(.06f, .042f, .025f), {0.f, .045f, -.10f}),
       brassMat, torsoPiv);
+
+  /* Layered dark vest + shoulder mantle (v14, darkMat): two front chest
+   * panels flanking the coat placket, angled lapels framing the scarf, a
+   * shoulder yoke, angled front shoulder tabs and two lower waist panels.
+   * Coat mat stays visible as the central placket, side seams, sleeves
+   * and skirt, so the torso shows >=3 distinct luminance bands (dark
+   * vest/mantle/belt, mid-dark coat, warm leather pouches + brass buckle).
+   * All slats are closed boxes seated proud of the elliptical chest
+   * (x radii ~.172 top / .139 waist, z ~.115 / .094). */
+  add("vest", merged({
+          PE(makeBox(.082f, .32f, .028f), {-.072f, .255f, -.108f}, {0.f, .14f, 0.f}),
+          PE(makeBox(.082f, .32f, .028f), {.072f, .255f, -.108f}, {0.f, -.14f, 0.f}),
+          PE(makeBox(.048f, .18f, .020f), {-.050f, .335f, -.118f}, {0.f, .26f, -.10f}),
+          PE(makeBox(.048f, .18f, .020f), {.050f, .335f, -.118f}, {0.f, -.26f, .10f}),
+          P(makeBox(.37f, .075f, .20f), {0.f, .405f, -.015f}),
+          PE(makeBox(.095f, .13f, .030f), {-.115f, .325f, -.085f}, {0.f, .32f, 0.f}),
+          PE(makeBox(.095f, .13f, .030f), {.115f, .325f, -.085f}, {0.f, -.32f, 0.f}),
+          PE(makeBox(.072f, .14f, .026f), {-.070f, .105f, -.092f}, {0.f, .14f, 0.f}),
+          PE(makeBox(.072f, .14f, .026f), {.070f, .105f, -.092f}, {0.f, -.14f, 0.f})}),
+      darkMat, torsoPiv);
 
   /* Backpack at +Z, high and snug on the back: body, bedroll across the
    * top, front flap with slim straps. */
@@ -118,17 +146,22 @@ Figure buildFigure(int coatMat, int darkMat, int skinMat, int hairMat, int leath
 
   /* Dark cloak/cape panel (dark cloth) from the shoulders down to mid-calf
    * behind the torso, tapering slightly outward (.39 shoulder band -> .46
-   * hem) and draping back over the pack (+Z). Built from three closed thin
-   * slabs so it reads from any yaw with single-sided dark cloth: a shoulder
-   * yoke, an angled upper fall clearing the bedroll, and a gently flared
-   * lower fall. Every vertex stays at figure z >= +.04 (behind torso/hair/
-   * face, so no occlusion from a front-low camera) and figure y >= .40
-   * (well clear of the boots and ground). Shares torsoPiv: static with the
-   * coat. One part, darkMat. */
+   * hem) and draping back over the pack (+Z). v14: the lower fall is split
+   * into two gently V-folded panels (Rz +/- .06) with two inner lining
+   * strips along the front edges, so differing facet normals break up the
+   * flat slab read and the layered dark lining shows from 3/4 yaws. Built
+   * from closed thin slabs so it reads from any yaw with single-sided dark
+   * cloth. Every vertex stays at figure z >= +.04 (behind torso/hair/face,
+   * so no occlusion from a front-low camera) and figure y >= .39 (well
+   * clear of the boots and ground). Shares torsoPiv: static with the coat.
+   * One part, darkMat. */
   add("cloak", merged({
           P(makeBox(.39f, .055f, .18f), {0.f, .43f, .13f}),
           PE(makeBox(.38f, .24f, .026f), {0.f, .30f, .29f}, {-.55f, 0.f, 0.f}),
-          PE(makeBox(.46f, .78f, .024f), {0.f, -.19f, .37f}, {-.05f, 0.f, 0.f})}),
+          PE(makeBox(.23f, .78f, .024f), {-.115f, -.19f, .40f}, {-.05f, 0.f, .06f}),
+          PE(makeBox(.23f, .78f, .024f), {.115f, -.19f, .40f}, {-.05f, 0.f, -.06f}),
+          PE(makeBox(.055f, .72f, .018f), {-.20f, -.17f, .365f}, {-.05f, 0.f, .06f}),
+          PE(makeBox(.055f, .72f, .018f), {.20f, -.17f, .365f}, {-.05f, 0.f, -.06f})}),
       darkMat, torsoPiv);
 
   /* Head group shares pivot (0,1.50,0): skin (with a tiny nose wedge
@@ -203,6 +236,21 @@ Figure buildFigure(int coatMat, int darkMat, int skinMat, int hairMat, int leath
           PES(makeSphere(.055f, 12, 8), {-.006f, -.178f, .108f}, kZero, {1.35f, .52f, .5f})}),
       hairMat, headPiv);
 
+  /* Subtle dark brow/nose-side shadow wedges + thin sideburn locks (v14,
+   * darkMat, headPiv) to give the pale face plane some structure at larger
+   * scales. All samples stay OUTSIDE the protected face zones: the brow
+   * wedges' lowest edge is y >= +.1177 (> eye zone top +.115), while the
+   * nose-side shadows and sideburns keep inner |x| >= .0625 (> eye zone
+   * .060 and central lower face .058). Dense-zone sampling stays 0. */
+  add("faceDetail", merged({
+          PE(makeBox(.046f, .012f, .008f), {-.026f, .126f, -.096f}, {0.f, 0.f, .10f}),
+          PE(makeBox(.046f, .012f, .008f), {.026f, .126f, -.096f}, {0.f, 0.f, -.10f}),
+          PE(makeBox(.012f, .045f, .010f), {-.069f, .095f, -.075f}, {0.f, .10f, 0.f}),
+          PE(makeBox(.012f, .045f, .010f), {.069f, .095f, -.075f}, {0.f, -.10f, 0.f}),
+          PE(makeBox(.014f, .125f, .016f), {-.076f, .040f, -.078f}, {0.f, .10f, .05f}),
+          PE(makeBox(.014f, .125f, .016f), {.076f, .040f, -.078f}, {0.f, -.10f, -.05f})}),
+      darkMat, headPiv);
+
   /* Hood: small open shoulder-cape cone BEHIND the neck, tilted back.
    * At rest the whole cone stays at z >= -0.048 in figure space
    * (face plane ~-0.091, nose tip ~-0.108), so the face is fully
@@ -219,22 +267,20 @@ Figure buildFigure(int coatMat, int darkMat, int skinMat, int hairMat, int leath
           PE(makeBox(.075f, .26f, .024f), {.032f, -.205f, -.112f}, {-.05f, 0.f, .02f})}),
       scarfMat, headPiv);
 
-  /* Scarf tail: two ends of the wrapped scarf in one mesh, widths kept
-   * .09/.075/.055 and joint corner gaps <=.001. Box 0 is the short
-   * back-hanging end (+Z, Rx .71/Ry .53) so the ridge companion still
-   * shows red down the back; boxes 1-2 are the long streaming end
-   * sweeping around the figure's RIGHT side (+X, since facing -Z) and
-   * down its front-right, so at hero courtyard yaw 2.85 the red
-   * streams LEFT and down on screen (v10's back-left tip read as a
-   * short right-pointing stub). Tip local (+.219,-.354,-.215):
-   * horiz .307, dy -.354; screen (-.296,-.344) ~49deg down-left at
-   * yaw 2.85 and (+.106,-.112) ~43deg down-right at ridge yaw 1.06
-   * (best vertical compromise across the two ~80deg-apart camera
-   * baselines). `scarfSway` still adds Rx. */
+  /* Scarf tail: two ends of the wrapped scarf in one mesh. v14: widths
+   * widened ~1.25x (.09/.075/.055 -> .11/.09/.068) so the red ribbon stays
+   * >=8px wide at the 360px courtyard scale; box positions and Euler
+   * angles are untouched, so joint gaps stay <=.01 and the streaming
+   * direction/dy are preserved. Box 0 is the short back-hanging end
+   * (+Z, Rx .71/Ry .53) so the ridge companion still shows red down the
+   * back; boxes 1-2 are the long streaming end sweeping around the
+   * figure's RIGHT side (+X, since facing -Z) and down its front-right,
+   * so at hero courtyard yaw 2.85 the red streams LEFT and down on screen.
+   * `scarfSway` still adds Rx. */
   f.scarfTail = add("scarfTail", merged({
-                      PE(makeBox(.09f, .02f, .211f), {.0811f, -.0897f, .0828f}, {.7078f, .5308f, 0.f}),
-                      PE(makeBox(.075f, .02f, .2525f), {.175f, -.0918f, -.0562f}, {.7455f, 2.4503f, 0.f}),
-                      PE(makeBox(.055f, .02f, .1815f), {.224f, -.2717f, -.178f}, {1.1438f, -3.0008f, 0.f})}),
+                      PE(makeBox(.11f, .02f, .211f), {.0711f, -.0897f, .0828f}, {.7078f, .5308f, 0.f}),
+                      PE(makeBox(.09f, .02f, .2525f), {.175f, -.0918f, -.0562f}, {.7455f, 2.4503f, 0.f}),
+                      PE(makeBox(.068f, .02f, .1815f), {.224f, -.2717f, -.178f}, {1.1438f, -3.0008f, 0.f})}),
                     scarfMat, {-.10f, 1.465f, .10f});
 
   /* Arms: slim coat sleeves + small shoulder pads; elbow group adds
@@ -255,20 +301,37 @@ Figure buildFigure(int coatMat, int darkMat, int skinMat, int hairMat, int leath
   f.elbowL = add("elbowL", elbowMesh(), coatMat, elbLP);
   f.elbowR = add("elbowR", elbowMesh(), coatMat, elbRP);
 
-  /* Sword in the right hand, point DOWN: three single-material parts
+  /* Dark sleeve cuffs (v14, darkMat) riding the elbow frames: a flared
+   * wrist torus + a short dark gauntlet sleeve over the cuff/hand joint,
+   * breaking up the flat coat forearm into a layered dark wrist band. */
+  auto cuffMesh = [&] {
+    return merged({
+        P(makeTorus(.040f, .011f, 12, 6), {0.f, -.205f, 0.f}),
+        P(makeCylinder(.041f, .038f, .095f, 12), {0.f, -.215f, 0.f})});
+  };
+  add("cuffL", cuffMesh(), darkMat, elbLP);
+  add("cuffR", cuffMesh(), darkMat, elbRP);
+
+  /* Sword in the right hand, point DOWN: four single-material parts
    * sharing the elbowR frame. Geometry is relative to that pivot (hand
    * at y=-.258): leather grip through the fist, wide brass guard +
-   * pommel, and a wider/thicker blade (~0.62m incl. tip) tilting
-   * forward 0.18 rad so it catches light clear of the leg silhouette. */
+   * pommel, dark crossguard with quillon tips for a crisp 360px read,
+   * and a slightly longer/thinner blade (~.69m incl. tip) tilting
+   * forward .18 rad so it catches light clear of the leg silhouette. */
   if (withSword) {
     add("swordBlade", merged({
-            PE(makeBox(.042f, .52f, .018f), {0.f, -.61f, -.055f}, {.18f, 0.f, 0.f}),
-            PES(makeCone(.030f, .10f, 4), {0.f, -.918f, -.108f}, {kPi + .18f, 0.f, 0.f}, {1.f, 1.f, .45f})}),
+            PE(makeBox(.032f, .58f, .014f), {0.f, -.64f, -.055f}, {.18f, 0.f, 0.f}),
+            PES(makeCone(.022f, .11f, 4), {0.f, -.979f, -.117f}, {kPi + .18f, 0.f, 0.f}, {1.f, 1.f, .45f})}),
         metalMat, elbRP);
     add("swordFitting", merged({
             PE(makeBox(.13f, .024f, .036f), {0.f, -.33f, -.018f}, {.10f, 0.f, 0.f}),
             P(makeSphere(.026f, 10, 8), {0.f, -.205f, -.004f})}),
         brassMat, elbRP);
+    add("swordGuard", merged({
+            PE(makeBox(.17f, .022f, .030f), {0.f, -.342f, -.022f}, {.10f, 0.f, 0.f}),
+            PE(makeBox(.022f, .048f, .022f), {-.080f, -.342f, -.022f}, {.10f, 0.f, 0.f}),
+            PE(makeBox(.022f, .048f, .022f), {.080f, -.342f, -.022f}, {.10f, 0.f, 0.f})}),
+        darkMat, elbRP);
     add("swordGrip", PE(makeCylinder(.015f, .015f, .105f, 10), {0.f, -.27f, -.006f}, {.10f, 0.f, 0.f}),
         leatherMat, elbRP);
   }
@@ -348,9 +411,9 @@ std::vector<Mat4> poseFigure(const Figure& f, const Vec3& origin, float yaw, con
     Mat4& dst = out[(size_t)i];
     if (nm == "armL") dst = armLMat;
     else if (nm == "armR") dst = armRMat;
-    else if (nm == "elbowL") dst = elbowLMat;
-    else if (nm == "elbowR") dst = elbowRMat;
-    else if (nm == "swordBlade" || nm == "swordFitting" || nm == "swordGrip")
+    else if (nm == "elbowL" || nm == "cuffL") dst = elbowLMat;
+    else if (nm == "elbowR" || nm == "cuffR") dst = elbowRMat;
+    else if (nm == "swordBlade" || nm == "swordFitting" || nm == "swordGuard" || nm == "swordGrip")
       dst = elbowRMat; /* sword rides the right-elbow frame unchanged */
     else if (nm == "legL") dst = legLMat;
     else if (nm == "legR") dst = legRMat;
