@@ -19,12 +19,15 @@ namespace aa {
                      (s=-0.161/-0.273) seat exactly on it; smooth snowy
                      shoulder continues to s ~= 0.72 +/- 0.10
                      (ridge-frame sheet, no world-grid staircase);
-     s > +0.50       CONNECTED layered dark mat-3 mountain wall with 4 stepped
-                     angular rock faces + 4 embedded angular rock ribs rising
-                     off the top/right frame edge; mat-4 snow shelves/drifts
-                     climb continuously from the ledge shoulder up the wall
-                     (s ~= 0.6..3.0), so no detached floating snow-capped
-                     crags remain (p5 upper-right snowy mountain slope);
+     s > +0.50       CONNECTED layered dark mat-3 mountain wall (85x37 shared
+                     jittered (t,s) grid, 4 stepped angular rock faces + 4
+                     embedded angular rock ribs, 3 moon-tilted dark-blue-grey
+                     strata facet tones) rising off the top/right frame edge;
+                     ~45 small angular mat-4 wind-drifted snow patches/gullies
+                     on the exact wall grid (+0.055..0.075 m, never floating)
+                     with >=1-cell dark rock channels between them leave ~73%
+                     of the mountain face as dark textured rock (p5/p7),
+                     replacing v23's two giant flat white snow sheets;
      s < -0.50       sheer precipice: the snow sheet terminates at the s=-0.50
                      lip; cornice lip and mat-23 ice apron share one lip height
                      function lipYAt() with a 2 cm overlap (no black seam);
@@ -57,11 +60,13 @@ namespace aa {
      [11] faceted hanging ice cliff (5 columns + icicle teeth + chunks) mat 23
           (watertight CCW solids; s <= -0.232, never enters the corridor),
      [12] dark navy abyss floor mat 2 (y ~= -16, 96x96 m),
-     [13] connected layered dark mountain wall (4 stepped angular rock faces
-          + 4 embedded rock ribs) + 4 watertight CCW rock buttresses mat 3,
-     [14] connected mat-4 snow shelves/drifts on the exact wallVertex() grid
-          climbing from the ledge shoulder up the mountain wall (on-mask quads
-          only, +0.08 m above the rock, no floating caps or buried specks).
+     [13] connected layered dark mountain wall (85x37 jittered grid, 3 strata
+          facet tones, 4 stepped angular rock faces + 4 embedded rock ribs)
+          + 4 watertight CCW rock buttresses mat 3,
+     [14] ~45 small angular wind-drifted mat-4 snow patches/gullies on the
+          exact wallVertex() grid (+0.055..0.075 m above the +/-5 cm rock
+          jitter, >=1-cell dark rock channels between patches, varied drift
+          facet normals; no giant flat sheets, floating caps or buried specks).
    Exact mat order: 4 4 23 23 3 3 3 3 3 2 2 23 2 3 4.
    firePos is {0,0,0} (unused; World treats the headlamp separately).
    No colliders on the slope.

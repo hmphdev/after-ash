@@ -232,8 +232,10 @@ float hash01(int i, int k) {
 /* Flat-shaded triangle with EXPLICIT CCW winding (no orientation heuristic). */
 /* Vertices are passed BY VALUE: push_back may reallocate m.pos, so binding
    references to existing mesh vertices would dangle mid-function. */
-void appendFixedTri(Mesh& m, Vec3 a, Vec3 b, Vec3 c) {
-  Vec3 n = (b - a).cross(c - a);
+/* Same CCW triangle, but with an explicit shading normal (used to give the
+   mat-3 mountain strata and mat-4 wind drifts 2-3 distinct moon-facing facet
+   tones without changing winding or breaking watertightness). */
+void appendFixedTri(Mesh& m, Vec3 a, Vec3 b, Vec3 c, Vec3 n) {
   const float l = n.length();
   if (l < 1e-8f) return;
   n = n / l;
@@ -242,6 +244,12 @@ void appendFixedTri(Mesh& m, Vec3 a, Vec3 b, Vec3 c) {
   m.nrm.push_back(n); m.nrm.push_back(n); m.nrm.push_back(n);
   m.uv.push_back({0.f, 0.f}); m.uv.push_back({1.f, 0.f}); m.uv.push_back({0.5f, 1.f});
   m.idx.push_back(base); m.idx.push_back(base + 1u); m.idx.push_back(base + 2u);
+}
+void appendFixedTri(Mesh& m, Vec3 a, Vec3 b, Vec3 c) {
+  Vec3 n = (b - a).cross(c - a);
+  const float l = n.length();
+  if (l < 1e-8f) return;
+  appendFixedTri(m, a, b, c, n / l);
 }
 
 /* Quad with normal (p10-p00) x (p01-p00); two CCW triangles, split on an
@@ -469,50 +477,140 @@ void appendShard(Mesh& m, const Vec3& base, const Vec3& uDir, const Vec3& vDir,
    mat-4 snow shelves. Both items evaluate the EXACT same wallVertex() so snow
    can never be buried under a coarser rock triangulation (v23's first pass
    produced detached white islands from that mismatch) nor float above it. */
-constexpr int kWallNT = 57, kWallNS = 25, kSnowRows = 12;
+constexpr int kWallNT = 85, kWallNS = 37;
+constexpr int kWallCT = kWallNT - 1, kWallCS = kWallNS - 1;
 
 Vec3 wallVertex(int it, int is, const RidgeNoise& noise) {
   const float t = -0.10f + 1.25f * (float)it / (float)(kWallNT - 1);
   const float along = t * kSegLen;
   const float s = 0.50f + (5.60f - 0.50f) * (float)is / (float)(kWallNS - 1);
-  const float px = kAx + kDirU.x * along + kDirV.x * s;
-  const float pz = kAz + kDirU.y * along + kDirV.y * s;
-  float h = wallBaseY(px, pz, along, s, noise);
+  /* Deterministic in-plane jitter (<0.32 cell) skews every wall/snow quad into
+     angular rock facets and wind-drift edges instead of a rigid checkerboard;
+     shared by the mat-3 wall and mat-4 snow patches, zero at the ledge seam. */
+  const float jw = smoothstep01((s - 0.85f) / 0.30f);
+  const float dt = (1.25f / (float)(kWallNT - 1)) * kSegLen;
+  const float ds = (5.60f - 0.50f) / (float)(kWallNS - 1);
+  const float alongJ = along + (hash01(it + 17, is + 41) - 0.5f) * 0.62f * dt * jw;
+  const float sJ = s + (hash01(it + 53, is + 23) - 0.5f) * 0.62f * ds * jw;
+  const float px = kAx + kDirU.x * alongJ + kDirV.x * sJ;
+  const float pz = kAz + kDirU.y * alongJ + kDirV.y * sJ;
+  float h = wallBaseY(px, pz, alongJ, sJ, noise);
   /* Sharp facet jitter breaks the planar read into angular rock faces;
      zero near the snow junction so the ledge seam stays clean. */
-  h += (hash01(it, is + 31) - 0.5f) * 0.10f
-     * smoothstep01((s - 0.85f) / 0.25f);
+  h += (hash01(it, is + 31) - 0.5f) * 0.10f * smoothstep01((s - 0.85f) / 0.25f);
   return {px, h, pz};
 }
 
-/* Connected snow-shelf mask on the shared (t,s) wall grid. Only cells whose
-   four corners are all `onSnow` emit a mat-4 quad, so the snow shelves have
-   clean angular edges with NO buried off-mask snow peeking through steep rock
-   faces (the cause of v23's floating white specks). The lower boundary
-   climbs at high t so the dark abyss band (y >= 0.72) stays dark; the upper
-   snowline undulates and three angular windows let dark mat-3 rock faces
-   break through the snowy mountain slope (p5). */
-bool onSnow(int it, int is) {
+/* Envelope of the mountain face where wind-drifted snow may settle. The lower
+   boundary climbs at high t so the mountain snow never spills into the dark
+   abyss band (y >= 0.72); the upper snowline undulates with along. */
+bool inSnowEnvelope(int it, int is) {
   const float t = -0.10f + 1.25f * (float)it / (float)(kWallNT - 1);
   const float along = t * kSegLen;
-  const float ds = (5.60f - 0.50f) / (float)(kWallNS - 1);
-  /* Lower snow boundary climbs smoothly up the wall at high t so the
-     mountain snow never spills into the dark abyss band (y >= 0.72). */
-  const float isMinF = 1.0f + smoothstep01((t - 0.66f) / 0.10f)
-                             + smoothstep01((t - 0.79f) / 0.11f)
-                             + smoothstep01((t - 0.92f) / 0.12f);
+  const float isMinF = 1.5f * (1.0f + smoothstep01((t - 0.66f) / 0.10f)
+                                    + smoothstep01((t - 0.79f) / 0.11f)
+                                    + smoothstep01((t - 0.92f) / 0.12f));
   const int isMin = (int)std::lround(isMinF);
+  const float ds = (5.60f - 0.50f) / (float)(kWallNS - 1);
   const float base = 1.20f + 0.45f * smoothstep01(t / 0.90f);
   const float sSnow = base
                     + 0.25f * std::sin(along * 0.85f + 0.3f)
                     + 0.12f * std::sin(along * 2.1f - 0.5f);
-  const int snowRow = std::max(4, std::min(11,
+  const int snowRow = std::max(6, std::min(20,
       (int)std::lround((sSnow - 0.50f) / ds)));
-  if (is < isMin || is > snowRow) return false;
-  const int rockCenters[3][2] = {{9, 6}, {23, 7}, {38, 6}};
-  for (const auto& rc : rockCenters)
-    if (std::fabs(it - rc[0]) <= 1 && std::fabs(is - rc[1]) <= 1) return false;
-  return true;
+  return is >= isMin && is <= snowRow && it >= 3 && it <= kWallCT - 3;
+}
+
+/* w24: break v23's two enormous connected mat-4 white sheets into ~30-50 small
+   angular wind-drifted patches on the mat-3 rock wall (~65-75% dark rock).
+   A deterministic brick lattice of shear-rotated jagged diamond drifts paints
+   cell ids on the exact shared (t,s) wall grid. Each drift is packed greedily
+   so no snow cell is 4-adjacent to an earlier drift: a >=1-cell dark mat-3
+   rock gully always separates patches (no giant flat white sheets). */
+std::vector<int> buildSnowPatchMap() {
+  std::vector<int> id((size_t)kWallCT * kWallCS, -1);
+  constexpr int kRows[4] = {2, 5, 8, 11};
+  int nextId = 0;
+  for (int ri = 0; ri < 4; ++ri) {
+    const int cs = kRows[ri];
+    const int ct0 = 3 + (ri & 1) * 3;
+    for (int ct = ct0; ct <= kWallCT - 3; ct += 5) {
+      const float h0 = hash01(ct, cs + 71);
+      const float h1 = hash01(ct + 13, cs + 37);
+      const float h2 = hash01(ct + 29, cs + 53);
+      const float h3 = hash01(ct + 47, cs + 97);
+      if (h0 < 0.14f) continue; /* bare dark rock sites */
+      const float cit = (float)ct + (h1 - 0.5f) * 1.8f;
+      const float cis = (float)cs + (h2 - 0.5f) * 0.85f;
+      const float rt = 2.50f + 1.50f * h3;
+      const float rs = 1.20f + 0.80f * h1;
+      const float shear = 0.55f + 0.55f * (h2 - 0.5f);
+      /* Snapshot previously placed drifts: a new drift keeps its own
+         contiguous jagged cells while staying 4-neighbour clear of older ones. */
+      const std::vector<int> frozen = id;
+      std::vector<std::pair<int, int>> cells;
+      for (int it = std::max(0, (int)std::floor(cit - rt * 2.5f));
+           it <= std::min(kWallCT - 1, (int)std::ceil(cit + rt * 2.5f)); ++it)
+        for (int is = std::max(0, (int)std::floor(cis - rs * 2.5f));
+             is <= std::min(kWallCS - 1, (int)std::ceil(cis + rs * 2.5f)); ++is) {
+          if (!inSnowEnvelope(it, is)) continue;
+          const float di = ((float)it - cit) / rt;
+          const float dj = ((float)is - cis) / rs;
+          const float u = di + shear * dj;
+          /* Angular wind-drifted diamond/octagon with cell-scale jagged edges */
+          const float shape = 0.52f * std::fabs(u) + 0.62f * std::fabs(dj)
+                            + 0.22f * std::fabs(u - dj);
+          const float jag = 0.34f * (hash01(it + 101, is + 59) - 0.5f);
+          if (shape + jag < 1.0f) cells.push_back({it, is});
+        }
+      /* Greedy acceptance: 4-neighbour gap from every previously placed
+         drift, so every patch is an isolated angular wind-drifted island. */
+      bool added = false;
+      for (const auto& c : cells) {
+        const int it = c.first, is = c.second;
+        if (id[(size_t)it * kWallCS + is] >= 0) continue;
+        const int nb[4][2] = {{it - 1, is}, {it + 1, is}, {it, is - 1}, {it, is + 1}};
+        bool touches = false;
+        for (const auto& d : nb) {
+          if (d[0] >= 0 && d[0] < kWallCT && d[1] >= 0 && d[1] < kWallCS
+              && frozen[(size_t)d[0] * kWallCS + d[1]] >= 0) { touches = true; break; }
+        }
+        if (touches) continue;
+        id[(size_t)it * kWallCS + is] = nextId;
+        added = true;
+      }
+      if (added) ++nextId;
+    }
+  }
+  return id;
+}
+
+/* 3 intermediate dark-blue-grey rock strata facet tones on the mat-3 wall:
+   moonward-tilted, neutral and recessed normals catch moonlight differently so
+   the mountain strata read as textured rock instead of flat black cutouts. */
+Vec3 strataNormal(const Vec3& ng, int it, int is) {
+  const float h = hash01(it / 2 + 7, is / 2 + 19);
+  const float bandF = 0.5f + 0.5f * std::sin(is * 0.95f + it * 0.13f + h * 0.45f);
+  const int band = bandF < 0.30f ? 0 : (bandF < 0.64f ? 1 : 2);
+  const float bias[3] = {0.28f, 0.50f, 0.78f};
+  const float jitter = 0.08f * (hash01(it, is + 211) - 0.5f);
+  const Vec3 uDir{kDirU.x, 0.f, kDirU.y};
+  return (ng + uDir * (bias[band] + jitter)
+            + Vec3{0.f, 0.22f + 0.06f * (float)band, 0.f}).normalized();
+}
+
+/* Wind-drifted snow facet normal: mostly up (keeps snow reading bright) but
+   follows the wall slope and tilts slightly away from the moon so drifts vary
+   in tone instead of forming one pure-white flat sheet. */
+Vec3 driftNormal(const Vec3& ng, int it, int is) {
+  const float h = hash01(it / 4 + 313, is / 4 + 127);   /* per-drift tone */
+  const float f = hash01(it * 3 + 17, is * 5 + 29) - 0.5f; /* facet tone */
+  const float g = hash01(it + 71, is + 43) - 0.5f;
+  const Vec3 uDir{kDirU.x, 0.f, kDirU.y};
+  const Vec3 vDir{kDirV.x, 0.f, kDirV.y};
+  return (Vec3{0.f, 0.50f + 0.16f * h, 0.f} + ng * 0.45f
+          - uDir * (0.10f + 0.24f * h + 0.18f * f)
+          + vDir * (0.12f * g)).normalized();
 }
 
 } /* namespace */
@@ -943,14 +1041,16 @@ Environment buildRidge(Rng& rng) {
     const Vec3 vDir{kDirV.x, 0.f, kDirV.y};
     {
       Mesh wall;
-      for (int it = 0; it < kWallNT - 1; ++it)
-        for (int is = 0; is < kWallNS - 1; ++is) {
+      for (int it = 0; it < kWallCT; ++it)
+        for (int is = 0; is < kWallCS; ++is) {
           const Vec3 p0 = wallVertex(it, is, noise);
           const Vec3 p1 = wallVertex(it, is + 1, noise);
           const Vec3 p2 = wallVertex(it + 1, is, noise);
           const Vec3 p3 = wallVertex(it + 1, is + 1, noise);
-          appendFixedTri(wall, p0, p2, p1);
-          appendFixedTri(wall, p1, p2, p3);
+          const Vec3 n0 = (p2 - p0).cross(p1 - p0).normalized();
+          const Vec3 n1 = (p2 - p1).cross(p3 - p1).normalized();
+          appendFixedTri(wall, p0, p2, p1, strataNormal(n0, it, is));
+          appendFixedTri(wall, p1, p2, p3, strataNormal(n1, it, is));
         }
       appendMesh(rockSlope, wall);
     }
@@ -985,39 +1085,31 @@ Environment buildRidge(Rng& rng) {
             {1.f, 1.f, 1.f}, kMatRock, false);
   }
 
-  /* ---- connected snowy mountain slope (mat 4) ------------------------
-     ONE continuous set of mat-4 snow shelves built on the EXACT mat-3
-     wallVertex() grid (+0.08 m, always above the +/-5 cm rock facet jitter),
-     climbing from behind the walkable ledge up to the top/right frame edge.
-     Three angular rock windows + the 4 dark rock ribs let mat-3 faces break
-     through the snow (p5), replacing v21's 10 isolated crag caps that read
-     as floating snow-capped blobs in the dark sky. Every quad is +Y CCW. */
+  /* ---- broken wind-drifted snow patches on the mountain wall (mat 4) ----
+     ~30-50 small angular mat-4 patches built on the EXACT mat-3 wallVertex()
+     grid (+0.055..0.075 m, always above the +/-5 cm rock jitter), separated
+     by dark mat-3 rock gullies/strata so the mountain face reads as ~65-75%
+     textured dark rock with snow caught in ledges and drifts (p5/p7), not
+     two enormous flat pure-white polygonal sheets. Every quad is +Y CCW. */
   {
+    const std::vector<int> snowMap = buildSnowPatchMap();
     Mesh shelves;
     auto snowVertex = [&](int it, int is) -> Vec3 {
       Vec3 p = wallVertex(it, is, noise);
-      p.y += 0.08f;
+      p.y += 0.055f + 0.020f * hash01(it + 61, is + 89);
       return p;
     };
-    for (int it = 0; it < kWallNT - 1; ++it)
-      for (int is = 0; is < kSnowRows - 1; ++is) {
-        if (!onSnow(it, is) || !onSnow(it + 1, is)
-            || !onSnow(it, is + 1) || !onSnow(it + 1, is + 1)) continue;
+    for (int it = 0; it < kWallCT; ++it)
+      for (int is = 0; is < kWallCS; ++is) {
+        if (snowMap[(size_t)it * kWallCS + is] < 0) continue;
         const Vec3 p0 = snowVertex(it, is);
         const Vec3 p1 = snowVertex(it, is + 1);
         const Vec3 p2 = snowVertex(it + 1, is);
         const Vec3 p3 = snowVertex(it + 1, is + 1);
-        const uint32_t base = (uint32_t)shelves.pos.size();
-        shelves.pos.push_back(p0); shelves.pos.push_back(p1);
-        shelves.pos.push_back(p2); shelves.pos.push_back(p3);
-        for (int k = 0; k < 4; ++k) {
-          shelves.nrm.push_back({0.f, 1.f, 0.f});
-          shelves.uv.push_back({shelves.pos[base + k].x / 3.f,
-                                shelves.pos[base + k].z / 3.f});
-        }
-        shelves.idx.push_back(base);     shelves.idx.push_back(base + 2);
-        shelves.idx.push_back(base + 1); shelves.idx.push_back(base + 1);
-        shelves.idx.push_back(base + 2); shelves.idx.push_back(base + 3);
+        const Vec3 n0 = (p2 - p0).cross(p1 - p0).normalized();
+        const Vec3 n1 = (p2 - p1).cross(p3 - p1).normalized();
+        appendFixedTri(shelves, p0, p2, p1, driftNormal(n0, it, is));
+        appendFixedTri(shelves, p1, p2, p3, driftNormal(n1, it, is));
       }
     addItem(env, std::move(shelves), {0.f, 0.f, 0.f}, {0.f, 0.f, 0.f},
             {1.f, 1.f, 1.f}, kMatSnow, false);
