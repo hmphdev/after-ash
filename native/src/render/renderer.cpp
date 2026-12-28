@@ -165,7 +165,7 @@ float sparkHash(vec3 p){
   return fract(sin(dot(p, vec3(127.1, 311.7, 74.7)))*43758.5453123);
 }
 /* Deterministic value-noise FBM for snow/ground detail (3 octaves,
-   lacunarity 2.0, gain 0.5, normalized by the 0.875 weight sum). Sin-hash
+   lacunarity 2.03, gain 0.5, normalized by the 0.875 weight sum). Sin-hash
    like sparkHash: cell coords are vWorldPos.xz*3.1 (tens of metres), so
    fract() precision is acceptable for detail shading only. World-space
    anchored, hence static under camera motion (no swimming). */
@@ -207,7 +207,9 @@ vec3 perturbNormal(vec3 N, vec3 nmap){
 }
 float shadowVisibility(vec3 worldPos, vec3 nrm){
   /* Moon-only PCF: receiver offset along the shading normal, then a 3x3
-     texel kernel (~1.5 texel radius); outside the shadow map -> lit. */
+     texel kernel (~1.875 texel radius, 1.25x softer penumbra than v11's
+     1.5); outside the shadow map -> lit. Bias/receiver offset unchanged
+     to keep acne and peter-panning stable. */
   if(uShadowEnabled < 0.5) return 1.0;
   float ndl = clamp(dot(nrm, uMoonDir), 0.0, 1.0);
   float slope = clamp(1.0 - ndl, 0.0, 1.0);
@@ -219,7 +221,7 @@ float shadowVisibility(vec3 worldPos, vec3 nrm){
      uvz.z < 0.0 || uvz.z > 1.0) return 1.0;
   float bias = clamp(0.0012 + 0.004*slope, 0.0, 0.01);
   float z = uvz.z - bias;
-  vec2 tx = vec2(uShadowTexel) * 1.5;
+  vec2 tx = vec2(uShadowTexel) * 1.875;
   float vis = 0.0;
   for(int ix=-1; ix<=1; ix++){
     for(int iy=-1; iy<=1; iy++){
@@ -281,7 +283,7 @@ void main(){
   }
   vec3 V = normalize(uCamPos - vWorldPos);
   vec3 F0 = mix(vec3(0.04), albedo, metallic);
-  /* Fake AO (no shadow maps in v1): down-facing + low = darker ambient. */
+  /* Fake AO (supplements moon PCF shadow map): down-facing + low = darker ambient. */
   float aoN = 0.80 + 0.20*(N.y*0.5+0.5);
   float aoH = clamp(0.78 + vWorldPos.y*0.045, 0.62, 1.0);
   float ao = aoN*aoH;
@@ -312,6 +314,11 @@ void main(){
     float att = inten * window / (1.0 + d2*(3.0/(rng*rng)));
     col += directLight(Lp/d, uPointColor[i]*att*PI,
                        N, V, albedo, roughness, metallic, F0);
+    /* Warm in-scatter haze around fire (point slot 0 only): normal-
+       independent fill with the same 1/(1+d^2*k) falloff as the point
+       light, so fire glow reads on nearby rocks/stone even where direct
+       diffuse is shadowed. Reuses point 0; no new uniform. */
+    if(i == 0) col += uPointColor[i] * att * 0.025;
   }
   /* Spotlights (headlamp cones): point attenuation + cone falloff.
      Shadows ignored in v1 (no shadowVisibility term). */
@@ -358,8 +365,12 @@ void main(){
         float g = pow(max(dot(reflect(-V, nSpark), uMoonDir), 0.0), 8.0);
         vec3 moonRad = uMoonColor * uMoonIntensity;
         vec3 glintTint = mix(vec3(0.45, 0.62, 1.05), vec3(1.0, 0.88, 0.68), wrapMoon);
-        vec3 glint = uSnowSparkle * gate * moonVis * moonRad * (2.5 * g + 0.15) * glintTint;
-        col += min(glint, vec3(1.2));
+        /* v12: ~25% dimmer than v11's (2.5*g + 0.15) / cap 1.2 so snow
+           reads as fine glints instead of star-like white dots around the
+           hero in court shots. Gate (smoothstep .996,1.0) and the
+           uSnowSparkle material gate are unchanged. */
+        vec3 glint = uSnowSparkle * gate * moonVis * moonRad * (1.9 * g + 0.11) * glintTint;
+        col += min(glint, vec3(0.95));
       }
     }
   }
@@ -369,7 +380,10 @@ void main(){
      snow sparkle, before fog and tonemap. */
   if(uIceSheen > 0.5){
     float fres = pow(1.0 - clamp(dot(N, V), 0.0, 1.0), 2.0);
-    col += vec3(0.018, 0.085, 0.125) * (0.45 + 0.55*fres);
+    /* Cyan-teal linear sheen (G/B = 0.92, Fresnel-boosted) so ice facets
+       satisfy strict-cyan G>1.25R && B>1.4R && G>0.85B after ACES +
+       split-tone grade, instead of reading blue-dominant. */
+    col += vec3(0.018, 0.115, 0.125) * (0.50 + 0.70*fres);
   }
   float dist = length(uCamPos - vWorldPos);
   float ff = fogFactorExp2(uFogDensity, dist);
@@ -445,29 +459,67 @@ float grainChannel(vec2 px, float frame, float chan){
 }
 vec3 brightOf(vec3 rgb){
   float lum = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
-  return rgb * smoothstep(0.55, 0.95, lum);
+  /* Lowered from (.55,.95) to (.42,.85) so HDR-tinted flames/embers
+     (~2.4-3.6 before tonemap) and warm lamp pools still bloom. */
+  return rgb * smoothstep(0.42, 0.85, lum);
 }
 void main(){
   vec4 c = texture(uScene, vUv);
   vec3 col = c.rgb;
   if(uBloom > 0.0){
     vec2 texel = 1.0 / max(uRes, vec2(1.0));
-    /* Weighted 9-tap blur of the bright pass; weights sum to 1.0.
-       The brief's center .25 / edges .10 / corners .05 sum to 0.85, so
-       they are rescaled by 1/0.85 (relative proportions kept): center
-       .294, edges .118, corners .059. Bright-pass is per-tap: a bright
-       neighbor blooms even if the center is dark. */
-    vec3 blur = brightOf(texture(uScene, vUv).rgb) * 0.294;
-    blur += brightOf(texture(uScene, vUv + vec2( 2.0, 0.0)*texel).rgb) * 0.118;
-    blur += brightOf(texture(uScene, vUv + vec2(-2.0, 0.0)*texel).rgb) * 0.118;
-    blur += brightOf(texture(uScene, vUv + vec2(0.0,  2.0)*texel).rgb) * 0.118;
-    blur += brightOf(texture(uScene, vUv + vec2(0.0, -2.0)*texel).rgb) * 0.118;
-    blur += brightOf(texture(uScene, vUv + vec2( 3.0,  3.0)*texel).rgb) * 0.059;
-    blur += brightOf(texture(uScene, vUv + vec2(-3.0,  3.0)*texel).rgb) * 0.059;
-    blur += brightOf(texture(uScene, vUv + vec2( 3.0, -3.0)*texel).rgb) * 0.059;
-    blur += brightOf(texture(uScene, vUv + vec2(-3.0, -3.0)*texel).rgb) * 0.059;
+    /* Weighted bright-pass blur; weights sum to exactly 1.000. Inner 9
+       taps scaled to 0.84 of v11 (center .248, edges .099, corners .049)
+       plus a soft outer halo ring (axis +-6px .025 each, diagonal
+       +-10px .015 each, total .16) so fire/headlamp get a gentle halo.
+       Bright-pass is per-tap: a bright neighbor blooms even if the
+       center is dark. */
+    vec3 blur = brightOf(texture(uScene, vUv).rgb) * 0.248;
+    blur += brightOf(texture(uScene, vUv + vec2( 2.0, 0.0)*texel).rgb) * 0.099;
+    blur += brightOf(texture(uScene, vUv + vec2(-2.0, 0.0)*texel).rgb) * 0.099;
+    blur += brightOf(texture(uScene, vUv + vec2(0.0,  2.0)*texel).rgb) * 0.099;
+    blur += brightOf(texture(uScene, vUv + vec2(0.0, -2.0)*texel).rgb) * 0.099;
+    blur += brightOf(texture(uScene, vUv + vec2( 3.0,  3.0)*texel).rgb) * 0.049;
+    blur += brightOf(texture(uScene, vUv + vec2(-3.0,  3.0)*texel).rgb) * 0.049;
+    blur += brightOf(texture(uScene, vUv + vec2( 3.0, -3.0)*texel).rgb) * 0.049;
+    blur += brightOf(texture(uScene, vUv + vec2(-3.0, -3.0)*texel).rgb) * 0.049;
+    blur += brightOf(texture(uScene, vUv + vec2( 6.0,  0.0)*texel).rgb) * 0.025;
+    blur += brightOf(texture(uScene, vUv + vec2(-6.0,  0.0)*texel).rgb) * 0.025;
+    blur += brightOf(texture(uScene, vUv + vec2( 0.0,  6.0)*texel).rgb) * 0.025;
+    blur += brightOf(texture(uScene, vUv + vec2( 0.0, -6.0)*texel).rgb) * 0.025;
+    blur += brightOf(texture(uScene, vUv + vec2(10.0, 10.0)*texel).rgb) * 0.015;
+    blur += brightOf(texture(uScene, vUv + vec2(-10.0, 10.0)*texel).rgb) * 0.015;
+    blur += brightOf(texture(uScene, vUv + vec2(10.0,-10.0)*texel).rgb) * 0.015;
+    blur += brightOf(texture(uScene, vUv + vec2(-10.0,-10.0)*texel).rgb) * 0.015;
     col = col + uBloom*blur;
   }
+  /* Painterly grade (display-referred, after bloom, before vignette/grain):
+     1) hue-preserving shadow-floor crush + gentle S-curve (target p10
+        ~15-18, %<12 ~2-6%); fully released above lum .34 so fire/lamp
+        highlights are protected. 2) Blue-cast neutralization on low-lum
+        blue snow via B/G guard: teal ice (b/g<=1.18) stays cyan, dark
+        navy sky keeps its hue. 3) Split-tone: warm amber highlights,
+        deep navy shadows. 4) Gentle shoulder over lum .82 (no hard
+        clipping). */
+  float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
+  float toe = smoothstep(0.0, 0.34, lum);
+  float shadowMul = mix(0.50, 1.0, toe);
+  float sCurve = mix(lum, lum*lum*(3.0-2.0*lum), 0.18);
+  col *= shadowMul * (sCurve / max(lum, 1e-4));
+  float lum1 = dot(col, vec3(0.2126, 0.7152, 0.0722));
+  float blueDom = smoothstep(1.18, 1.48, col.b / max(col.g, 1e-3));
+  float midN = smoothstep(0.12, 0.26, lum1) * (1.0 - smoothstep(0.70, 0.95, lum1));
+  float darkN = smoothstep(0.015, 0.04, lum1) * (1.0 - smoothstep(0.08, 0.14, lum1));
+  col.b *= 1.0 - (0.34*midN + 0.22*darkN) * blueDom;
+  col.r += (0.060*midN + 0.012*darkN) * blueDom;
+  col.g += 0.014 * midN * blueDom;
+  lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
+  col *= mix(vec3(1.0), vec3(1.06, 0.99, 0.92),
+             smoothstep(0.35, 0.85, lum)*0.55);
+  col = mix(col, col*vec3(0.96, 0.96, 1.02) + vec3(0.0, 0.0, 0.004),
+            (1.0 - smoothstep(0.10, 0.45, lum))*0.65);
+  col *= 1.0 - 0.10 * smoothstep(0.82, 1.0,
+                                 dot(col, vec3(0.2126, 0.7152, 0.0722)));
   vec2 q = vUv - 0.5;
   float vg = smoothstep(0.45, 0.95, length(q)*1.42);
   col *= 1.0 - uVignette*vg;
@@ -545,10 +597,12 @@ out vec4 fragColor;
 void main(){
   vec4 t = texture(uTex, vUv);
   vec3 colDisp = tonemapOutput(t.rgb*uTint, uExposure);
-  /* Additive sprites: fog dims toward black (display-space fog = 0 for
-     pure addition); alpha fade ~= 1-exp2 fog factor for consistency. */
+  /* Additive sprites (GL_SRC_ALPHA, GL_ONE): fog fades once via alpha,
+     which multiplies colDisp in the blend equation. Applying vFogFade
+     to colDisp too double-faded (vFogFade^2), making blizzard streaks
+     and flames far too dim. */
   float a = t.a * uOpacity * vFogFade;
-  fragColor = vec4(colDisp * vFogFade, a);
+  fragColor = vec4(colDisp, a);
 }
 )GLSL";
 
