@@ -14,6 +14,7 @@
 namespace aa {
 namespace {
 
+#ifndef __ANDROID__
 EGLDisplay acquireDisplay() {
   EGLDisplay dpy = eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA,
                                          EGL_DEFAULT_DISPLAY, nullptr);
@@ -26,6 +27,13 @@ bool makeCurrentSurfaceless(EGLDisplay dpy, EGLContext ctx) {
   if (dpy == EGL_NO_DISPLAY || ctx == EGL_NO_CONTEXT) return false;
   return eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx) == EGL_TRUE;
 }
+#else
+/* On Android GLSurfaceView already owns the EGL context and makes it current
+   on its render thread. Never call eglMakeCurrent with EGL_NO_SURFACE. */
+bool makeCurrentSurfaceless(EGLDisplay, EGLContext ctx) {
+  return ctx != EGL_NO_CONTEXT && eglGetCurrentContext() == ctx;
+}
+#endif
 
 /* Caller must have a context current. Zeroes the fields it deletes. */
 void deleteAttachments(unsigned& fbo, unsigned& color, unsigned& depth) {
@@ -79,6 +87,23 @@ bool buildAttachments(unsigned& fbo, unsigned& color, unsigned& depth,
 } // namespace
 
 bool HeadlessGL::create(int w, int h) {
+#ifdef __ANDROID__
+  if (w <= 0 || h <= 0) return false;
+  if (fbo || colorTex || depthTex) destroy();
+  /* Reuse the current GLSurfaceView context/display; create no EGL objects. */
+  EGLContext ctx = eglGetCurrentContext();
+  EGLDisplay dpy = eglGetCurrentDisplay();
+  if (ctx == EGL_NO_CONTEXT || dpy == EGL_NO_DISPLAY) return false;
+  display = dpy;
+  context = ctx;
+  width = w;
+  height = h;
+  if (!buildAttachments(fbo, colorTex, depthTex, w, h)) {
+    destroy();
+    return false;
+  }
+  return true;
+#else
   if (w <= 0 || h <= 0) return false;
   if (context || display) destroy();
 
@@ -130,9 +155,17 @@ bool HeadlessGL::create(int w, int h) {
     return false;
   }
   return true;
+#endif
 }
 
 void HeadlessGL::destroy() {
+#ifdef __ANDROID__
+  /* Delete FBO attachments only; GLSurfaceView owns the EGL context. */
+  deleteAttachments(fbo, colorTex, depthTex);
+  display = nullptr;
+  context = nullptr;
+  width = height = 0;
+#else
   EGLDisplay dpy = (EGLDisplay)display;
   EGLContext ctx = (EGLContext)context;
   if (dpy != EGL_NO_DISPLAY && ctx != EGL_NO_CONTEXT) {
@@ -149,9 +182,18 @@ void HeadlessGL::destroy() {
   context = nullptr;
   fbo = colorTex = depthTex = 0;
   width = height = 0;
+#endif
 }
 
 void HeadlessGL::resize(int w, int h) {
+#ifdef __ANDROID__
+  if (context == EGL_NO_CONTEXT || w <= 0 || h <= 0) return;
+  if (w == width && h == height && fbo) return;
+  deleteAttachments(fbo, colorTex, depthTex);
+  width = w;
+  height = h;
+  buildAttachments(fbo, colorTex, depthTex, w, h);
+#else
   if (!context || w <= 0 || h <= 0) return;
   if (w == width && h == height) return;
   if (!makeCurrentSurfaceless((EGLDisplay)display, (EGLContext)context))
@@ -161,14 +203,20 @@ void HeadlessGL::resize(int w, int h) {
   height = h;
   /* On failure fbo stays 0 and bind()/capture() become safe no-ops. */
   buildAttachments(fbo, colorTex, depthTex, w, h);
+#endif
 }
 
 void HeadlessGL::bind() const {
+#ifdef __ANDROID__
+  /* Context is already current on GLSurfaceView's render thread. */
+  if (fbo) glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+#else
   EGLContext ctx = (EGLContext)context;
   if (ctx == EGL_NO_CONTEXT) return;
   if (eglMakeCurrent((EGLDisplay)display, EGL_NO_SURFACE, EGL_NO_SURFACE,
                      ctx) == EGL_TRUE)
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+#endif
 }
 
 Image HeadlessGL::capture() const {

@@ -16,6 +16,10 @@ struct HeadlessGL {
   bool create(int w, int h);
   void destroy();
   void resize(int w, int h);
+#ifdef __ANDROID__
+  /* Android: display/context record GLSurfaceView's CURRENT EGL objects (borrowed),
+     not owned; bind() only binds the FBO. Desktop: own surfaceless EGL context. */
+#endif
   void bind() const;         /* make current + bind FBO */
   Image capture() const;     /* glReadPixels -> top-origin RGBA Image */
   bool ok() const { return context!=nullptr; }
