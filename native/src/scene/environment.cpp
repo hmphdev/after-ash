@@ -119,17 +119,32 @@ float appendAshlarColumn(std::vector<Mesh>& parts, float colX, float h,
 }
 
 /* Segmented XY cloth (facing +Z, centered) so the game loop can ripple
-   interior vertices; makeQuad() has only corners. */
+   interior vertices; makeQuad() has only corners.
+   v14: Ref-1 tattered swallowtail hem — the top edge (v=1) stays exactly
+   straight at y=+h/2 so the recorded banner topPos remains consistent with
+   the cloth, while the bottom edge rises into a central V-notch with
+   jagged per-column fray and frayed/tapered outer edges. The hem lift is
+   blended by (1-v) across rows, so dy/dv = h - hem > 0 everywhere and no
+   triangles fold or degenerate. Fixed fray table => zero rng draws. */
 Mesh makeBannerCloth(float w, float h, int cols, int rows) {
   Mesh m;
   m.pos.reserve((size_t)(cols + 1) * (rows + 1));
   m.nrm.reserve((size_t)(cols + 1) * (rows + 1));
   m.uv.reserve((size_t)(cols + 1) * (rows + 1));
+  static const float fray[9] = {.00f, .06f, .02f, .10f, .03f,
+                                .12f, .02f, .07f, .00f};
   for (int iy = 0; iy <= rows; ++iy) {
     float v = (float)iy / (float)rows; /* 0 bottom .. 1 top */
+    float droop = 1.f - v;
     for (int ix = 0; ix <= cols; ++ix) {
       float u = (float)ix / (float)cols;
-      m.pos.push_back({(u - .5f) * w, (v - .5f) * h, 0});
+      float notch = std::max(0.f, 1.f - std::fabs(u - .5f) * 3.2f);
+      float hem = (.26f * notch + fray[ix % 9]) * h;
+      float side = 1.f - (.10f + .05f * std::sin(v * 17.f)) * droop * droop;
+      float x = (u - .5f) * w * side;
+      float y = (v - .5f) * h + hem * droop;
+      float z = .012f * std::sin(u * 9.f + v * 5.f) * droop;
+      m.pos.push_back({x, y, z});
       m.nrm.push_back({0, 0, 1});
       m.uv.push_back({u, v});
     }
@@ -803,34 +818,41 @@ Environment buildEnvironment(Rng& rng) {
       addItem(env, merged(logs), {fire.x, groundHeight(fire.x, fire.z), fire.z},
               {0, 0, 0}, {1, 1, 1}, kMatWoodDark);
     }
-    /* iron brazier: 3 thin-but-firmer legs (.014/.018, still slimmer than
-       v9's .015/.020 so the v11 "no thick black sticks" fix holds) meeting
-       at a taller hub (y=1.18), plus a ribbed iron basket (three hoops
-       and 6 flared ribs) cradling the world's flame sprites at y .54-.76. */
+    /* iron brazier (v14: Ref-1 solid dark iron basket, flame-dominant):
+       same 3-leg tripod and hub, now firmer legs (.018/.024), plus a SOLID
+       faceted iron bowl (8-segment frustum, y .34-.56) closing the lower
+       basket under the world's flame sprites (y .54-.76) so the brazier
+       reads as a dark mass instead of a bright wireframe cage. Hoops and
+       6 flared ribs are ~1.5-2x thicker; the upper hoop is lowered
+       1.00 -> .90 (belly .74 -> .70) so the flame bursts clearly above
+       the basket rather than behind a high ring of thin cage lines. */
     {
       std::vector<Mesh> iron;
-      iron.reserve(14);
+      iron.reserve(16);
       for (int i = 0; i < 3; ++i) {
         float a = (float)i / 3.f * 2.f * kPi + .4f;
-        iron.push_back(transformed(makeCylinder(.014f, .018f, 1.12f, 5),
+        iron.push_back(transformed(makeCylinder(.018f, .024f, 1.12f, 5),
                                    {std::cos(a) * .48f, .58f, std::sin(a) * .48f},
                                    {-std::sin(a) * .48f, 0, std::cos(a) * .48f},
                                    {1, 1, 1}));
       }
       iron.push_back(transformed(makeSphere(.036f, 8, 6), {0, 1.18f, 0},
                                  {0, 0, 0}, {1, 1, 1}));
-      /* basket hoops (lower / belly / upper) */
-      iron.push_back(transformed(makeTorus(.23f, .028f, 6, 10),
+      /* solid dark iron basket bowl (closed frustum, faceted 8 sides) */
+      iron.push_back(transformed(makeCylinder(.30f, .17f, .22f, 8, false),
+                                 {0, .45f, 0}, {0, 0, 0}, {1, 1, 1}));
+      /* basket hoops (lower / belly / upper, thickened, upper lowered) */
+      iron.push_back(transformed(makeTorus(.23f, .038f, 6, 10),
                                  {0, .40f, 0}, {0, 0, 0}, {1, 1, 1}));
-      iron.push_back(transformed(makeTorus(.33f, .036f, 6, 12),
-                                 {0, .74f, 0}, {0, 0, 0}, {1, 1, 1}));
-      iron.push_back(transformed(makeTorus(.29f, .024f, 6, 10),
-                                 {0, 1.00f, 0}, {0, 0, 0}, {1, 1, 1}));
-      /* 6 slightly flared vertical ribs */
+      iron.push_back(transformed(makeTorus(.33f, .048f, 6, 12),
+                                 {0, .70f, 0}, {0, 0, 0}, {1, 1, 1}));
+      iron.push_back(transformed(makeTorus(.29f, .036f, 6, 10),
+                                 {0, .90f, 0}, {0, 0, 0}, {1, 1, 1}));
+      /* 6 heavier flared vertical ribs */
       for (int i = 0; i < 6; ++i) {
         float a = (float)i / 6.f * 2.f * kPi + .25f;
-        iron.push_back(transformed(makeCylinder(.013f, .016f, .66f, 5),
-                                   {std::cos(a) * .29f, .71f, std::sin(a) * .29f},
+        iron.push_back(transformed(makeCylinder(.024f, .030f, .62f, 5),
+                                   {std::cos(a) * .29f, .68f, std::sin(a) * .29f},
                                    {-std::sin(a) * .13f, 0, std::cos(a) * .13f},
                                    {1, 1, 1}));
       }
@@ -1183,6 +1205,82 @@ Environment buildEnvironment(Rng& rng) {
       }
       addItem(env, merged(shards), {s.x, gy, s.z}, {0, 0, 0}, {1, 1, 1},
               kMatRock, false);
+    }
+  }
+
+  /* ---- v14 Ref-1 ground texture: 30 SMALL dark rubble chips / pebbles /
+     cracked flagstone fragments (r .06-.12m) across the visible mid and
+     foreground warm pool, especially around the fire ring, palisade base
+     and arch-foot approach. Breaks up the smooth FBM ground albedo in the
+     amber light without adding colliders or main-stream rng draws: every
+     chip uses a LOCAL Rng seeded from its index (0xACED0A01 + i*977).
+     Faceted makeRock only (no boxes, no smooth spheres), flattened and
+     seated on groundHeight so every chip is sunk below the local relief.
+     No chip sits in the hero corridor (x -.1..1.1, z -1.8..1.2) or inside
+     .95m of the fire centre; z>3.5 stays untouched. */
+  {
+    struct Chip { float x, z, r; int mat; };
+    const Chip chips[30] = {
+        /* fire ring / warm pool (12) */
+        {-1.55f,  1.30f, .09f, kMatRock},     {-1.45f,  2.30f, .11f, kMatRock},
+        {-.95f,  2.70f, .08f, kMatStoneDark}, {-.15f,  2.75f, .10f, kMatRock},
+        { .35f,  2.15f, .12f, kMatRock},      { .95f,  2.65f, .09f, kMatStoneDark},
+        {1.30f,  1.85f, .11f, kMatRock},      { .55f,  1.45f, .07f, kMatRock},
+        {-1.85f, 1.75f, .10f, kMatStoneDark}, {-.30f,  3.05f, .08f, kMatRock},
+        {-1.20f, 3.15f, .12f, kMatRock},      {1.45f,  2.95f, .07f, kMatRock},
+        /* palisade base / left midground (8) */
+        {-2.15f, -.35f, .11f, kMatRock},      {-2.35f,  .35f, .09f, kMatStoneDark},
+        {-1.85f, -.65f, .07f, kMatRock},      {-2.55f, -1.35f, .12f, kMatRock},
+        {-1.65f, -1.75f, .10f, kMatStoneDark},{-2.05f, -2.35f, .08f, kMatRock},
+        {-1.05f, -2.95f, .11f, kMatRock},     {-.65f,  -2.20f, .07f, kMatRock},
+        /* arch-foot approach / back midground (10) */
+        {-2.80f, -3.40f, .10f, kMatStoneDark},{-1.95f, -3.75f, .09f, kMatRock},
+        {-.85f,  -3.95f, .12f, kMatRock},     { .15f,  -3.45f, .08f, kMatRock},
+        {1.05f,  -3.85f, .11f, kMatStoneDark},{1.75f,  -3.30f, .07f, kMatRock},
+        {2.05f,  -2.55f, .10f, kMatRock},     {2.30f,  -.35f, .09f, kMatStoneDark},
+        {1.85f,   .45f, .12f, kMatRock},      {1.55f,   1.10f, .06f, kMatRock},
+    };
+    for (int i = 0; i < 30; ++i) {
+      const Chip& c = chips[i];
+      Rng chipRng(0xACED0A01ull + (uint64_t)i * 977ull);
+      const Vec3 scl = (c.mat == kMatStoneDark)
+                           ? Vec3{1.12f, .65f, .88f}
+                           : Vec3{1.00f, .72f, .95f};
+      const float gy = groundHeight(c.x, c.z);
+      const float y = gy + c.r * ((c.mat == kMatStoneDark) ? .05f : .06f);
+      addItem(env, makeRock(c.r, chipRng), {c.x, y, c.z},
+              {0, chipRng.range(0.f, kPi), 0}, scl, c.mat, false);
+    }
+  }
+
+  /* ---- v15 snow-laden conifers (2 DrawItems per tree: bark + snow) ----
+     Purely additive at the END of buildEnvironment: every tree uses its own
+     LOCAL Rng (0xACED0B01 + i*977), so the shared main-stream rng, all 162
+     v14 items, the 32 colliders, firePos and both banners stay bit-identical.
+     Bark uses mat5/mat6 (wood grain albedo), snow uses mat4 (full snow PBR:
+     albedo/normal/roughness + snowSparkle); both cast real moon + fire shadows.
+     Grounded on groundHeight (sunk .10m so flared roots and the lowest
+     snow loads meet the relief with no floating min-vertex gap),
+     placed on the courtyard background/perimeter near the arch piers and
+     behind the left arch for an atmospheric depth plane — clear of the hero,
+     the fire pool and the arch openings' centre line. No new colliders. */
+  {
+    struct Tree { float x, z, h; int barkMat; };
+    const Tree trees[3] = {
+        {-8.2f, -5.8f, 3.9f, kMatWood},      /* left perimeter, behind arch pier */
+        { 7.2f, -5.8f, 4.1f, kMatWoodDark},  /* right perimeter, near arch pier */
+        {-6.6f, -9.4f, 4.5f, kMatWoodDark},  /* far left backdrop, behind arch */
+    };
+    for (int i = 0; i < 3; ++i) {
+      const Tree& t = trees[i];
+      Rng treeRng(0xACED0B01ull + (uint64_t)i * 977ull);
+      SnowTreeMesh tree = makeSnowTree(treeRng, t.h);
+      const float yaw = treeRng.range(0.f, 2.f * kPi);
+      const Vec3 pos{t.x, groundHeight(t.x, t.z) - .10f, t.z};
+      addItem(env, std::move(tree.bark), pos, {0, yaw, 0}, {1, 1, 1},
+              t.barkMat, true);
+      addItem(env, std::move(tree.snow), pos, {0, yaw, 0}, {1, 1, 1},
+              kMatSnow, true);
     }
   }
 
