@@ -28,6 +28,10 @@ bool World::init(int w, int h, uint64_t seed_, std::string* err, bool ridge) {
     return false;
   }
   if(!renderer.init(err)) return false;
+  /* v16 aurora: subtle drifting green/teal/violet curtain in dark sky pixels
+     (kPostFS, gated to lum<~0.18 so snow/fire/hero stay untouched); both
+     courtyard and ridge are night scenes. Set to 0.f to disable. */
+  renderer.setAurora(0.75f);
 
   tex = generateProceduralTextures(seed);
   /* Snow mask init before materials/rng use (init consumes no rng, so the
@@ -123,10 +127,13 @@ bool World::init(int w, int h, uint64_t seed_, std::string* err, bool ridge) {
   auto clothMat = [&](Vec3 tint, float rough){
     Material m; m.albedoTint=tint; m.roughness=rough; m.normal=clothNid; m.hasNormal=true; m.normalScale=.45f; return m;
   };
-  materials.push_back(clothMat(L(0.22f,0.26f,0.32f), .88f)); /* 9 hero coat */
-  materials.push_back(clothMat(L(0.50f,0.39f,0.20f), .9f));   /* 10 comp coat (muted ochre) */
+  /* v16: hero coat ~2x darker so the close fire range 5.2 / base 7.2 reads
+     dark charcoal instead of tan; companion coat darkened slightly to match.
+     Skin darkened so the face does not blow warm; mat 20 scarf stays vivid red. */
+  materials.push_back(clothMat(L(0.10f,0.11f,0.14f), .88f)); /* 9 hero coat */
+  materials.push_back(clothMat(L(0.40f,0.31f,0.16f), .9f));   /* 10 comp coat (muted ochre) */
   materials.push_back(clothMat(L(0.16f,0.18f,0.22f), .9f));   /* 11 dark cloth */
-  { Material m; m.albedoTint=L(0.72f,0.54f,0.40f); m.roughness=.68f; materials.push_back(m); } /* 12 skin */
+  { Material m; m.albedoTint=L(0.58f,0.43f,0.32f); m.roughness=.68f; materials.push_back(m); } /* 12 skin */
   materials.push_back(clothMat(L(0.10f,0.08f,0.06f), .95f));  /* 13 hair */
   materials.push_back(clothMat(L(0.29f,0.20f,0.13f), .72f));  /* 14 leather */
   materials.push_back(clothMat(L(0.28f,0.23f,0.16f), .92f));  /* 15 pack hero */
@@ -156,9 +163,29 @@ bool World::init(int w, int h, uint64_t seed_, std::string* err, bool ridge) {
     m.roughness=.22f; m.metallic=0.f; m.doubleSide=true; m.iceSheen=1.0f;
     materials.push_back(m);
   }
-  /* footprint decal: opacity must stay <0.999 so drawSolid takes the
-     SRC_ALPHA/ONE_MINUS_SRC_ALPHA branch (renderer.cpp) — at 1.0 blending
-     is disabled and transparent texels (RGB 0) would draw as black quads. */
+  /* 24 cold soft-edged ground snow patches (v16, courtyard): clone mat 4
+     (snowMap/snowN/snowR + useSnowMask + snowSparkle), then override with
+     the w16-render softEdge/coldMix contract so patches stay cold blue-slate
+     with feathered edges (no double-darkening from raw linear tint × coldMix).
+     mat 4 stays bright for ridge slope item 0 and snow-tree loads. */
+  materials.push_back(materials[4]);
+  materials[24].albedoTint = {0.72f, 0.78f, 0.90f};
+  materials[24].snowSparkle = 0.35f;
+  materials[24].hasHeight = false; materials[24].parallaxScale = 0.f;
+  materials[24].softEdge = true;
+  materials[24].coldMix = 0.75f;
+  materials[24].softFeather = 0.30f;
+  materials[24].softPlanar = false; /* makeRock spherical UVs on drifts/caps */
+  /* v16 detailed face materials (exact indices 25/26/27 consumed by the
+     figure agent's buildFigure eye/lash/brow/lip parts); no textures, no rng. */
+  { Material m; m.albedoTint=L(0.86f,0.86f,0.84f); m.roughness=0.35f; materials.push_back(m); } /* 25 eyeWhite */
+  { Material m; m.albedoTint=L(0.035f,0.030f,0.035f); m.roughness=0.7f; materials.push_back(m); } /* 26 eyeIris / lash / brow */
+  { Material m; m.albedoTint=L(0.34f,0.16f,0.16f); m.roughness=0.8f; materials.push_back(m); } /* 27 lip */
+  /* footprint decal (unused by draws — prints render through the snow mask):
+     kept last so indices 0..27 stay fixed; opacity must stay <0.999 so
+     drawSolid takes the SRC_ALPHA/ONE_MINUS_SRC_ALPHA branch (renderer.cpp) —
+     at 1.0 blending is disabled and transparent texels (RGB 0) would draw as
+     black quads. */
   {
     Material m;
     m.map = uploadTexture(footprints.texture(), true);
@@ -485,12 +512,15 @@ void World::drawFlames(float t, float flick, float g){
      and the gust-leaning tongues x0.85 to stop bloom flooding the lower
      frame; core + hot-core tongue tints stay at v12 levels so the visible
      flame core keeps >=220 sRGB over >=300px. Sizes/opacities kept. */
+  /* v16: brazier/timber basket shrinks ~0.65x in environment.cpp, so the
+     flame sprite centers are lowered .54-.76 -> .37-.52 (same sizes/tints/
+     opacities) to burst above the smaller basket rim instead of floating. */
   struct FL{ float s; Vec3 tint; float op; float y; };
   FL defs[4] = {
-    {0.62f, {2.05f,0.89f,0.26f}, .70f, .54f},
-    {0.40f, {2.55f,1.28f,0.38f}, .80f, .62f},
-    {0.28f, {2.90f,1.53f,0.51f}, .85f, .70f},
-    {0.12f, {3.60f,2.00f,0.70f}, .95f, .76f},
+    {0.62f, {2.05f,0.89f,0.26f}, .70f, .37f},
+    {0.40f, {2.55f,1.28f,0.38f}, .80f, .42f},
+    {0.28f, {2.90f,1.53f,0.51f}, .85f, .48f},
+    {0.12f, {3.60f,2.00f,0.70f}, .95f, .52f},
   };
   if(!flameTexId) flameTexId = uploadTexture(tex.flame, true); /* member, set in init */
   for(int i=0;i<4;i++){
@@ -504,7 +534,7 @@ void World::drawFlames(float t, float flick, float g){
     float ph = 5.3f + (float)i*2.1f;
     float sc = (i==0 ? .22f : .12f) * (1.f + std::sin(t*11.f+ph)*.20f + flick*.12f);
     Vec3 c{ env.firePos.x + std::sin(t*8.f+ph)*.035f,
-            .68f + (float)i*.08f + std::sin(t*9.f+ph)*.025f,
+            .46f + (float)i*.055f + std::sin(t*9.f+ph)*.025f,
             env.firePos.z + std::cos(t*7.f+ph)*.03f };
     renderer.drawSprite(quadMesh, c, sc, sc*1.60f, {3.8f,2.20f,.85f}, .95f, flameTexId);
   }
@@ -517,7 +547,7 @@ void World::drawFlames(float t, float flick, float g){
       float ph = 3.1f + (float)i*2.7f;
       float sc = (.30f + .12f*std::sin(t*8.f+ph)) * (1.f + g*.25f);
       Vec3 c{ env.firePos.x + .06f + std::sin(t*9.f+ph)*.04f + g*.10f,
-              .72f + .06f*(float)i + std::cos(t*10.f+ph)*.03f,
+              .48f + .04f*(float)i + std::cos(t*10.f+ph)*.03f,
               env.firePos.z + std::cos(t*6.f+ph)*.04f };
       renderer.drawSpriteRoll(quadMesh, c, sc*.75f, sc*1.35f, {2.38f,1.15f,.32f}, .80f - g*.12f, flameTexId, leanRoll);
     }
@@ -618,7 +648,7 @@ void World::drawParticles(float t, float g){
   Vec3 facing{-std::sin(heroYaw), 0, -std::cos(heroYaw)};
   Vec3 lampPos = heroPos + facing*.18f + Vec3{0, 1.58f, 0};
   Vec3 lampDir = (facing + Vec3{0, -.22f, 0}).normalized();
-  Vec3 fireC{env.firePos.x, .6f, env.firePos.z};
+  Vec3 fireC{env.firePos.x, .42f, env.firePos.z};
 
   /* Streak roll, once per call, from this frame's camera basis (set in
      stepAndDraw after CameraRig::place). windXZ = normalize(1.0, -0.35):
@@ -723,7 +753,7 @@ void World::drawParticles(float t, float g){
       float turbY = std::sin(simTime*1.7f + idx*0.913f) * .05f;
       Vec3 c{
         env.firePos.x + std::sin(d.sway+simTime*1.5f)*.12f + d.drift*life + g*life*2.4f + turbX,
-        .55f + rise + turbY,
+        .38f + rise + turbY,
         env.firePos.z + std::cos(d.sway+simTime*1.2f)*.12f + g*life*.9f + turbZ
       };
       renderer.drawSprite(quadMesh, c, .055f, .055f, {2.0f,.65f,.15f}, .65f-g*.10f, glowTexId);
@@ -786,26 +816,27 @@ void World::stepAndDraw(float dt){
   lights.exposure = 1.38f - std::min(.14f, g*.07f);
 
   /* headlamp spots (hero slot 0, companion slot 1) — set BEFORE
-     beginFrame so they apply this frame. v14 warm headlamp: snow albedo is
-     blue-dominant (snowMod B/R ~1.25 x albedoTint B/R ~1.18), so v13's
-     5.2/4.0 with {1,.94,.82} still measured bright L>170 R/B 0.861.
-     Warm the spot colours to {1,.80,.50}/{1,.76,.45} and lift intensity to
-     7.5/5.5 (ranges 15/11, cosOuter .72/.70 kept) plus a short-range warm
-     point fill at the hero lamp (points[3], ridge lampOn only) so the near
-     snow pool reads warm-white without clipping (p99<=235, %>250<0.2). */
+     beginFrame so they apply this frame. v16 ridge blowout fix: v14's
+     7.5/5.5 with {1,.80,.50}/{1,.76,.45} + 1.2 warm point fill clipped under
+     the closer ridge camera (dist 9.4), forming a cold-white ellipse
+     (p99 247.7, %>250 1.467%, largest CC 3985px, L>170 R/B 0.813).
+     Cut spots to 4.8/3.6 and fill to 0.42, warm tints to
+     {1,.72,.42}/{1,.68,.38} (cone tints {1,.72,.38}/{1,.68,.34} kept), so
+     the burst stays broad warm-white without clipping (p99 ~215-225,
+     %>250 <0.2%, largest CC <200px, L>170 R/B >=1.05). */
   lights.pointCount = (ridgeMode && lampOn) ? 4 : (ridgeMode ? 1 : 2);
   if(lampOn){
     Vec3 facing{-std::sin(heroYaw),0,-std::cos(heroYaw)};
     lights.spots[0].pos = heroPos + facing*.18f + Vec3{0,1.58f,0};
     lights.spots[0].dir = (facing + Vec3{0,-.22f,0}).normalized();
-    lights.spots[0].color={1.f,.80f,.50f}; lights.spots[0].intensity=7.5f; lights.spots[0].range=15.f;
+    lights.spots[0].color={1.f,.72f,.42f}; lights.spots[0].intensity=4.8f; lights.spots[0].range=15.f;
     lights.spots[0].cosInner=.90f; lights.spots[0].cosOuter=.72f;
     /* v15c: companion spot/cone belong only to the ridge scene. */
     if(ridgeMode){
       Vec3 facingC{-std::sin(companionYaw),0,-std::cos(companionYaw)};
       lights.spots[1].pos = companionPos + facingC*.18f + Vec3{0,1.58f,0};
       lights.spots[1].dir = (facingC + Vec3{0,-.38f,0}).normalized();
-      lights.spots[1].color={1.f,.76f,.45f}; lights.spots[1].intensity=5.5f; lights.spots[1].range=11.f;
+      lights.spots[1].color={1.f,.68f,.38f}; lights.spots[1].intensity=3.6f; lights.spots[1].range=11.f;
       lights.spots[1].cosInner=.86f; lights.spots[1].cosOuter=.70f;
       lights.spotCount=2;
     } else lights.spotCount=1;
@@ -813,7 +844,7 @@ void World::stepAndDraw(float dt){
       /* Warm near-lamp fill to counter the blue snow hemisphere/scatter. */
       lights.points[3].pos = heroPos + facing*.70f + Vec3{0,1.30f,0};
       lights.points[3].color = {1.f,.62f,.30f};
-      lights.points[3].intensity = 1.2f;
+      lights.points[3].intensity = 0.42f;
       lights.points[3].range = 3.5f;
     }
   } else lights.spotCount=0;
