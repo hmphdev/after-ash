@@ -22,11 +22,11 @@ float sstep(float t) {
   return t * t * (3.f - 2.f * t);
 }
 
-/* Normalized ellipse coordinate: 0 at center, 1 on the rim. */
-float ellipseD(float u, float v, float cu, float cv, float ru, float rv) {
-  const float du = (u - cu) / ru;
-  const float dv = (v - cv) / rv;
-  return std::sqrt(du * du + dv * dv);
+/* Squared-sine rim ring: 0 at both ends, 1 mid-ring. */
+float rimRingForTexture(float d, float lo, float hi) {
+  if (d <= lo || d >= hi) return 0.f;
+  const float s = std::sin((d - lo) / (hi - lo) * 3.14159265f);
+  return s * s;
 }
 
 } // namespace
@@ -151,53 +151,54 @@ void FootprintTrail::rebuild() {
 }
 
 /* 128x192 RGBA, Image row 0 = toe (top), deterministic per-pixel function.
-   Depression = union of forefoot/heel/toebar ellipses; per-pixel min
-   normalized distance d drives a smoothfalloff: dark blue depression
-   core (alpha up to ~230) inside d<1, plus a bright pushed-snow rim in
-   a wider band just outside d in (1.0, 1.28] for distance contrast.
-   Left/right symmetric by construction. */
+   INACTIVE visual fallback (world.cpp:752 comment): quads are no longer
+   drawn -- prints render through the world snow mask -- but the silhouette
+   and tone are kept in lockstep with SnowMask::stampPrint so the fallback
+   can be re-enabled without a visual mismatch.
+
+   Coordinates: u 0..1 across the 0.14 m wide quad, v=0 toe -> 1 heel
+   over 0.34 m. Mask sole outline is (side, along) with forefoot centre
+   +0.080/ra 0.110, arch -0.040/ra 0.045, heel -0.120/ra 0.068, side
+   radii 0.070/0.042/0.052; along axis scaled by 0.924 so the boot fills
+   the quad with the same proportions. Core: dark blue-slate (48,66,100)
+   with a sharp edge; rim: muted cold slate (138,156,182) pushed-snow
+   ridge, not bright white (was 218,230,242 which would pop off the
+   dark quad). Left/right symmetric by construction. */
 Image FootprintTrail::makeTexture() {
   const int W = 128, H = 192;
   Image img(W, H, 0, 0, 0, 0);
+  auto sdAt = [&](float u, float v) {
+    const float s = (u - 0.5f) * 0.14f;
+    const float a = 0.17f - v * 0.34f;
+    auto ed = [&](float ca, float ra, float rs) {
+      const float du = (s - 0.f) / rs;
+      const float dv = (a - ca) / ra;
+      const float dn = std::sqrt(du * du + dv * dv);
+      return (dn - 1.f) * (2.f * rs * ra / (rs + ra));
+    };
+    return std::min(ed(0.0739f, 0.1016f, 0.070f),
+                    std::min(ed(-0.0370f, 0.0416f, 0.042f),
+                             ed(-0.1109f, 0.0629f, 0.052f)));
+  };
+  const float kDepCore = -0.006f, kDepEdge = 0.006f;
+  const float kRimIn = 0.006f, kRimOut = 0.030f;
   for (int y = 0; y < H; ++y) {
     for (int x = 0; x < W; ++x) {
       const float u = ((float)x + 0.5f) / (float)W;
       const float v = ((float)y + 0.5f) / (float)H; /* v=0 at toe (row 0) */
-      const float dFore = ellipseD(u, v, 0.50f, 0.30f, 0.30f, 0.20f);
-      const float dHeel = ellipseD(u, v, 0.50f, 0.78f, 0.24f, 0.17f);
-      const float dToe  = ellipseD(u, v, 0.50f, 0.10f, 0.26f, 0.07f);
-      float d = dFore;
-      if (dHeel < d) d = dHeel;
-      if (dToe < d) d = dToe;
-
-      /* Depression: 1 at core -> 0 at rim (d=1). Firmer plateau so the
-         dark core reads at distance-16 ridge shots. */
-      const float core = sstep(1.15f - d);
-      /* Bright rim: wider band just outside the depression (to 1.28),
-         peaks near d~1.14, for stronger edge contrast at distance. */
+      const float sd = sdAt(u, v);
+      if (sd >= kRimOut) continue;
+      const float core = (sd < kDepEdge) ? 1.f - sstep((sd - kDepCore) / (kDepEdge - kDepCore)) : 0.f;
       float rim = 0.f;
-      if (d > 1.0f) {
-        float t = (d - 1.0f) / 0.28f; /* 0 at rim -> 1 at 1.28 */
-        rim = std::sin(clampf(t, 0.f, 1.f) * 3.14159265f);
-        rim *= rim;
-      }
-
-      /* Alpha-composite the rim OVER the depression (rim sits outside,
-         so over() keeps the ~230 core and ~115 rim peaks distinct). */
-      const float aDep = core * 230.f;
-      const float aRim = rim * 115.f;
+      if (sd > kRimIn) rim = rimRingForTexture(sd, kRimIn, kRimOut);
+      const float aDep = core * 232.f;
+      const float aRim = rim * 84.f;
       const float aTot = aDep + aRim * (1.f - aDep / 255.f);
-      if (aTot < 0.5f) {
-        img.set(x, y, 0, 0, 0, 0);
-        continue;
-      }
-      /* over() color weights: dep contributes aDep/aTot, rim the rest.
-         Depression core is darker/bluer than before (was 96,112,132)
-         so it reads as a shadowed hollow against snow. */
+      if (aTot < 0.5f) continue;
       const float wDep = aDep / aTot, wRim = 1.f - wDep;
-      const uint8_t r = (uint8_t)clampf(wDep * 62.f + wRim * 218.f, 0.f, 255.f);
-      const uint8_t g = (uint8_t)clampf(wDep * 84.f + wRim * 230.f, 0.f, 255.f);
-      const uint8_t b = (uint8_t)clampf(wDep * 118.f + wRim * 242.f, 0.f, 255.f);
+      const uint8_t r = (uint8_t)clampf(wDep * 48.f + wRim * 138.f, 0.f, 255.f);
+      const uint8_t g = (uint8_t)clampf(wDep * 66.f + wRim * 156.f, 0.f, 255.f);
+      const uint8_t b = (uint8_t)clampf(wDep * 100.f + wRim * 182.f, 0.f, 255.f);
       img.set(x, y, r, g, b, (uint8_t)clampf(aTot, 0.f, 255.f));
     }
   }
