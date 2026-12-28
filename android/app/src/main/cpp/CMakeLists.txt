@@ -18,4 +18,5 @@ target_include_directories(afterash PRIVATE "${NATIVE_SRC}")
 target_compile_options(afterash PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter
                        -Wno-missing-field-initializers -fvisibility=hidden)
 target_link_options(afterash PRIVATE -Wl,-z,max-page-size=16384)
-target_link_libraries(afterash PRIVATE EGL GLESv2 android log)
+# GLESv3 exports the ES 3.0 entry points (VAOs, glDrawBuffers) as well as ES 2.0.
+target_link_libraries(afterash PRIVATE EGL GLESv3 android log)
