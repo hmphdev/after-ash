@@ -676,6 +676,401 @@ Mesh makeShardRock(float r, Rng& rng, float flattenY) {
   return makeShardRock(rng, r, flattenY);
 }
 
+namespace {  // snow-laden conifer helpers (additive; local Rng only)
+
+constexpr float kBarkGrainTile = 1.20f;  // ~1.2m per wood grain tile
+constexpr float kSnowDriftTile = 1.60f;  // ~1.6m per snow wind-streak tile
+
+// Right-handed cross-section frame for a tube running along `axis`:
+// u x v == -axis, matching makeCylinder's (cos th * u + sin th * v) ring
+// ordering and (b0, t0, b1) outward CCW winding.
+struct TubeFrame { Vec3 u, v; };
+
+TubeFrame tubeFrame(const Vec3& axis) {
+  const Vec3 helper = (std::fabs(axis.y) < 0.9f) ? Vec3{0, 1, 0} : Vec3{1, 0, 0};
+  const Vec3 v = (helper - axis * axis.dot(helper)).normalized();
+  const Vec3 u = axis.cross(v).normalized();
+  return {u, v};
+}
+
+// Flat-shaded outward CCW facet with matching geometric normal and UVs.
+void emitFacet(Mesh& m, const Vec3& a, const Vec3& b, const Vec3& c,
+               const Vec2& uva, const Vec2& uvb, const Vec2& uvc) {
+  const Vec3 fn = (b - a).cross(c - a);
+  const float len = fn.length();
+  if (len < 1e-9f) return;
+  const Vec3 n = fn / len;
+  const uint32_t base = static_cast<uint32_t>(m.pos.size());
+  pushVert(m, a, n, uva);
+  pushVert(m, b, n, uvb);
+  pushVert(m, c, n, uvc);
+  pushTri(m, base, base + 1, base + 2);
+}
+
+/* Closed faceted tube from rings[si][j] (M angles, increasing theta from u
+   toward v, u x v == -axis). UVs normalized into 0..1 with aspect-correct
+   per-solid tiling; uvAlongU swaps the axes so snow wind streaks run along
+   a bough instead of across it. */
+void addTubeSolid(Mesh& m, const std::vector<std::vector<Vec3>>& rings,
+                  const TubeFrame& frame, float uTile, float vTile,
+                  bool uvAlongU = false) {
+  const int S = static_cast<int>(rings.size());
+  if (S < 2) return;
+  const int M = static_cast<int>(rings[0].size());
+  if (M < 3) return;
+  const float tileU = clampf(uTile, 0.18f, 1.0f);
+  const float tileV = clampf(vTile, 0.18f, 1.0f);
+  auto uvOf = [&](float around, float along) -> Vec2 {
+    return uvAlongU ? Vec2{along, around} : Vec2{around, along};
+  };
+  for (int si = 0; si + 1 < S; ++si) {
+    const float a0 = static_cast<float>(si) / static_cast<float>(S - 1) * tileV;
+    const float a1 = static_cast<float>(si + 1) / static_cast<float>(S - 1) * tileV;
+    for (int j = 0; j < M; ++j) {
+      const int jn = (j + 1) % M;
+      const float w0 = static_cast<float>(j) / static_cast<float>(M) * tileU;
+      const float w1 = static_cast<float>(j + 1) / static_cast<float>(M) * tileU;
+      const Vec3& a = rings[static_cast<size_t>(si)][static_cast<size_t>(j)];
+      const Vec3& b = rings[static_cast<size_t>(si)][static_cast<size_t>(jn)];
+      const Vec3& c = rings[static_cast<size_t>(si + 1)][static_cast<size_t>(jn)];
+      const Vec3& d = rings[static_cast<size_t>(si + 1)][static_cast<size_t>(j)];
+      emitFacet(m, a, d, b, uvOf(w0, a0), uvOf(w0, a1), uvOf(w1, a0));
+      emitFacet(m, b, d, c, uvOf(w1, a0), uvOf(w0, a1), uvOf(w1, a1));
+    }
+  }
+  auto addCap = [&](const std::vector<Vec3>& ring, bool farEnd) {
+    Vec3 ctr{0, 0, 0};
+    for (const Vec3& p : ring) ctr += p;
+    ctr = ctr / static_cast<float>(ring.size());
+    float maxR = 1e-4f;
+    for (const Vec3& p : ring) {
+      const Vec3 d = p - ctr;
+      maxR = std::max(maxR, std::fabs(d.dot(frame.u)));
+      maxR = std::max(maxR, std::fabs(d.dot(frame.v)));
+    }
+    const float ct = clampf(maxR / kSnowDriftTile, 0.18f, 0.55f);
+    auto capUV = [&](const Vec3& p) {
+      const Vec3 d = p - ctr;
+      return uvOf(clampf(0.5f + d.dot(frame.u) / (2.f * maxR) * ct, 0.f, 1.f),
+                  clampf(0.5f + d.dot(frame.v) / (2.f * maxR) * ct, 0.f, 1.f));
+    };
+    const Vec2 centerUV = uvOf(0.5f * ct, 0.5f * ct);
+    for (int j = 0; j < M; ++j) {
+      const Vec3& p0 = ring[static_cast<size_t>(j)];
+      const Vec3& p1 = ring[static_cast<size_t>((j + 1) % M)];
+      if (farEnd) emitFacet(m, ctr, p1, p0, centerUV, capUV(p1), capUV(p0));
+      else        emitFacet(m, ctr, p0, p1, centerUV, capUV(p0), capUV(p1));
+    }
+  };
+  addCap(rings.front(), false);  // outward -axis
+  addCap(rings.back(), true);    // outward +axis
+}
+
+// Elliptical/asymmetric ring: +v is the dome side (snow top), -v flattened
+// underside; `jit[j]` adds faceted lumpiness without tearing the tube.
+std::vector<Vec3> tubeRing(const Vec3& ctr, const TubeFrame& fr,
+                           float ru, float rvUp, float rvDown,
+                           const float* jit, int M) {
+  std::vector<Vec3> ring;
+  ring.reserve(static_cast<size_t>(M));
+  for (int j = 0; j < M; ++j) {
+    const float th = kTwoPi * static_cast<float>(j) / static_cast<float>(M);
+    const float cs = std::cos(th), sn = std::sin(th);
+    const float k = jit ? jit[j] : 1.0f;
+    const float rv = (sn >= 0.f) ? rvUp : rvDown;
+    ring.push_back(ctr + fr.u * (cs * ru * k) + fr.v * (sn * rv * k));
+  }
+  return ring;
+}
+
+// Small squat faceted snow pillow / clump (closed, CCW, lumpy), oriented in
+// world space with elliptical rx/rz footprint and height h.
+void addSnowClump(Mesh& m, const Vec3& ctr, float rx, float rz, float h, Rng& rng) {
+  constexpr int M = 5;
+  const TubeFrame fr{{1, 0, 0}, {0, 0, 1}};  // u x v == -Y (vertical tube)
+  float jit[M];
+  for (int j = 0; j < M; ++j) jit[j] = rng.range(0.82f, 1.18f);
+  const float yy[3] = {-0.35f, 0.10f, 0.82f};
+  const float rr[3] = {0.72f, 1.00f, 0.24f};
+  std::vector<std::vector<Vec3>> rings;
+  rings.reserve(3);
+  for (int s = 0; s < 3; ++s)
+    rings.push_back(tubeRing(ctr + Vec3{0, h * yy[s], 0}, fr,
+                             rx * rr[s], rz * rr[s], rz * rr[s], jit, M));
+  addTubeSolid(m, rings, fr, clampf((rx + rz) / kSnowDriftTile, 0.22f, 0.65f),
+               clampf(h / kSnowDriftTile, 0.22f, 0.65f), true);
+}
+
+}  // namespace
+
+SnowTreeMesh makeSnowTree(Rng& rng, float height) {
+  const float H = std::fmax(height, 0.5f);
+  /* One draw from the caller's Rng seeds a private local stream, so no
+     shared environment Rng state is disturbed beyond that single seed. */
+  Rng tr(rng.next64() ^ 0x5E0A1E5C0FFEEull ^
+         (static_cast<uint64_t>(std::llround(H * 1000.f)) * 0x9E3779B97F4A7C15ull));
+
+  SnowTreeMesh out;
+  out.bark.pos.reserve(3200);
+  out.bark.idx.reserve(9000);
+  out.snow.pos.reserve(4800);
+  out.snow.idx.reserve(13000);
+
+  /* Wind direction biases sweep, bough length and snow drift placement. */
+  const float windAng = tr.range(0.f, kTwoPi);
+  const Vec3 windDir{std::cos(windAng), 0.f, std::sin(windAng)};
+  const float leanX = tr.range(-.045f, .045f) * H;
+  const float leanZ = tr.range(-.040f, .040f) * H;
+  const float swayX = tr.range(-.028f, .028f) * H;
+  const float swayZ = tr.range(-.025f, .025f) * H;
+
+  /* Slightly crooked, wind-swept trunk spine (t = 0..1 of height). */
+  auto spineAt = [&](float t) {
+    Vec3 p{leanX * t + swayX * std::sin(t * kPi),
+           (t * 1.02f - .02f) * H,
+           leanZ * t + swayZ * std::sin(t * kPi)};
+    return p + windDir * (.018f * H * t * t);
+  };
+  auto spineTan = [&](float t) {
+    const float e = .012f;
+    return (spineAt(std::min(1.f, t + e)) -
+            spineAt(std::max(0.f, t - e))).normalized();
+  };
+  /* Flared root collar tapering to a thin crooked leader. */
+  auto trunkR = [&](float t) {
+    const float flare = .055f * H * std::exp(-t * 15.f);
+    const float body = .030f * H * std::pow(std::max(0.f, 1.f - t * .92f), 1.28f);
+    return std::max(flare + body, .0045f * H);
+  };
+
+  /* ---- trunk (7-sided faceted solid, fluted bark, closed top/bottom) ---- */
+  {
+    constexpr int M = 7;
+    const float yf[10] = {0.f, .055f, .13f, .225f, .34f, .465f,
+                          .595f, .725f, .855f, .995f};
+    float flute[M];
+    for (int j = 0; j < M; ++j) flute[j] = tr.range(.86f, 1.14f);
+    std::vector<std::vector<Vec3>> rings;
+    rings.reserve(10);
+    for (int s = 0; s < 10; ++s) {
+      const float t = yf[s];
+      const TubeFrame fr = tubeFrame(spineTan(t));
+      const float r = trunkR(t) * tr.range(.96f, 1.04f);
+      float jit[M];
+      for (int j = 0; j < M; ++j) jit[j] = flute[j];
+      rings.push_back(tubeRing(spineAt(t), fr, r, r, r, jit, M));
+    }
+    const TubeFrame fr0 = tubeFrame(spineTan(.5f));
+    addTubeSolid(out.bark, rings, fr0,
+                 clampf(kTwoPi * trunkR(.35f) / kBarkGrainTile, .35f, 1.f),
+                 clampf(H / kBarkGrainTile, .75f, 1.f));
+  }
+
+  /* ---- flared root buttresses (5 tapered spurs sunk into the relief) ---- */
+  {
+    constexpr int M = 5;
+    const float az0 = tr.range(0.f, kTwoPi);
+    for (int k = 0; k < 5; ++k) {
+      const float a = az0 + (float)k / 5.f * kTwoPi + tr.range(-.22f, .22f);
+      const Vec3 d{std::cos(a), 0.f, std::sin(a)};
+      const float reach = H * tr.range(.068f, .095f);
+      const float r0 = H * tr.range(.014f, .021f);
+      const Vec3 p0 = d * (H * .018f) + Vec3{0, H * .055f, 0};
+      const Vec3 p1 = d * (reach * .58f) + Vec3{0, H * .010f, 0};
+      const Vec3 p2 = d * reach + Vec3{0, -H * .032f, 0};
+      const Vec3 axis = (p2 - p0).normalized();
+      const TubeFrame fr = tubeFrame(axis);
+      const float rads[3] = {r0, r0 * .62f, r0 * .16f};
+      const Vec3 ctrs[3] = {p0, p1, p2};
+      std::vector<std::vector<Vec3>> rings;
+      rings.reserve(3);
+      float jit[M];
+      for (int j = 0; j < M; ++j) jit[j] = tr.range(.88f, 1.12f);
+      for (int s = 0; s < 3; ++s)
+        rings.push_back(tubeRing(ctrs[s], fr, rads[s], rads[s] * .85f,
+                                 rads[s] * .85f, jit, M));
+      addTubeSolid(out.bark, rings, fr,
+                   clampf(reach / kBarkGrainTile, .22f, .65f),
+                   clampf(reach / kBarkGrainTile, .22f, .65f));
+    }
+  }
+
+  /* ---- irregular tiers of drooping boughs + sculpted snow loads ---- */
+  const int tiers = tr.irange(4, 6);
+  for (int ti = 0; ti < tiers; ++ti) {
+    const float frac = static_cast<float>(ti) / static_cast<float>(tiers - 1);
+    const float tH = clampf(lerpf(.205f, .855f, frac) + tr.range(-.022f, .022f),
+                            .16f, .90f);
+    const int nBough = static_cast<int>(std::lround(lerpf(6.0f, 3.0f, frac)));
+    const float tierAz = tr.range(0.f, kTwoPi);
+    const float trunkAt = trunkR(tH);
+
+    for (int bi = 0; bi < nBough; ++bi) {
+      /* broken/missing boughs break the Christmas-tree symmetry */
+      if (ti < tiers - 1 && tr.chance(.11f)) continue;
+      float az = tierAz + (float)bi / (float)nBough * kTwoPi + tr.range(-.30f, .30f);
+      const Vec3 dir{std::cos(az), 0.f, std::sin(az)};
+      const float windAlign = .5f + .5f * dir.dot(windDir);
+      const float len = H * lerpf(.31f, .105f, frac) *
+                        tr.range(.76f, 1.24f) * (.88f + .24f * windAlign);
+      const float pitch0 = tr.range(-.10f, .13f);
+      const float droop = len * tr.range(lerpf(.24f, .34f, frac),
+                                        lerpf(.44f, .30f, frac));
+      const Vec3 side{-dir.z, 0.f, dir.x};
+      const float sweep = tr.range(-.05f, .12f) + .08f * windAlign;
+      const Vec3 root = spineAt(tH) + dir * (trunkAt * .45f) +
+                        Vec3{0, H * .006f, 0};
+      auto boughPt = [&](float s) {
+        return root + dir * (len * s) +
+               side * (len * sweep * s * s) +
+               Vec3{0, pitch0 * len * s - droop * s * s, 0};
+      };
+      auto boughTan = [&](float s) {
+        const float e = .02f;
+        return (boughPt(std::min(1.f, s + e)) -
+                boughPt(std::max(0.f, s - e))).normalized();
+      };
+      const float r0 = H * lerpf(.018f, .011f, frac) * tr.range(.82f, 1.18f);
+      auto boughRu = [&](float s) { return r0 * std::pow(std::max(.04f, 1.f - s * .88f), 1.1f); };
+
+      /* bark bough: 4 stations, 5 sides, flattened elliptical cross-section */
+      {
+        constexpr int M = 5;
+        const float bs[4] = {0.f, .42f, .76f, 1.f};
+        std::vector<std::vector<Vec3>> rings;
+        rings.reserve(4);
+        float jit[M];
+        for (int j = 0; j < M; ++j) jit[j] = tr.range(.86f, 1.14f);
+        for (int s = 0; s < 4; ++s) {
+          const float r = boughRu(bs[s]);
+          const TubeFrame fr = tubeFrame(boughTan(bs[s]));
+          rings.push_back(tubeRing(boughPt(bs[s]), fr, r, r * .66f, r * .66f, jit, M));
+        }
+        addTubeSolid(out.bark, rings, tubeFrame(boughTan(.5f)),
+                     clampf(len / kBarkGrainTile, .30f, 1.f),
+                     clampf(r0 * kTwoPi / kBarkGrainTile, .20f, .50f));
+      }
+
+      /* occasional forked twig for a ragged, windswept crown */
+      if (frac < .78f && tr.chance(.28f)) {
+        constexpr int M = 4;
+        const float sFork = tr.range(.38f, .66f);
+        const float fSign = tr.sign();
+        const Vec3 forkDir = (dir * .55f + side * (fSign * tr.range(.65f, 1.05f)) +
+                              Vec3{0, -tr.range(.05f, .22f), 0}).normalized();
+        const float fLen = len * tr.range(.28f, .48f);
+        const Vec3 f0 = boughPt(sFork);
+        const TubeFrame fr = tubeFrame(forkDir);
+        const float fr0 = boughRu(sFork) * .62f;
+        std::vector<std::vector<Vec3>> rings;
+        rings.reserve(3);
+        float jit[M];
+        for (int j = 0; j < M; ++j) jit[j] = tr.range(.88f, 1.12f);
+        const Vec3 fc[3] = {f0 - forkDir * (fr0 * .4f),
+                            f0 + forkDir * (fLen * .55f),
+                            f0 + forkDir * fLen + Vec3{0, -fLen * .10f, 0}};
+        const float rr[3] = {fr0, fr0 * .55f, fr0 * .14f};
+        for (int s = 0; s < 3; ++s)
+          rings.push_back(tubeRing(fc[s], fr, rr[s], rr[s] * .72f, rr[s] * .72f, jit, M));
+        addTubeSolid(out.bark, rings, fr,
+                     clampf(fLen / kBarkGrainTile, .20f, .60f), .22f);
+        /* small snow cap on the fork */
+        const float capT = H * .010f * tr.range(.75f, 1.15f);
+        float sjit[5];
+        for (int j = 0; j < 5; ++j) sjit[j] = tr.range(.86f, 1.14f);
+        std::vector<std::vector<Vec3>> srings;
+        srings.reserve(3);
+        for (int s = 0; s < 3; ++s) {
+          const float u = .15f + .82f * static_cast<float>(s) / 2.f;
+          const Vec3 c = f0 + forkDir * (fLen * u) + Vec3{0, capT * .55f, 0};
+          const float w = capT * (s == 1 ? 1.2f : .55f);
+          srings.push_back(tubeRing(c, fr, w, capT * (s == 1 ? .9f : .45f),
+                                    capT * .30f, sjit, 5));
+        }
+        addTubeSolid(out.snow, srings, fr, .28f,
+                     clampf(fLen / kSnowDriftTile, .25f, .75f), true);
+      }
+
+      /* ---- thick sculpted snow load sitting ON TOP of the bough ----
+         7-sided lumpy cap: domed upper half, flattened overhanging lower
+         lip, wider than the bark bough, drooping with it; ~20% of boughs
+         carry a thinner wind-scoured load so dark wood still reads. */
+      {
+        constexpr int M = 6;
+        const float sc[4] = {.06f, .34f, .72f, 1.02f};
+        const float thickShape[4] = {.42f, 1.05f, .92f, .28f};
+        const float thin = tr.chance(.20f) ? tr.range(.45f, .68f) : 1.f;
+        const float thick = H * lerpf(.021f, .013f, frac) * tr.range(.86f, 1.18f) * thin;
+        float jit[M];
+        for (int j = 0; j < M; ++j) jit[j] = tr.range(.86f, 1.14f);
+        std::vector<std::vector<Vec3>> rings;
+        rings.reserve(4);
+        for (int s = 0; s < 4; ++s) {
+          const float u = std::min(sc[s], 1.f);
+          const Vec3 c = boughPt(sc[s]);
+          const TubeFrame fr = tubeFrame(boughTan(u));
+          const float rb = boughRu(u);
+          const float th = thick * thickShape[s];
+          const float rvDown = th * .38f;
+          /* bottom of the snow cap overlaps the top of the bark bough */
+          const Vec3 ctr = c + fr.v * (rb * .66f + rvDown * .85f);
+          rings.push_back(tubeRing(ctr, fr, rb * 1.55f + H * .0015f,
+                                   th, rvDown, jit, M));
+        }
+        addTubeSolid(out.snow, rings, tubeFrame(boughTan(.5f)),
+                     clampf(len / kSnowDriftTile, .35f, 1.f), .42f, true);
+      }
+
+      /* snow clump wedged in the trunk/bough crotch */
+      {
+        const float cs = H * lerpf(.021f, .013f, frac) * tr.range(.80f, 1.20f);
+        const Vec3 c = spineAt(tH) + dir * (trunkAt * .75f) +
+                       Vec3{0, trunkAt * .52f + cs * .10f, 0};
+        addSnowClump(out.snow, c, cs * 1.25f, cs * 1.05f, cs * 1.15f, tr);
+      }
+      /* drooping snow blob at the branch tip */
+      {
+        const float ts = H * lerpf(.017f, .011f, frac) * tr.range(.78f, 1.22f);
+        const Vec3 tip = boughPt(.99f);
+        const TubeFrame fr = tubeFrame(boughTan(.98f));
+        const Vec3 c = tip + fr.v * (boughRu(.99f) * .60f + ts * .15f) +
+                       dir * (ts * .35f) + Vec3{0, -ts * .12f, 0};
+        addSnowClump(out.snow, c, ts * 1.35f, ts * .95f, ts * 1.10f, tr);
+      }
+    }
+  }
+
+  /* ---- snow hoods on the crooked upper leader + trunk crooks ---- */
+  {
+    constexpr int M = 6;
+    float jit[M];
+    for (int j = 0; j < M; ++j) jit[j] = tr.range(.84f, 1.16f);
+    std::vector<std::vector<Vec3>> rings;
+    rings.reserve(4);
+    const float st[4] = {.91f, .955f, .99f, 1.025f};
+    const float rs[4] = {1.35f, 1.55f, 1.05f, .18f};
+    const float th = H * .014f;
+    for (int s = 0; s < 4; ++s) {
+      const float t = std::min(st[s], 1.f);
+      const TubeFrame fr = tubeFrame(spineTan(t));
+      const Vec3 c = spineAt(t) + fr.v * (th * .55f) +
+                     Vec3{0, (st[s] - t) * H, 0};
+      const float r = (trunkR(t) * 1.45f + H * .002f) * rs[s];
+      rings.push_back(tubeRing(c, fr, r, th * rs[s], th * .34f * rs[s], jit, M));
+    }
+    addTubeSolid(out.snow, rings, tubeFrame(spineTan(.96f)), .32f, .35f, true);
+  }
+  for (int k = 0; k < 2; ++k) {
+    const float t = k == 0 ? tr.range(.42f, .58f) : tr.range(.64f, .78f);
+    const float cs = H * tr.range(.012f, .018f);
+    const Vec3 c = spineAt(t) + windDir * (trunkR(t) * .85f) +
+                   Vec3{0, trunkR(t) * .55f, 0};
+    addSnowClump(out.snow, c, cs * 1.3f, cs, cs, tr);
+  }
+
+  return out;
+}
+
 void appendMesh(Mesh& dst, const Mesh& src) {
   const uint32_t offset = static_cast<uint32_t>(dst.pos.size());
   dst.pos.insert(dst.pos.end(), src.pos.begin(), src.pos.end());

@@ -1253,6 +1253,37 @@ Environment buildEnvironment(Rng& rng) {
     }
   }
 
+  /* ---- v15 snow-laden conifers (2 DrawItems per tree: bark + snow) ----
+     Purely additive at the END of buildEnvironment: every tree uses its own
+     LOCAL Rng (0xACED0B01 + i*977), so the shared main-stream rng, all 162
+     v14 items, the 32 colliders, firePos and both banners stay bit-identical.
+     Bark uses mat5/mat6 (wood grain albedo), snow uses mat4 (full snow PBR:
+     albedo/normal/roughness + snowSparkle); both cast real moon + fire shadows.
+     Grounded on groundHeight (sunk .10m so flared roots and the lowest
+     snow loads meet the relief with no floating min-vertex gap),
+     placed on the courtyard background/perimeter near the arch piers and
+     behind the left arch for an atmospheric depth plane — clear of the hero,
+     the fire pool and the arch openings' centre line. No new colliders. */
+  {
+    struct Tree { float x, z, h; int barkMat; };
+    const Tree trees[3] = {
+        {-8.2f, -5.8f, 3.9f, kMatWood},      /* left perimeter, behind arch pier */
+        { 7.2f, -5.8f, 4.1f, kMatWoodDark},  /* right perimeter, near arch pier */
+        {-6.6f, -9.4f, 4.5f, kMatWoodDark},  /* far left backdrop, behind arch */
+    };
+    for (int i = 0; i < 3; ++i) {
+      const Tree& t = trees[i];
+      Rng treeRng(0xACED0B01ull + (uint64_t)i * 977ull);
+      SnowTreeMesh tree = makeSnowTree(treeRng, t.h);
+      const float yaw = treeRng.range(0.f, 2.f * kPi);
+      const Vec3 pos{t.x, groundHeight(t.x, t.z) - .10f, t.z};
+      addItem(env, std::move(tree.bark), pos, {0, yaw, 0}, {1, 1, 1},
+              t.barkMat, true);
+      addItem(env, std::move(tree.snow), pos, {0, yaw, 0}, {1, 1, 1},
+              kMatSnow, true);
+    }
+  }
+
   return env;
 }
 

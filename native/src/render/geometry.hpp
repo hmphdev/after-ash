@@ -41,6 +41,13 @@ Mesh makeTatteredBanner(float w, float h, Rng& rng);
    icosahedron cut by random cleavage planes + flat underside. */
 Mesh makeShardRock(Rng& rng, float r, float flattenY=0.68f);
 Mesh makeShardRock(float r, Rng& rng, float flattenY=0.68f);
+/* Weathered snow-laden conifer: two matching closed-solid meshes at origin,
+   base at y=0, +Y up, CCW outward flat/faceted normals, UVs 0..1.
+   `bark` -> mat5/mat6 (wood grain); `snow` -> mat4 (full snow PBR).
+   All randomness derives from a local Rng seeded off `rng` (1 caller draw).
+   Combined triangle count <= 6000. */
+struct SnowTreeMesh { Mesh bark; Mesh snow; };
+SnowTreeMesh makeSnowTree(Rng& rng, float height);
 
 void appendMesh(Mesh& dst, const Mesh& src); /* concat, indices offset */
 Mesh transformed(const Mesh& src, const Vec3& pos, const Vec3& eulerRad, const Vec3& scale);
