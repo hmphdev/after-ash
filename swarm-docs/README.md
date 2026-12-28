@@ -6,11 +6,11 @@
 - Latest native frames for comparison: highest `vNN_*` JPGs in `swarm-docs/refs/` and `/tmp/opencode/`.
 - Stable engine docs: `/root/After-Ash/native/docs/`.
 
-## Image inspection (confirmed working Dec 28)
-Both the **coordinator** and **subagents** can call `read` on images. Prefer downscaled JPGs
-(≤768px long edge) — never read raw multi-MB source PNGs. Refs are in `swarm-docs/refs/`; latest
-rendered frames are in `/tmp/opencode/` and `swarm-docs/refs/vNN_*.jpg`. Ignore the small white
-4-point sparkle bottom-right of generated `p*.jpg` refs (UI watermark, not scene content).
+## Image inspection
+Both the coordinator and subagents **may call `read` on downscaled JPGs (≤768px long edge)** to
+view refs and rendered frames directly — with eyes they code much better. Never read raw
+multi-MB source PNGs; use `ffmpeg -vf scale='min(768,iw)':-2` first. Ignore the small white
+4-point sparkle bottom-right of generated `p*` refs (UI watermark, not scene content).
 
 ## Worktree isolation
 Each agent works ONLY inside its assigned worktree:
