@@ -242,12 +242,13 @@ ProceduralTextures generateProceduralTextures(uint64_t seed) {
     const int W = 256, Hh = 256, bh = 26, bw = 64;
     std::vector<float> hh((size_t)W * Hh, 0.5f);
     Image alb(W, Hh);
+    Rng chipRng(seed ^ 0x57105B0C1234ABCDull); /* extra chips, no main-stream shift */
     for (int rowY = 0, ri = 0; rowY < Hh; rowY += bh, ++ri) {
       float off = (ri % 2) ? bw * 0.5f : 0.f; /* alternate courses offset half a brick */
       for (float bx = -off; bx < (float)W; bx += (float)bw) {
         float jit = rng.range(0.82f, 1.18f);          /* per-brick value jitter */
         float warm = rng.range(-5.f, 5.f);            /* slight warm/cool tint drift */
-        float faceH = clamp01(rng.range(0.72f, 0.88f));
+        float faceH = clamp01(rng.range(0.76f, 0.92f));
         float mortJit = rng.range(0.9f, 1.1f);
         for (int ly = 0; ly < bh; ++ly) {
           int wy = wrapIdx(rowY + ly, Hh);
@@ -257,26 +258,41 @@ ProceduralTextures generateProceduralTextures(uint64_t seed) {
             bool bevel = !mortar && (lx == bw - 3 || ly == bh - 3);  /* 1px arris ramp */
             float hv, cr, cg, cb;
             if (mortar) {
-              hv = 0.22f + rng.range(-0.05f, 0.05f);
-              float mj = mortJit * rng.range(0.92f, 1.08f);
-              cr = 60.f * mj;
-              cg = 61.f * mj;
-              cb = 66.f * mj;
+              hv = 0.15f + rng.range(-0.06f, 0.06f); /* deeper, rougher mortar */
+              float mj = mortJit * rng.range(0.86f, 1.14f);
+              cr = 52.f * mj;                        /* neutral-dark slate mortar */
+              cg = 54.f * mj;
+              cb = 58.f * mj;
             } else {
-              hv = faceH + rng.range(-0.03f, 0.03f);
-              if (bevel) hv = lerpf(hv, 0.30f, 0.55f);
+              hv = faceH + rng.range(-0.04f, 0.04f);
+              if (bevel) hv = lerpf(hv, 0.24f, 0.65f);
               float shade = 1.f;
-              if (ly == 0) shade *= 1.30f;          /* top edge catches light */
+              if (ly == 0) shade *= 1.32f;          /* top edge catches light */
               else if (lx == 0) shade *= 1.15f;     /* left edge catches a little */
-              if (ly == bh - 3) shade *= 0.70f;     /* underside of the arris mirrors shadow */
-              if (lx == bw - 3) shade *= 0.84f;
-              cr = (98.f * jit + warm) * shade;     /* mid blue-grey brick */
-              cg = (107.f * jit) * shade;
-              cb = (119.f * jit - warm) * shade;
-              float n = rng.range(-6.f, 6.f);
+              if (ly == bh - 3) shade *= 0.63f;     /* underside of the arris mirrors shadow */
+              if (lx == bw - 3) shade *= 0.80f;
+              cr = (101.f * jit + warm) * shade;    /* neutral dark slate brick */
+              cg = (105.f * jit) * shade;
+              cb = (111.f * jit - warm) * shade;
+              float n = rng.range(-8.f, 8.f);       /* coarse stone chip noise */
               cr += n;
               cg += n;
               cb += n;
+              /* Dark soot/grime streaks clinging just above the block's
+                 bottom edge. lx-local wavy mask: brick boundaries are
+                 mortar, so there is no discontinuity across the tile wrap.
+                 Derived from existing per-brick jitter (no extra RNG draws). */
+              if (ly >= bh - 9) {
+                float gy = (float)(ly - (bh - 9)) / 6.f;
+                float phase = jit * 19.f + warm * 0.35f;
+                float streak = 0.5f + 0.5f * std::sin((float)lx * 0.47f + phase +
+                                                      0.6f * std::sin((float)lx * 0.19f + phase * 1.7f));
+                float g = (0.30f + 0.70f * streak) * gy * gy * 0.36f;
+                cr *= 1.f - g;
+                cg *= 1.f - g;
+                cb *= 1.f - g;
+                hv -= 0.04f * g;
+              }
             }
             hh[(size_t)wy * W + wx] = clamp01(hv);
             alb.set(wx, wy, u8c(cr), u8c(cg), u8c(cb), 255);
@@ -288,21 +304,24 @@ ProceduralTextures generateProceduralTextures(uint64_t seed) {
     for (int i = 0; i < nCrack; ++i) {
       float sx = rng.range(0.f, (float)W), sy = rng.range(0.f, (float)Hh);
       int steps = rng.irange(40, 95);
-      crackWalk(hh, W, Hh, &alb, rng, sx, sy, steps, 0.32f, 30, 32, 38, 0.75f, true);
+      crackWalk(hh, W, Hh, &alb, rng, sx, sy, steps, 0.44f, 24, 26, 31, 0.85f, true);
     }
-    for (int i = 0; i < 520; ++i) {
-      float x = rng.range(0.f, (float)W), y = rng.range(0.f, (float)Hh);
-      float rad = rng.range(0.8f, 2.6f);
-      float dh = rng.range(-0.13f, 0.13f);
-      bool light = rng.chance(0.5f);
-      float a = rng.range(0.18f, 0.45f);
-      if (light) blendDot(alb, x, y, rad, 155, 163, 176, a, true);
-      else blendDot(alb, x, y, rad, 50, 54, 62, a, true);
+    /* 520 main-stream chips (frozen count, preserves every downstream
+       texture's RNG draws) plus 160 extra chips from a dedicated sub-rng. */
+    for (int i = 0; i < 680; ++i) {
+      Rng& cs = (i < 520) ? rng : chipRng;
+      float x = cs.range(0.f, (float)W), y = cs.range(0.f, (float)Hh);
+      float rad = cs.range(0.8f, 2.8f);
+      float dh = cs.range(-0.19f, 0.19f);
+      bool light = cs.chance(0.5f);
+      float a = cs.range(0.22f, 0.56f);
+      if (light) blendDot(alb, x, y, rad, 146, 152, 162, a, true);
+      else blendDot(alb, x, y, rad, 34, 38, 44, a, true);
       addHeightBlob(hh, W, Hh, x, y, rad, dh, 0, 1.2f, true);
     }
     t.stone.albedo = alb;
-    t.stone.normal = heightToNormal(heightImage(hh, W, Hh), 2.6f);
-    t.stone.roughness = roughnessImage(hh, W, Hh, 0.92f, 0.16f);
+    t.stone.normal = heightToNormal(heightImage(hh, W, Hh), 3.65f); /* ~1.4x relief */
+    t.stone.roughness = roughnessImage(hh, W, Hh, 0.93f, 0.22f);
   }
 
   /* ---------------- ground: 512, cold ash/snow-dusted earth ---------------- */
@@ -329,14 +348,14 @@ ProceduralTextures generateProceduralTextures(uint64_t seed) {
        sub-rngs; the main stream is rewound to its pre-cluster position
        before sparkles, so every downstream texture stays byte-identical
        (harness-verified). */
-    Image alb(W, Hh, 88, 100, 118, 255); /* cold earth (was 94,105,121) */
+    Image alb(W, Hh, 98, 102, 108, 255); /* neutral dark slate earth (was 88,100,118) */
     for (int i = 0; i < 26; ++i) {     /* soft cold-light / dark patches, shrunk */
       float x = rng.range(0.f, (float)W), y = rng.range(0.f, (float)Hh);
       float rx = rng.range(30.f, 110.f);
       float ry = rx * rng.range(0.5f, 1.f);
       float a = rng.range(0.10f, 0.22f);
-      if (rng.chance(0.55f)) blendEllipse(alb, x, y, rx, ry, 122, 134, 152, a, true);
-      else blendEllipse(alb, x, y, rx, ry, 88, 96, 110, a, true);
+      if (rng.chance(0.55f)) blendEllipse(alb, x, y, rx, ry, 118, 123, 131, a, true);
+      else blendEllipse(alb, x, y, rx, ry, 83, 87, 93, a, true);
     }
     addPixelNoise(alb, rng, 4.f);
     int nSp = rng.irange(215, 270); /* earth speckle halved (was 430-540): snow covers much of it; +60 sparkles stays <=600 dots */
@@ -344,8 +363,8 @@ ProceduralTextures generateProceduralTextures(uint64_t seed) {
       float x = rng.range(0.f, (float)W), y = rng.range(0.f, (float)Hh);
       float rad = rng.range(0.8f, 2.8f);
       float a = rng.range(0.10f, 0.28f) * 0.5f; /* muted: was a contrast outlier on paler earth */
-      if (rng.chance(0.5f)) blendDot(alb, x, y, rad, 160, 172, 190, a, true);
-      else blendDot(alb, x, y, rad, 78, 86, 100, a, true);
+      if (rng.chance(0.5f)) blendDot(alb, x, y, rad, 150, 156, 164, a, true);
+      else blendDot(alb, x, y, rad, 78, 82, 88, a, true);
     }
     /* Pale dusting over the earth (albedo only; height field intentionally
        unchanged — thin dusting, normal still reads as earth relief).
@@ -428,7 +447,7 @@ ProceduralTextures generateProceduralTextures(uint64_t seed) {
         }
       }
       /* Composite once: soft saturation (1-exp(-cov)) caps overlaps. */
-      const float sr = 122.f, sg = 136.f, sb = 156.f;
+      const float sr = 118.f, sg = 123.f, sb = 131.f; /* neutral pale dust (was 122,136,156) */
       for (int y = 0; y < Hh; ++y) {
         for (int x = 0; x < W; ++x) {
           size_t idx = (size_t)y * W + x;
@@ -474,19 +493,45 @@ ProceduralTextures generateProceduralTextures(uint64_t seed) {
         float x = gr.range(0.f, (float)W), y = gr.range(0.f, (float)Hh);
         float rad = gr.range(1.2f, 3.2f);
         float a = 0.4f * gr.range(0.55f, 1.f);
-        blendDot(alb, x, y, rad, 132, 144, 164, a, true);
+        blendDot(alb, x, y, rad, 126, 132, 140, a, true);
       }
     }
     for (int i = 0; i < 60; ++i) { /* frost sparkles, dimmed further (was *0.55) */
       float x = rng.range(0.f, (float)(W - 1)), y = rng.range(0.f, (float)(Hh - 1));
       float rad = rng.range(0.7f, 1.9f);
       float a = rng.range(0.45f, 0.9f) * 0.55f * 0.25f;
-      blendDot(alb, x, y, rad, 208, 224, 242, a, true);
-      if (rng.chance(0.3f)) blendDot(alb, x, y, rad * 0.45f, 240, 248, 255, 0.5f * 0.25f, true);
+      blendDot(alb, x, y, rad, 206, 214, 224, a, true);
+      if (rng.chance(0.3f)) blendDot(alb, x, y, rad * 0.45f, 236, 240, 246, 0.5f * 0.25f, true);
+    }
+    /* Crystalline grain + subtle wind-ripple streaks (albedo + height ->
+       normal/roughness). All periodic in x/y with integer cycles or per-pixel
+       from a dedicated sub-rng, so the tile wraps cleanly and the main RNG
+       stream (and every downstream texture) is untouched. */
+    {
+      Rng cr(seed ^ 0xC4A5711E5EED1234ull);
+      float rp = cr.range(0.f, 2.f * kPi), rp2 = cr.range(0.f, 2.f * kPi);
+      for (int y = 0; y < Hh; ++y) {
+        float fy = (float)y / (float)Hh;
+        for (int x = 0; x < W; ++x) {
+          float fx = (float)x / (float)W;
+          float warp = 0.28f * std::sin(2.f * kPi * (2.f * fx + 1.f * fy) + rp) +
+                       0.14f * std::sin(2.f * kPi * (3.f * fx - 2.f * fy) + rp2);
+          float ripple = std::sin(2.f * kPi * (24.f * (fy + warp * 0.08f)) + rp);
+          float fineRipple = std::sin(2.f * kPi * (48.f * (fy + warp * 0.05f)) + rp2);
+          size_t idx = (size_t)y * W + x;
+          float crystal = cr.range(-1.f, 1.f);
+          hh[idx] = clamp01(hh[idx] + 0.016f * ripple + 0.008f * fineRipple + 0.022f * crystal);
+          uint8_t* p = alb.px(x, y);
+          float dv = 1.75f * ripple + 0.85f * fineRipple + 3.0f * crystal;
+          p[0] = u8c(p[0] + dv);
+          p[1] = u8c(p[1] + dv);
+          p[2] = u8c(p[2] + dv * 0.95f);
+        }
+      }
     }
     t.ground.albedo = alb;
-    t.ground.normal = heightToNormal(heightImage(hh, W, Hh), 0.9f);
-    t.ground.roughness = roughnessImage(hh, W, Hh, 0.9f, 0.22f);
+    t.ground.normal = heightToNormal(heightImage(hh, W, Hh), 1.25f);
+    t.ground.roughness = roughnessImage(hh, W, Hh, 0.9f, 0.24f);
   }
 
   /* ---------------- rock: 256 pitted, strata-cracked ---------------- */
@@ -599,20 +644,20 @@ ProceduralTextures generateProceduralTextures(uint64_t seed) {
       float delta = rng.range(-0.08f, 0.08f);
       addHeightBlob(hh, W, Hh, x, y, rad, delta, 0, 1.f, true);
     }
-    Image alb(W, Hh, 222, 231, 243, 255); /* blue-white base */
+    Image alb(W, Hh, 224, 229, 236, 255); /* neutral blue-white base (was 222,231,243) */
     for (int i = 0; i < 22; ++i) { /* large soft blue-grey shadow patches */
       float x = rng.range(0.f, (float)W), y = rng.range(0.f, (float)Hh);
       float rx = rng.range(30.f, 110.f);
       float ry = rx * rng.range(0.5f, 1.f);
       float a = rng.range(0.10f, 0.22f);
-      blendEllipse(alb, x, y, rx, ry, 168, 184, 205, a, true);
+      blendEllipse(alb, x, y, rx, ry, 176, 184, 195, a, true);
     }
     for (int i = 0; i < 8; ++i) { /* faint bright drift crests */
       float x = rng.range(0.f, (float)W), y = rng.range(0.f, (float)Hh);
       float rx = rng.range(26.f, 80.f);
       float ry = rx * rng.range(0.4f, 0.8f);
       float a = rng.range(0.08f, 0.15f);
-      blendEllipse(alb, x, y, rx, ry, 238, 245, 253, a, true);
+      blendEllipse(alb, x, y, rx, ry, 238, 242, 248, a, true);
     }
     for (int i = 0; i < 120; ++i) { /* wind streaks: elongated smears along +X */
       float x = rng.range(0.f, (float)W), y = rng.range(0.f, (float)Hh);
@@ -620,28 +665,67 @@ ProceduralTextures generateProceduralTextures(uint64_t seed) {
       float ry = rng.range(1.2f, 3.0f);
       float a = rng.range(0.12f, 0.28f);
       float dv = rng.range(-10.f, 10.f); /* +-10 value variation about the base */
-      blendEllipse(alb, x, y, rx, ry, u8c(222.f + dv), u8c(231.f + dv), u8c(243.f + dv), a, true);
+      blendEllipse(alb, x, y, rx, ry, u8c(224.f + dv), u8c(229.f + dv), u8c(236.f + dv), a, true);
     }
     for (int i = 0; i < 2500; ++i) { /* fine grain speckle +-7-ish value */
       float x = rng.range(0.f, (float)W), y = rng.range(0.f, (float)Hh);
       float rad = rng.range(0.7f, 1.4f);
       float a = rng.range(0.35f, 0.70f);
-      if (rng.chance(0.5f)) blendDot(alb, x, y, rad, 238, 244, 252, a, true);
-      else blendDot(alb, x, y, rad, 196, 208, 224, a, true);
+      if (rng.chance(0.5f)) blendDot(alb, x, y, rad, 238, 241, 247, a, true);
+      else blendDot(alb, x, y, rad, 198, 205, 214, a, true);
     }
     for (int i = 0; i < 40; ++i) { /* sparse grit */
       float x = rng.range(0.f, (float)W), y = rng.range(0.f, (float)Hh);
       float rad = rng.range(0.8f, 1.6f);
       float a = rng.range(0.5f, 0.8f);
-      blendDot(alb, x, y, rad, 120, 135, 155, a, true);
+      blendDot(alb, x, y, rad, 128, 138, 150, a, true);
     }
-    for (int i = 0; i < 90; ++i) { /* sparkle seeds: pure-white single px */
+    for (int i = 0; i < 90; ++i) { /* sparkle seeds: near-white single px */
       int x = rng.irange(0, W - 1), y = rng.irange(0, Hh - 1);
-      alb.set(x, y, 255, 255, 255, 255);
+      alb.set(x, y, 251, 253, 255, 255);
+    }
+    /* Crust micro-variation: dedicated sub-rng adds sparkle/crust grains to
+       the height field (feeds normal) and a finer roughness modulation so
+       glints read on the icy crust. Fully wrap-safe; no main-stream draws. */
+    std::vector<float> crust((size_t)W * Hh, 0.f);
+    {
+      Rng mi(seed ^ 0x5E0A7C9E12345678ull);
+      for (int y = 0; y < Hh; ++y) {
+        for (int x = 0; x < W; ++x) {
+          size_t idx = (size_t)y * W + x;
+          float g = mi.range(-1.f, 1.f);
+          float crustCell = std::sin(2.f * kPi * (14.f * (float)x / (float)W) + 0.7f) *
+                            std::sin(2.f * kPi * (14.f * (float)y / (float)Hh) + 1.3f);
+          hh[idx] = clamp01(hh[idx] + 0.018f * g + 0.010f * crustCell);
+          crust[idx] = 0.045f * g + 0.025f * crustCell;
+        }
+      }
+      for (int i = 0; i < 950; ++i) { /* sparkle crystal facets: locally smoother */
+        float x = mi.range(0.f, (float)W), y = mi.range(0.f, (float)Hh);
+        float rad = mi.range(0.6f, 1.6f);
+        float amp = -mi.range(0.08f, 0.20f);
+        addHeightBlob(hh, W, Hh, x, y, rad, amp * 0.10f, 0, 1.f, true);
+        int x0 = (int)std::floor(x - rad), x1 = (int)std::ceil(x + rad);
+        int y0 = (int)std::floor(y - rad), y1 = (int)std::ceil(y + rad);
+        for (int yy = y0; yy <= y1; ++yy) {
+          for (int xx = x0; xx <= x1; ++xx) {
+            float d = std::sqrt((float)(xx - x) * (xx - x) + (float)(yy - y) * (yy - y));
+            if (d >= rad) continue;
+            int ox, oy;
+            if (!resolveXY(xx, yy, W, Hh, true, ox, oy)) continue;
+            crust[(size_t)oy * W + ox] += amp * std::pow(1.f - d / rad, 1.3f);
+          }
+        }
+      }
     }
     t.snow.albedo = alb;
-    t.snow.normal = heightToNormal(heightImage(hh, W, Hh), 0.65f);
-    t.snow.roughness = roughnessImage(hh, W, Hh, 0.80f, 0.22f);
+    t.snow.normal = heightToNormal(heightImage(hh, W, Hh), 1.05f);
+    Image sr = roughnessImage(hh, W, Hh, 0.80f, 0.22f);
+    for (size_t i = 0; i < (size_t)W * Hh; ++i) {
+      uint8_t u = u8unit(clamp01((float)sr.rgba[i * 4] / 255.f + crust[i]));
+      sr.rgba[i * 4] = sr.rgba[i * 4 + 1] = sr.rgba[i * 4 + 2] = u;
+    }
+    t.snow.roughness = sr;
   }
 
   /* ---------------- wood: 256 vertical grain ---------------- */
@@ -791,6 +875,14 @@ ProceduralTextures generateProceduralTextures(uint64_t seed) {
         float a = clamp01(std::pow(horiz, 0.9f) * vert);
         float k = clamp01((1.f - hn) * (1.f - 0.7f * tv));
         float cr = lerpf(gr, 255.f, k), cg = lerpf(gg, 190.f, k), cb = lerpf(gb, 100.f, k);
+        /* Slightly hotter yellow-white core near the base centre; fades out
+           by t~0.35, so the alpha silhouette and deep-orange tips are intact. */
+        float dTv = (tv - 0.06f) / 0.16f, dHn = hn / 0.38f;
+        float core = std::exp(-(dTv * dTv)) * std::exp(-(dHn * dHn));
+        float kc = 0.55f * core;
+        cr = lerpf(cr, 255.f, kc);
+        cg = lerpf(cg, 238.f, kc);
+        cb = lerpf(cb, 185.f, kc);
         alb.set(x, y, u8c(cr), u8c(cg), u8c(cb), u8unit(a));
       }
     }
@@ -858,6 +950,95 @@ ProceduralTextures generateProceduralTextures(uint64_t seed) {
       addHeightBlob(hh, W, Hh, x, y, rad, delta, 0, 1.f, true);
     }
     t.clothNormal = heightToNormal(heightImage(hh, W, Hh), 1.1f);
+  }
+
+  /* ---------------- ice: 256 deep teal fractured ice (mat23) ----------------
+     Dedicated sub-rngs only (seed ^ const) so no existing texture's RNG
+     stream shifts. Diagonal fracture families and strata veins use integer
+     cycle counts over the tile plus periodic warps, so all fields wrap
+     seamlessly. Height -> normal via heightToNormal(strength 3.2) gives
+     crisp faceted ridges; roughness varies .12-.38 around a .22 base. */
+  {
+    const int W = 256, Hh = 256;
+    Rng ir(seed ^ 0x1CE5A17E5EED4321ull);
+    Rng ic(seed ^ 0x1CE5B0A7C0FFEE11ull);
+    float p1 = ir.range(0.f, 2.f * kPi), p2 = ir.range(0.f, 2.f * kPi);
+    float pA = ir.range(0.f, 2.f * kPi), pB = ir.range(0.f, 2.f * kPi),
+          pC = ir.range(0.f, 2.f * kPi), pS = ir.range(0.f, 2.f * kPi);
+    std::vector<float> hh((size_t)W * Hh, 0.62f);
+    std::vector<float> crack((size_t)W * Hh, 0.f);
+    std::vector<float> strata((size_t)W * Hh, 0.f);
+    std::vector<float> rim((size_t)W * Hh, 0.f);
+    std::vector<float> grain((size_t)W * Hh, 0.f);
+    for (int y = 0; y < Hh; ++y) {
+      float fy = (float)y / (float)Hh;
+      for (int x = 0; x < W; ++x) {
+        float fx = (float)x / (float)W;
+        float w = 0.045f * std::sin(2.f * kPi * (2.f * fx + 1.f * fy) + p1) +
+                  0.025f * std::sin(2.f * kPi * (-1.f * fx + 3.f * fy) + p2);
+        float ux = fx + w, uy = fy - 0.7f * w;
+        /* Three diagonal fracture families (integer cycles -> toroidal). */
+        float dA = std::abs(std::sin(kPi * (3.f * ux + 2.f * uy) + pA));
+        float dB = std::abs(std::sin(kPi * (2.f * ux - 3.f * uy) + pB));
+        float dC = std::abs(std::sin(kPi * (5.f * ux + 1.f * uy) + pC));
+        float cA = std::pow(clamp01(1.f - dA / 0.075f), 1.3f);
+        float cB = std::pow(clamp01(1.f - dB / 0.065f), 1.3f);
+        float cC = std::pow(clamp01(1.f - dC / 0.050f), 1.3f);
+        float c = std::max(cA, std::max(cB, cC));
+        float rA = clamp01(1.f - std::abs(dA - 0.11f) / 0.075f) * 0.8f;
+        float rB = clamp01(1.f - std::abs(dB - 0.10f) / 0.065f) * 0.6f;
+        /* Angular strata veins: sharp crests, not soft clouds. */
+        float s1 = std::pow(std::abs(std::cos(kPi * (2.f * ux - 5.f * uy) + pS)), 14.f);
+        float s2 = std::pow(std::abs(std::cos(kPi * (4.f * ux + 3.f * uy) + p1)), 18.f);
+        float s = std::max(s1, 0.65f * s2);
+        float mottle = 0.5f + 0.5f * std::sin(2.f * kPi * (3.f * fx + 2.f * fy) + p2) *
+                                   std::cos(2.f * kPi * (2.f * fx - 4.f * fy) + p1);
+        float g = ir.range(-1.f, 1.f);
+        size_t idx = (size_t)y * W + x;
+        crack[idx] = c;
+        strata[idx] = s;
+        rim[idx] = std::max(rA, rB);
+        grain[idx] = g;
+        hh[idx] = clamp01(0.62f + 0.14f * s - 0.40f * c + 0.05f * std::max(rA, rB) +
+                          0.045f * (mottle - 0.5f) + 0.025f * g);
+      }
+    }
+    /* Irregular branching cracks on top of the periodic families. */
+    Image crk(W, Hh, 255, 255, 255, 255);
+    for (int i = 0; i < 10; ++i) {
+      float sx = ic.range(0.f, (float)W), sy = ic.range(0.f, (float)Hh);
+      int steps = ic.irange(35, 95);
+      crackWalk(hh, W, Hh, &crk, ic, sx, sy, steps, 0.30f, 16, 16, 16, 0.70f, true);
+    }
+    Image alb(W, Hh);
+    Image rough(W, Hh);
+    for (int y = 0; y < Hh; ++y) {
+      for (int x = 0; x < W; ++x) {
+        size_t idx = (size_t)y * W + x;
+        float c = std::max(crack[idx], 1.f - (float)crk.px(x, y)[0] / 255.f);
+        float s = strata[idx], r = rim[idx], g = grain[idx];
+        /* Deep teal base (52,92,116), desaturated cyan strata veins and
+           crack rims, near-black fracture cores; cyan/G-B ~0.80. */
+        float cr = 52.f + 7.f * g, cg = 92.f + 8.f * g, cb = 116.f + 9.f * g;
+        float ks = 0.58f * s + 0.25f * r;
+        cr = lerpf(cr, 136.f, ks);
+        cg = lerpf(cg, 188.f, ks);
+        cb = lerpf(cb, 202.f, ks);
+        float kc = clamp01(0.88f * c);
+        cr = lerpf(cr, 16.f, kc);
+        cg = lerpf(cg, 44.f, kc);
+        cb = lerpf(cb, 60.f, kc);
+        /* Deep teal grade: keeps B/R ~2.0 and G/B ~0.88 (strict cyan, not blue). */
+        alb.set(x, y, u8c(cr * 0.79f), u8c(cg * 0.85f), u8c(cb * 0.80f), 255);
+        float rv = clamp01(0.22f + 0.13f * c - 0.07f * s - 0.03f * r + 0.025f * g);
+        rv = clampf(rv, 0.12f, 0.38f);
+        uint8_t ru = u8unit(rv);
+        rough.set(x, y, ru, ru, ru, 255);
+      }
+    }
+    t.iceAlbedo = alb;
+    t.iceNormal = heightToNormal(heightImage(hh, W, Hh), 3.2f);
+    t.iceRough = rough;
   }
 
   return t;
