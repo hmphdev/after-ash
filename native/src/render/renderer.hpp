@@ -177,6 +177,9 @@ struct Renderer {
   void setGodRays(float strength);
   void setGodRayScreenPos(float u, float v);
   void setGodRayTint(const Vec3& tint);
+  /* v20: set an optional separate linear clear color used only by clear()
+     (all-zero disables, restoring fogColor-matched sky). No GL calls. */
+  void setSkyClearColor(const Vec3& color);
   void clear(const Vec3& color, float exposure = 1.25f) const;
   void beginFrame(const Mat4& viewProj, const Lights& lights);
   /* --- PCF shadow pass (moon directional light) --- */
@@ -231,6 +234,13 @@ struct Renderer {
      rotation. drawSprite delegates here with rollRad=0. */
   void drawSpriteRoll(const GpuMesh& quad, const Vec3& center, float sizeX, float sizeY,
                       const Vec3& tint, float opacity, unsigned tex, float rollRad);
+  /* v20 optional separate sky/void clear color (linear), appended last to
+     preserve all existing member offsets. All-zero = off (clear uses the
+     color argument, bit-identical to v19). When non-zero, only clear()
+     uses this value; geometry/flat/sprite fog still uses lights.fogColor,
+     so far voids through arches can be luminous blue-grey without lifting
+     near/mid ground fog or the ridge dark abyss. */
+  Vec3 skyClearColor{0.f, 0.f, 0.f};
 };
 
 } // namespace aa
