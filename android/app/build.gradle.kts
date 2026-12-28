@@ -14,6 +14,8 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "0.1"
+        // Placeholder keeps the literal label in the binary manifest for `aapt dump badging`.
+        manifestPlaceholders["afterashLabel"] = "After Ash"
 
         ndk {
             abiFilters += "arm64-v8a"

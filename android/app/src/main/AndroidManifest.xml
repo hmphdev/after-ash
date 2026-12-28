@@ -7,7 +7,7 @@
     <application
         android:allowBackup="false"
         android:hardwareAccelerated="true"
-        android:label="After Ash"
+        android:label="${afterashLabel}"
         android:supportsRtl="false"
         android:theme="@android:style/Theme.Material.Light.NoActionBar.Fullscreen">
         <activity
