@@ -7,6 +7,20 @@
 
 namespace aa {
 
+/* v18 god-ray source projection: map a world point to GL screen UV
+   ((0,0) = bottom-left) using the frame's vp = proj*view. Mat4::transformPoint
+   divides by clip.w, so reject points on/behind the near plane first; also
+   reject UVs far outside the viewport so off-screen sources never originate
+   shafts from a wild coordinate. */
+static bool projectGodRayUv(const Mat4& vp, const Vec3& p, float& u, float& v){
+  float clipW = vp.m[3]*p.x + vp.m[7]*p.y + vp.m[11]*p.z + vp.m[15];
+  if(clipW <= 0.01f) return false;
+  Vec3 ndc = vp.transformPoint(p);
+  u = ndc.x*0.5f + 0.5f;
+  v = ndc.y*0.5f + 0.5f;
+  return u >= -0.2f && u <= 1.2f && v >= -0.2f && v <= 1.2f;
+}
+
 /* ---------- camera rig (locked values: docs/LOOKDEV.md) ---------- */
 void CameraRig::place(const Vec3& target, float t, Mat4& view, Mat4& proj, float aspect) const {
   (void)t;
@@ -32,6 +46,9 @@ bool World::init(int w, int h, uint64_t seed_, std::string* err, bool ridge) {
      (kPostFS, gated to lum<~0.18 so snow/fire/hero stay untouched); both
      courtyard and ridge are night scenes. Set to 0.f to disable. */
   renderer.setAurora(0.75f);
+  /* v18 god rays default to the warm courtyard fire tint; strength stays 0
+     until stepAndDraw projects the active light source for the frame. */
+  renderer.setGodRayTint({1.f, 0.62f, 0.30f});
 
   tex = generateProceduralTextures(seed);
   /* Snow mask init before materials/rng use (init consumes no rng, so the
@@ -963,6 +980,33 @@ void World::stepAndDraw(float dt){
   camRight = Vec3{view.m[0], view.m[4], view.m[8]}.normalized();
   camUp = Vec3{view.m[1], view.m[5], view.m[9]}.normalized();
   Mat4 vp = proj * view;
+  /* v18 god rays: cheap half-res radial shafts from the active light source.
+     Pure CPU state (no GL calls) consumed by renderer.drawPost() below;
+     computed here so it uses this frame's exact breathe-modulated camera. */
+  {
+    Vec3 src{0.f, 0.f, 0.f};
+    float strength = 0.f;
+    Vec3 tint = ridgeMode ? Vec3{1.f, 0.82f, 0.55f} : Vec3{1.f, 0.62f, 0.30f};
+    if(!ridgeMode){
+      /* Courtyard fire (light slot 0 at ~y .75): raise the shaft origin .10
+         to the visible flame's upper core so rays fan out through the arch. */
+      src = lights.points[0].pos + Vec3{0.f, 0.10f, 0.f};
+      strength = 0.80f;
+    } else if(lampOn){
+      /* Ridge headlamp: same world position as lights.spots[0].pos above. */
+      Vec3 facing{-std::sin(heroYaw), 0.f, -std::cos(heroYaw)};
+      src = heroPos + facing*0.18f + Vec3{0.f, 1.58f, 0.f};
+      strength = 0.45f;
+    }
+    renderer.setGodRayTint(tint);
+    if(strength > 0.f){
+      float u = 0.5f, v = 0.7f;
+      if(projectGodRayUv(vp, src, u, v)){
+        renderer.setGodRayScreenPos(u, v);
+        renderer.setGodRays(strength);
+      } else renderer.setGodRays(0.f);
+    } else renderer.setGodRays(0.f);
+  }
   renderer.beginFrame(vp, lights);
   /* Camera world position for culling/LOD distance (same eye c.place uses). */
   Vec3 camPos = tgt + Vec3{std::sin(c.az)*std::cos(c.el)*c.dist,
