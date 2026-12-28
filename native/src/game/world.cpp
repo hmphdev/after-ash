@@ -52,7 +52,13 @@ bool World::init(int w, int h, uint64_t seed_, std::string* err, bool ridge) {
   unsigned glMap=uploadTexture(tex.glow,true);
   flameTexId = fMap; glowTexId = glMap; /* drawFlames/drawParticles use these, never statics */
   streakTexId = uploadTexture(tex.streak, true);
-  /* (texture ids kept alive for program lifetime — engine-lite v1 leaks on shutdown by design) */
+  /* v15 linear height maps (R = height, dark = recessed mortar/seams/grain).
+     Uploaded srgb=false; owned by World and released in shutdown. */
+  stoneHeightTex = uploadTexture(tex.stoneHeight, false);
+  groundHeightTex = uploadTexture(tex.groundHeight, false);
+  woodHeightTex = uploadTexture(tex.woodHeight, false);
+  renderer.setHeightMap(stoneHeightTex); /* default uHeightMap on unit 5 */
+  /* (other texture ids kept alive for program lifetime — engine-lite v1 leaks on shutdown by design) */
 
   /* Tints are LINEAR multipliers on the (already srgb-decoded) textures.
      Untextured cloth tints below are linear too: lin = sRGB^2.2. */
@@ -61,16 +67,24 @@ bool World::init(int w, int h, uint64_t seed_, std::string* err, bool ridge) {
   materials[0].map=gMap; materials[0].normal=gN; materials[0].rough=gR;
   materials[0].hasMap=materials[0].hasNormal=materials[0].hasRough=true;
   materials[0].albedoTint={0.27f,0.33f,0.43f}; materials[0].normalScale=.38f;
+  materials[0].hasHeight=true; materials[0].height=groundHeightTex; materials[0].parallaxScale=0.012f;
   /* 1 stone */
   materials[1].map=sMap; materials[1].normal=sN; materials[1].rough=sR;
   materials[1].hasMap=materials[1].hasNormal=materials[1].hasRough=true;
   materials[1].albedoTint={0.40f,0.45f,0.54f}; materials[1].normalScale=1.1f;
+  materials[1].hasHeight=true; materials[1].height=stoneHeightTex; materials[1].parallaxScale=0.028f;
   /* 2 stoneDark */
   materials[2]=materials[1]; materials[2].albedoTint={0.24f,0.28f,0.36f}; materials[2].normalScale=.8f;
-  /* 3 rock */
+  materials[2].hasHeight=true; materials[2].height=stoneHeightTex; materials[2].parallaxScale=0.028f;
+  /* 3 rock: groundHeight's irregular seams/pebbles read better on boulders
+     than stoneHeight's rectangular ashlar courses. */
   materials[3].map=rMap; materials[3].normal=rN; materials[3].rough=rR;
   materials[3].hasMap=materials[3].hasNormal=materials[3].hasRough=true;
   materials[3].albedoTint={0.34f,0.39f,0.47f};
+  materials[3].hasHeight=true; materials[3].height=groundHeightTex; materials[3].parallaxScale=0.018f;
+  /* mat 4 snow, 5/6 wood, 7 iron, 8 banner and all figure materials below:
+     hasHeight=false, parallaxScale=0.f (default) — woodHeightTex is uploaded
+     for future use, and the uniform branch skips both height taps at 0. */
   /* 4 snow: procedural PBR (courtyard drifts/caps + ridge slope item0) */
   materials[4].map=snowMap; materials[4].normal=snowN; materials[4].rough=snowR;
   materials[4].hasMap=materials[4].hasNormal=materials[4].hasRough=true;
@@ -195,12 +209,12 @@ bool World::init(int w, int h, uint64_t seed_, std::string* err, bool ridge) {
     sp.fallScale = far ? 0.55f : 1.0f;
     snow.push_back(sp);
   }
-  /* Dedicated cone snow: 300 particles, positions/velocities from a
-     sin-hash of the index (deterministic, NO rng draws so emberDat keeps
-     its v11 per-seed values). advance() wraps them into the 7x7x5m box
-     ahead of the hero; drawParticles draws them before capped layers. */
+  /* Dedicated cone snow: v14 420 particles (was 300), positions/velocities
+     from a sin-hash of the index (deterministic, NO rng draws so emberDat
+     keeps its v11 per-seed values). advance() wraps them into the 7x7x5m
+     box ahead of the hero; drawParticles draws them before capped layers. */
   coneSnow.clear();
-  for(int i=1;i<=300;i++){
+  for(int i=1;i<=420;i++){
     float fi = (float)i;
     float h1 = std::fmod(std::abs(std::sin(fi*12.9898f)*43758.5453f), 1.f);
     float h2 = std::fmod(std::abs(std::sin(fi*78.233f)*12543.21f), 1.f);
@@ -228,14 +242,19 @@ bool World::init(int w, int h, uint64_t seed_, std::string* err, bool ridge) {
   lights.skyAmbient = {0.027f, 0.034f, 0.046f};
   lights.groundAmbient = {0.0075f, 0.009f, 0.012f};
   lights.fogColor = {0.0075f, 0.0105f, 0.016f};
-  /* Fire slot 0: v12 range 9.5 -> 6.8 (and intensity 12.5 -> 6.5 in
-     stepAndDraw) so the amber pool stays local to the brazier instead of
-     washing the whole courtyard; flame tint untouched. */
-  lights.points[0].color = {1.0f, 0.48f, 0.15f}; lights.points[0].range=6.8f;
+  /* Fire slot 0: v14 range 6.8 -> 5.2 (and base intensity 6.5 -> 7.2 in
+     stepAndDraw) so the amber pool concentrates around the brazier while
+     outer ground fades back to blue-slate; flame tint untouched. */
+  lights.points[0].color = {1.0f, 0.48f, 0.15f}; lights.points[0].range=5.2f;
   lights.points[0].pos={env.firePos.x,.75f,env.firePos.z};
-  /* v13 slot 1: low warm bounce tightened 5 -> 3.8m (intensity 3.5 -> 1.2
+  /* v14 slot 1: low warm bounce tightened 3.8 -> 2.8m (intensity 1.2 kept
      in stepAndDraw), still flicker-synced and courtyard-only. */
-  lights.points[1].color = {1.0f, 0.40f, 0.10f}; lights.points[1].range=3.8f;
+  lights.points[1].color = {1.0f, 0.40f, 0.10f}; lights.points[1].range=2.8f;
+  /* v14 slot 3: hero-headlamp warm point fill (ridge lampOn only). Snow
+     albedo is blue-dominant, so the spot alone reads cold even with a warm
+     tint; a short-range warm point at the lamp lifts the near snow into
+     warm-white (R/B >= 1.05 at L>170). Unused in courtyard (pointCount 2). */
+  lights.points[3].color = {1.0f, 0.62f, 0.30f}; lights.points[3].range=3.5f;
   lights.points[1].pos={env.firePos.x, .22f, env.firePos.z};
   lights.pointCount=1;
   if(ridgeMode){
@@ -297,7 +316,11 @@ void World::shutdown(){
   quadMesh.release(); discMesh.release(); ropeMesh.release();
   footprintGpu.release();
   releaseTexture(snowMaskTex);
+  releaseTexture(stoneHeightTex);
+  releaseTexture(groundHeightTex);
+  releaseTexture(woodHeightTex);
   renderer.setSnowMask(0, 0.f, 0.f, 14.f); /* maskValid off before renderer shutdown */
+  renderer.setHeightMap(0);                /* default height off before renderer shutdown */
   renderer.shutdown();
   flameTexId = glowTexId = streakTexId = 0; /* avoid stale ids if init() is called again */
   gl.destroy();
@@ -513,8 +536,8 @@ void World::drawLampCones(float t){
      seated in ridge mode, so lamp height (1.58 above it) is correct in
      both scenes. Glow sprites are billboards, so the beam reads from any
      camera angle; opacity decays exp(-t/3.2) while size grows linearly,
-     approximating a scattering cone. v13: warm-white tint lift toward ref2
-     (hero {1,.90,.72}, companion {1,.86,.66}); per-step opacity/size and
+     approximating a scattering cone. v14: warm volumetric tint toward ref2
+     (hero {1,.72,.38}, companion {1,.68,.34}); per-step opacity/size and
      the v12 total additive budget (~0.08335) are unchanged, so no blowout. */
   if(!glowTexId) glowTexId = uploadTexture(tex.glow, true); /* member, set in init */
   if(!lampOn) return;
@@ -535,7 +558,7 @@ void World::drawLampCones(float t){
       float coreW = 1.40f - 0.70f*u;
       float op = .0135f * std::exp(-d/3.2f) * coreW;
       op *= 0.92f + 0.08f*std::sin(t*23.f + (float)s);
-      Vec3 tint{1.0f, 0.90f, 0.72f};
+      Vec3 tint{1.0f, 0.72f, 0.38f};
       renderer.drawSprite(quadMesh, c, size, size*0.85f, tint, op, glowTexId);
     }
   }
@@ -552,7 +575,7 @@ void World::drawLampCones(float t){
       float size = 0.15f + d*0.18f;
       float coreW = 1.30f - 0.60f*u;
       float op = .0093f * std::exp(-d/3.2f) * coreW;
-      Vec3 tint{1.0f, 0.86f, 0.66f};
+      Vec3 tint{1.0f, 0.68f, 0.34f};
       renderer.drawSprite(quadMesh, c, size, size*0.85f, tint, op, glowTexId);
     }
   }
@@ -596,17 +619,17 @@ void World::drawParticles(float t, float g){
      -0.45 vertical (v12, was -0.18): falling streaks tilt downwind/down-screen
      along their motion, so the long axis tips toward -U (negative roll).
      Proof values: courtyard cam roll = -18.0deg at az .22/el .55,
-     ridge cam roll = -28.8deg at az .62/el .64 (v11 was -5.3deg /
-     -18.0deg at wind3.y=-0.18). */
+     ridge cam roll = -45.3deg at az .62/el .64 with v14 wind3.y=-1.0
+     (v13 was -28.8deg at wind3.y=-0.45); ref2/ref3 dashes sit at 40-50deg. */
   float streakRoll = 0.f;
   {
     Vec3 windXZ = Vec3{1.0f, 0.f, -0.35f}.normalized();
-    Vec3 wind3{windXZ.x, -0.45f, windXZ.z};
+    Vec3 wind3{windXZ.x, -1.0f, windXZ.z};
     streakRoll = std::atan2(wind3.dot(camUp), wind3.dot(camRight));
   }
 
-  /* v13 budget: dedicated cone layer (round<=120 + streak<=100) drawn
-     FIRST, then far 220 + near round 180 + streaks 280 = 680 general max
+  /* v14 budget: dedicated cone layer (round<=160 + streak<=160) drawn
+     FIRST, then far 220 + near round 180 + streaks 420 = 820 general max
      calls (drawSprite + drawSpriteRoll; embers <=110 more, ridge-gated).
      Caps are checked before each draw so a layer can never starve the
      streaks that matter most. */
@@ -623,13 +646,13 @@ void World::drawParticles(float t, float g){
       float d = toP.length();
       if(d<20.f && d>1e-4f && toP.normalized().dot(lampDir) > 0.68f){
         Vec3 tint{1.7f, 1.35f, .95f};
-        if(coneRoundN<120){
+        if(coneRoundN<160){
           renderer.drawSprite(quadMesh, p.p, p.size, p.size, tint, .60f, glowTexId);
           coneRoundN++;
         }
-        if((i%3)==0 && coneStreakN<100){
-          float sx = .55f + g*.75f;
-          renderer.drawSpriteRoll(quadMesh, p.p, sx, .045f, tint, 1.0f, streakTexId, streakRoll);
+        if((i%3)==0 && coneStreakN<160){
+          float sx = .30f + g*.35f;
+          renderer.drawSpriteRoll(quadMesh, p.p, sx, .080f, tint, 1.0f, streakTexId, streakRoll);
           coneStreakN++;
         }
       }
@@ -669,11 +692,12 @@ void World::drawParticles(float t, float g){
     }
     /* streak subset (v9, unmissable): i%4==0 & near & y<14 => ~360 candidates
        before the y-filter/cap (3 of every 20 indices are near-layer multiples
-       of 4); v13 cap 280 (was 220) is the hard bound.
-       Length grows with gust: (0.55+g*0.75) ~0.55 calm .. ~1.30 at g=1. */
-    if((i%4)==0 && p.p.y<14.f && streakN<280){
-      float sx = 0.55f + g*0.75f;
-      renderer.drawSpriteRoll(quadMesh, p.p, sx, 0.045f, tint, streakOp, streakTexId, streakRoll);
+       of 4); v14 cap 420 (was 280) is the hard bound.
+       v14 chunky diagonal dashes: short sx (0.30+g*0.35), thicker sy .080
+       (was .045), roll -45.3deg on the ridge cam (wind3.y=-1.0). */
+    if((i%4)==0 && p.p.y<14.f && streakN<420){
+      float sx = 0.30f + g*0.35f;
+      renderer.drawSpriteRoll(quadMesh, p.p, sx, 0.080f, tint, streakOp, streakTexId, streakRoll);
       streakN++;
     }
   }
@@ -737,11 +761,10 @@ void World::stepAndDraw(float dt){
   float flick = std::sin(t*11.3f)*.5f + std::sin(t*23.7f+1.7f)*.3f + std::sin(t*5.1f)*.2f;
   /* fire light slot 0 */
   lights.points[0].pos = {env.firePos.x + std::sin(t*7.f)*.03f, .75f+flick*.02f, env.firePos.z + std::cos(t*6.f)*.03f};
-  /* v13: v12's 12.5 + range 9.5 washed the whole courtyard warm (48.55%
-     vs ref1 10.56%); cut to base 6.5, flick 1.8, gust 1.8, warm 2.0 with
-     range 6.8 (init) and an 8.5 cap. Keeps the amber pool local (~0.23W)
-     and kills the orange wash; flame core tints unchanged. */
-  lights.points[0].intensity = std::min(8.5f, std::max(2.f, 6.5f + flick*1.8f - g*1.8f + warm*2.0f));
+  /* v14: tighten v13's range 6.8 -> 5.2 (init) while raising base 6.5 ->
+     7.2 (cap 8.5) so warm concentrates near the brazier and the outer
+     courtyard ground fades back to blue-slate; flame core tints unchanged. */
+  lights.points[0].intensity = std::min(8.5f, std::max(2.f, 7.2f + flick*1.8f - g*1.8f + warm*2.0f));
   if(ridgeMode) lights.points[0].intensity = 0.f;
   /* v13 slot 1: low warm bounce tightened 3.5 -> 1.2 (flick .9 -> .3,
      gust .8 -> .3, warm 1.1 -> .4; range 3.8), flicker-synced */
@@ -752,27 +775,33 @@ void World::stepAndDraw(float dt){
   lights.exposure = 1.38f - std::min(.14f, g*.07f);
 
   /* headlamp spots (hero slot 0, companion slot 1) — set BEFORE
-     beginFrame so they apply this frame. Spot-only (no point fill):
-     v12 pointCount = 2 courtyard (fire slot 0 + low warm bounce slot 1,
-     both flicker-synced) / 1 ridge (slot 0 intensity 0).
-     v13 warm-white brightening: 3.4 -> 5.2 hero / 2.8 -> 4.0 companion
-     with whiter tints {1,.94,.82} / {1,.90,.76} (v12 {1,.88,.70} /
-     {1,.84,.66}) so bright L>170 pixels reach R/B >=1.04 (v12 0.909).
-     v12 p99 220 gives ACES headroom for the ~1.5x spot lift while keeping
-     %>250 near zero; ranges/cosOuter untouched. */
-  lights.pointCount = ridgeMode ? 1 : 2;
+     beginFrame so they apply this frame. v14 warm headlamp: snow albedo is
+     blue-dominant (snowMod B/R ~1.25 x albedoTint B/R ~1.18), so v13's
+     5.2/4.0 with {1,.94,.82} still measured bright L>170 R/B 0.861.
+     Warm the spot colours to {1,.80,.50}/{1,.76,.45} and lift intensity to
+     7.5/5.5 (ranges 15/11, cosOuter .72/.70 kept) plus a short-range warm
+     point fill at the hero lamp (points[3], ridge lampOn only) so the near
+     snow pool reads warm-white without clipping (p99<=235, %>250<0.2). */
+  lights.pointCount = (ridgeMode && lampOn) ? 4 : (ridgeMode ? 1 : 2);
   if(lampOn){
     Vec3 facing{-std::sin(heroYaw),0,-std::cos(heroYaw)};
     lights.spots[0].pos = heroPos + facing*.18f + Vec3{0,1.58f,0};
     lights.spots[0].dir = (facing + Vec3{0,-.22f,0}).normalized();
-    lights.spots[0].color={1.f,.94f,.82f}; lights.spots[0].intensity=5.2f; lights.spots[0].range=15.f;
+    lights.spots[0].color={1.f,.80f,.50f}; lights.spots[0].intensity=7.5f; lights.spots[0].range=15.f;
     lights.spots[0].cosInner=.90f; lights.spots[0].cosOuter=.72f;
     Vec3 facingC{-std::sin(companionYaw),0,-std::cos(companionYaw)};
     lights.spots[1].pos = companionPos + facingC*.18f + Vec3{0,1.58f,0};
     lights.spots[1].dir = (facingC + Vec3{0,-.38f,0}).normalized();
-    lights.spots[1].color={1.f,.90f,.76f}; lights.spots[1].intensity=4.0f; lights.spots[1].range=11.f;
+    lights.spots[1].color={1.f,.76f,.45f}; lights.spots[1].intensity=5.5f; lights.spots[1].range=11.f;
     lights.spots[1].cosInner=.86f; lights.spots[1].cosOuter=.70f;
     lights.spotCount=2;
+    if(ridgeMode){
+      /* Warm near-lamp fill to counter the blue snow hemisphere/scatter. */
+      lights.points[3].pos = heroPos + facing*.70f + Vec3{0,1.30f,0};
+      lights.points[3].color = {1.f,.62f,.30f};
+      lights.points[3].intensity = 1.2f;
+      lights.points[3].range = 3.5f;
+    }
   } else lights.spotCount=0;
 
   /* Snow mask upkeep, before any main-pass draws this frame: recenter on
@@ -800,6 +829,33 @@ void World::stepAndDraw(float dt){
   auto cm = poseFigure(companionFigure, companionPos, companionYaw, cp);
 
   gl.bind();
+  /* --- fire shadow pass (point slot 0, v15) ---
+     Single 2D wide-angle perspective depth map straight down from the fire
+     light (158deg, near .06, far 9) captures crossed timbers and brazier
+     ribs for Ref1's sharp radial shadow fan. Uses renderer's separate fire
+     depth target with its own saved viewport/FBO, so the moon pass below is
+     undisturbed. Courtyard only (ridge mode sets points[0].intensity=0).
+     Runs BEFORE beginFrame/clear; needs no camera state. */
+  if(!ridgeMode && lights.pointCount > 0 && lights.points[0].intensity > 0.f){
+    Vec3 eye = lights.points[0].pos;
+    Vec3 target{env.firePos.x, 0.f, env.firePos.z};
+    Mat4 fireVP = Mat4::perspective(158.f*3.14159265f/180.f, 1.f, 0.06f, 9.f)
+                * Mat4::lookAt(eye, target, Vec3{0,0,1});
+    if(renderer.beginFireShadowPass(fireVP)){
+      for(size_t i=0;i<env.items.size();i++){
+        auto& it = env.items[i];
+        if(!it.castShadow || i>=gpuEnv.size() || !gpuEnv[i].valid()) continue;
+        Mat4 m = Mat4::fromTRS(it.pos, it.euler, it.scale);
+        renderer.drawDepth(gpuEnv[i], m);
+      }
+      for(size_t i=0;i<hm.size() && i<gpuHero.size();i++)
+        if(gpuHero[i].valid()) renderer.drawDepth(gpuHero[i], hm[i]);
+      for(size_t i=0;i<cm.size() && i<gpuCompanion.size();i++)
+        if(gpuCompanion[i].valid()) renderer.drawDepth(gpuCompanion[i], cm[i]);
+      renderer.endFireShadowPass();
+    }
+  }
+
   /* --- shadow pass (moon directional, PCF in progSolid) ---
      Ortho box centered on the hero, eye 40m toward the moon. Runs BEFORE
      beginFrame/clear: it needs no camera state (beginFrame uploads the
