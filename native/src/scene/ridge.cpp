@@ -521,95 +521,139 @@ bool inSnowEnvelope(int it, int is) {
   return is >= isMin && is <= snowRow && it >= 3 && it <= kWallCT - 3;
 }
 
-/* w24: break v23's two enormous connected mat-4 white sheets into ~30-50 small
-   angular wind-drifted patches on the mat-3 rock wall (~65-75% dark rock).
-   A deterministic brick lattice of shear-rotated jagged diamond drifts paints
-   cell ids on the exact shared (t,s) wall grid. Each drift is packed greedily
-   so no snow cell is 4-adjacent to an earlier drift: a >=1-cell dark mat-3
-   rock gully always separates patches (no giant flat white sheets). */
-std::vector<int> buildSnowPatchMap() {
-  std::vector<int> id((size_t)kWallCT * kWallCS, -1);
-  constexpr int kRows[4] = {2, 5, 8, 11};
-  int nextId = 0;
-  for (int ri = 0; ri < 4; ++ri) {
-    const int cs = kRows[ri];
-    const int ct0 = 3 + (ri & 1) * 3;
-    for (int ct = ct0; ct <= kWallCT - 3; ct += 5) {
-      const float h0 = hash01(ct, cs + 71);
-      const float h1 = hash01(ct + 13, cs + 37);
-      const float h2 = hash01(ct + 29, cs + 53);
-      const float h3 = hash01(ct + 47, cs + 97);
-      if (h0 < 0.14f) continue; /* bare dark rock sites */
-      const float cit = (float)ct + (h1 - 0.5f) * 1.8f;
-      const float cis = (float)cs + (h2 - 0.5f) * 0.85f;
-      const float rt = 2.50f + 1.50f * h3;
-      const float rs = 1.20f + 0.80f * h1;
-      const float shear = 0.55f + 0.55f * (h2 - 0.5f);
-      /* Snapshot previously placed drifts: a new drift keeps its own
-         contiguous jagged cells while staying 4-neighbour clear of older ones. */
-      const std::vector<int> frozen = id;
-      std::vector<std::pair<int, int>> cells;
-      for (int it = std::max(0, (int)std::floor(cit - rt * 2.5f));
-           it <= std::min(kWallCT - 1, (int)std::ceil(cit + rt * 2.5f)); ++it)
-        for (int is = std::max(0, (int)std::floor(cis - rs * 2.5f));
-             is <= std::min(kWallCS - 1, (int)std::ceil(cis + rs * 2.5f)); ++is) {
-          if (!inSnowEnvelope(it, is)) continue;
-          const float di = ((float)it - cit) / rt;
-          const float dj = ((float)is - cis) / rs;
-          const float u = di + shear * dj;
-          /* Angular wind-drifted diamond/octagon with cell-scale jagged edges */
-          const float shape = 0.52f * std::fabs(u) + 0.62f * std::fabs(dj)
-                            + 0.22f * std::fabs(u - dj);
-          const float jag = 0.34f * (hash01(it + 101, is + 59) - 0.5f);
-          if (shape + jag < 1.0f) cells.push_back({it, is});
-        }
-      /* Greedy acceptance: 4-neighbour gap from every previously placed
-         drift, so every patch is an isolated angular wind-drifted island. */
-      bool added = false;
-      for (const auto& c : cells) {
-        const int it = c.first, is = c.second;
-        if (id[(size_t)it * kWallCS + is] >= 0) continue;
-        const int nb[4][2] = {{it - 1, is}, {it + 1, is}, {it, is - 1}, {it, is + 1}};
-        bool touches = false;
-        for (const auto& d : nb) {
-          if (d[0] >= 0 && d[0] < kWallCT && d[1] >= 0 && d[1] < kWallCS
-              && frozen[(size_t)d[0] * kWallCS + d[1]] >= 0) { touches = true; break; }
-        }
-        if (touches) continue;
-        id[(size_t)it * kWallCS + is] = nextId;
-        added = true;
+/* w25: replace v24's 49 isolated diamond tiles (regular checkerboard) with a
+   continuous wind-swept snow shelf: a broad connected shoulder just above the
+   ledge plus 4 elongated, diagonally drifting snow ribbons/gullies that taper
+   to jagged points and connect down to the shoulder in places. Irregular dark
+   mat-3 rock outcrops/crags break through the shelf, leaving ~55-70% of the
+   wall as dark rock. All cells lie on the exact shared wallVertex() grid.
+   Zero Rng draws (hash01-only); every ribbon uses long-wavelength waves plus
+   cell-scale jag so no regular lattice/camo rhythm appears. */
+struct SnowRibbon {
+  float it0, it1;       /* along-crest span in grid cells */
+  float is0, is1;       /* up-slope centre at the two ends (diagonal contour) */
+  float halfW;          /* half-width in cells */
+  float waveAmp, waveCycle, wavePhase;
+};
+constexpr SnowRibbon kRibbons[4] = {
+  /* main wind-swept shelf hugging the shoulder and rising diagonally */
+  { 6.f, 78.f,  5.4f, 10.8f, 2.70f, 1.05f, 1.35f, 0.40f},
+  /* upper snow ledge sweeping across the mid wall, with a few rock outcrops */
+  {18.f, 72.f, 11.6f, 15.2f, 2.20f, 0.95f, 1.10f, 2.10f},
+  /* high wind drift tapering to a jagged point near the upper-right */
+  {40.f, 80.f, 16.5f, 20.8f, 1.80f, 0.85f, 1.25f, 4.05f},
+  /* short feeding gully linking the upper shelf back down toward the ledge */
+  {56.f, 79.f,  9.8f,  6.8f, 1.50f, 0.55f, 0.90f, 5.20f},
+};
+
+/* Signed ribbon membership (>=0 inside) with tapered jagged tips and
+   irregular wind-scoured edges; -1e3 outside the span. */
+float ribbonField(const SnowRibbon& r, int it, int is) {
+  const float u = ((float)it - r.it0) / (r.it1 - r.it0);
+  if (u < -0.02f || u > 1.02f) return -1e3f;
+  const float taper = smoothstep01(u / 0.14f) * smoothstep01((1.f - u) / 0.18f);
+  const float centre = lerpf(r.is0, r.is1, u)
+                     + r.waveAmp * std::sin(u * r.waveCycle * 2.f * kPi + r.wavePhase)
+                     + 0.55f * std::sin(u * 5.3f + r.wavePhase * 1.7f);
+  /* Jagged taper to a point: width pinches at both ends and undulates. */
+  const float w = r.halfW * (0.18f + 0.82f * taper)
+                * (0.88f + 0.24f * std::sin((float)it * 0.41f + r.wavePhase));
+  const float jag = 0.72f * (hash01(it + 137, is + 79) - 0.5f);
+  return w - std::fabs((float)is - centre) + jag;
+}
+
+std::vector<uint8_t> buildSnowMask() {
+  std::vector<uint8_t> mask((size_t)kWallCT * kWallCS, 0);
+  for (int it = 0; it < kWallCT; ++it)
+    for (int is = 0; is < kWallCS; ++is) {
+      if (!inSnowEnvelope(it, is)) continue;
+      const float fi = (float)it, fs = (float)is;
+      /* Broad connected snow shoulder directly above the walkable ledge:
+         irregular accumulation edge, widening into lobes where drifts feed. */
+      const float shoulderLo = 1.5f * (1.0f + smoothstep01((fi - 52.f) / 22.f)
+                                            + smoothstep01((fi - 68.f) / 14.f));
+      const float shoulderHi = shoulderLo + 2.6f
+                             + 1.45f * std::sin(fi * 0.115f + 0.6f)
+                             + 0.75f * std::sin(fi * 0.29f - 1.1f);
+      float field = shoulderHi - fs + 0.70f * (hash01(it + 61, is + 37) - 0.5f);
+      if (fs >= shoulderLo - 0.6f && field > 0.f) {
+        mask[(size_t)it * kWallCS + is] = 1;
+        continue;
       }
-      if (added) ++nextId;
+      for (const SnowRibbon& r : kRibbons)
+        if (ribbonField(r, it, is) > 0.f) {
+          mask[(size_t)it * kWallCS + is] = 1;
+          break;
+        }
     }
-  }
-  return id;
+  /* Irregular dark rock outcrops / crags breaking through the snow shelf:
+     low-frequency shear-elliptic windows (not a grid) keep 55-70% dark rock
+     and give p5's organic rock-through-snow read. */
+  /* Elongated diagonal rock ribs/crags breaking through the shelf (sheared
+     ellipses aligned with the slope contour, never a square hole lattice). */
+  struct Outcrop { float cit, cis, rt, rs, shear; };
+  constexpr Outcrop kOutcrops[8] = {
+    {19.f,  9.0f, 7.2f, 2.2f,  0.42f},
+    {32.f, 13.2f, 6.4f, 1.9f, -0.35f},
+    {44.f,  7.5f, 6.8f, 1.8f,  0.30f},
+    {52.f, 14.6f, 7.4f, 2.3f, -0.42f},
+    {63.f, 10.5f, 6.0f, 2.0f,  0.45f},
+    {70.f, 17.5f, 7.0f, 2.1f, -0.28f},
+    {27.f, 17.4f, 5.8f, 1.9f,  0.35f},
+    {76.f,  8.5f, 5.4f, 1.8f, -0.40f},
+  };
+  for (int it = 0; it < kWallCT; ++it)
+    for (int is = 0; is < kWallCS; ++is) {
+      if (!mask[(size_t)it * kWallCS + is]) continue;
+      for (const Outcrop& o : kOutcrops) {
+        const float di = ((float)it - o.cit) / o.rt;
+        const float dj = ((float)is - o.cis) / o.rs;
+        const float u = di + o.shear * dj;
+        const float shape = 0.85f * std::fabs(u) + 0.95f * std::fabs(dj)
+                          + 0.25f * std::fabs(u - dj);
+        const float jag = 0.45f * (hash01(it + 211, is + 103) - 0.5f);
+        if (shape + jag < 1.0f) { mask[(size_t)it * kWallCS + is] = 0; break; }
+      }
+    }
+  return mask;
 }
 
-/* 3 intermediate dark-blue-grey rock strata facet tones on the mat-3 wall:
-   moonward-tilted, neutral and recessed normals catch moonlight differently so
-   the mountain strata read as textured rock instead of flat black cutouts. */
+/* 4 broad moon-grazed dark-blue-grey rock strata facet tones on the mat-3 wall:
+   ~40% of faces tilt into the moon to read as mid-tone blue-grey crags
+   (~RGB 35-55) while crevice facets stay deep navy. Bands follow connected
+   up-slope strata rather than per-cell noise, so rock reads as layered crags
+   breaking through the snow shelf instead of flat black checkerboard holes. */
 Vec3 strataNormal(const Vec3& ng, int it, int is) {
-  const float h = hash01(it / 2 + 7, is / 2 + 19);
-  const float bandF = 0.5f + 0.5f * std::sin(is * 0.95f + it * 0.13f + h * 0.45f);
-  const int band = bandF < 0.30f ? 0 : (bandF < 0.64f ? 1 : 2);
-  const float bias[3] = {0.28f, 0.50f, 0.78f};
-  const float jitter = 0.08f * (hash01(it, is + 211) - 0.5f);
+  const float h = hash01(it / 4 + 7, is / 3 + 19);
+  const float bandF = 0.5f + 0.5f * std::sin(
+      is * 0.78f + it * 0.085f + 0.85f * std::sin(it * 0.13f - 0.6f) + h * 0.60f);
+  const int band = bandF < 0.26f ? 0 : (bandF < 0.55f ? 1 : (bandF < 0.87f ? 2 : 3));
+  const float bias[4] = {-0.18f, 1.15f, 2.20f, 2.80f};
+  const float lift[4] = { 0.06f, 0.60f, 1.15f, 1.45f};
+  const float jitter = 0.11f * (hash01(it, is + 211) - 0.5f);
+  /* Keep the abyss-adjacent lowest rock rows deep navy (lower band L 34-38). */
+  const float lowFade = smoothstep01(((float)is - 4.f) / 6.f);
   const Vec3 uDir{kDirU.x, 0.f, kDirU.y};
-  return (ng + uDir * (bias[band] + jitter)
-            + Vec3{0.f, 0.22f + 0.06f * (float)band, 0.f}).normalized();
+  return (ng + uDir * ((bias[0] + (bias[band] - bias[0]) * lowFade) + jitter)
+            + Vec3{0.f, lift[0] + (lift[band] - lift[0]) * lowFade, 0.f}).normalized();
 }
 
-/* Wind-drifted snow facet normal: mostly up (keeps snow reading bright) but
-   follows the wall slope and tilts slightly away from the moon so drifts vary
-   in tone instead of forming one pure-white flat sheet. */
+/* Wind-swept snow facet normal: upward + gently moonward so connected drifts
+   catch moonlight as bright snow (not v24's dim blue-grey tiles), with 3 broad
+   wind-scoured tones plus per-facet jitter to avoid a flat white sheet. */
 Vec3 driftNormal(const Vec3& ng, int it, int is) {
-  const float h = hash01(it / 4 + 313, is / 4 + 127);   /* per-drift tone */
-  const float f = hash01(it * 3 + 17, is * 5 + 29) - 0.5f; /* facet tone */
+  const float tone = 0.5f + 0.5f * std::sin(
+      is * 0.62f + it * 0.14f + 0.9f * std::sin(it * 0.11f + 1.4f));
+  const float h = hash01(it / 5 + 313, is / 3 + 127);   /* broad drift tone */
+  const float f = hash01(it * 3 + 17, is * 5 + 29) - 0.5f;
   const float g = hash01(it + 71, is + 43) - 0.5f;
+  const float band = 0.55f * tone + 0.45f * h;
+  const float uBias = -0.18f + 0.48f * band;
+  const float yBias =  0.36f + 0.28f * band;
   const Vec3 uDir{kDirU.x, 0.f, kDirU.y};
   const Vec3 vDir{kDirV.x, 0.f, kDirV.y};
-  return (Vec3{0.f, 0.50f + 0.16f * h, 0.f} + ng * 0.45f
-          - uDir * (0.10f + 0.24f * h + 0.18f * f)
+  return (Vec3{0.f, yBias, 0.f} + ng * 0.40f
+          + uDir * (uBias + 0.14f * f)
           + vDir * (0.12f * g)).normalized();
 }
 
@@ -1085,23 +1129,22 @@ Environment buildRidge(Rng& rng) {
             {1.f, 1.f, 1.f}, kMatRock, false);
   }
 
-  /* ---- broken wind-drifted snow patches on the mountain wall (mat 4) ----
-     ~30-50 small angular mat-4 patches built on the EXACT mat-3 wallVertex()
-     grid (+0.055..0.075 m, always above the +/-5 cm rock jitter), separated
-     by dark mat-3 rock gullies/strata so the mountain face reads as ~65-75%
-     textured dark rock with snow caught in ledges and drifts (p5/p7), not
-     two enormous flat pure-white polygonal sheets. Every quad is +Y CCW. */
+  /* ---- connected wind-swept snow shelf on the mountain wall (mat 4) ----
+     Broad connected shoulder above the ledge + 4 elongated diagonal snow
+     ribbons/gullies with jagged tapered tips and irregular dark rock
+     outcrops, built on the EXACT mat-3 wallVertex() grid (+0.040..0.065 m,
+     always above the +/-5 cm rock jitter). Every quad is +Y CCW. */
   {
-    const std::vector<int> snowMap = buildSnowPatchMap();
+    const std::vector<uint8_t> snowMask = buildSnowMask();
     Mesh shelves;
     auto snowVertex = [&](int it, int is) -> Vec3 {
       Vec3 p = wallVertex(it, is, noise);
-      p.y += 0.055f + 0.020f * hash01(it + 61, is + 89);
+      p.y += 0.040f + 0.025f * hash01(it + 61, is + 89);
       return p;
     };
     for (int it = 0; it < kWallCT; ++it)
       for (int is = 0; is < kWallCS; ++is) {
-        if (snowMap[(size_t)it * kWallCS + is] < 0) continue;
+        if (!snowMask[(size_t)it * kWallCS + is]) continue;
         const Vec3 p0 = snowVertex(it, is);
         const Vec3 p1 = snowVertex(it, is + 1);
         const Vec3 p2 = snowVertex(it + 1, is);
