@@ -1477,56 +1477,61 @@ ProceduralTextures generateProceduralTextures(uint64_t seed) {
     t.glow = alb;
   }
 
-  /* ---------------- streak: 128x32 choppy snow dash ----------------
-     Replaces the smooth pow(sin(pi*u),1.5) laser line with a hard-edged,
-     illustrated 2-4px diagonal snow dash: ragged pixelated ends, uneven
-     thickness along u, 2 choppy breaks, 8x8 Bayer dither/crumb breakup and
-     stepped alpha levels. A short radial falloff at the outer 1-2px and
-     transparent border rows/columns keep quad edges invisible. Dedicated
-     sub-RNG only: main stream (clothNormal/ice) is untouched. */
+  /* ---------------- streak: 128x32 chunky pixel-stepped snow dash ----------------
+     One illustrated blizzard dash (not a laser scratch): a solid blocky body
+     ~17-21 texels thick (50-66% of the 32px height -> ~2-4px on screen with
+     the current world.cpp quad), ~55-78 texels long with 2-row stepped ragged
+     ends, 4x2 chipped end notches, an optional crisp jagged interior break,
+     4-level chunk brightness along the length, sparse 2x2 crumb holes and
+     Bayer-crisp rim stipple. No smooth gaussian/pow-sin falloff anywhere;
+     alpha is hard stepped (6 levels) and RGB is pure white with a 2px
+     transparent border so additive blending has no alpha fringes or visible
+     quad edges. Dedicated sub-RNG only: main stream (clothNormal/ice) untouched. */
   {
     const int W = 128, Hh = 32;
     Image alb(W, Hh, 255, 255, 255, 0);
     Rng sr(seed ^ 0x57EA4BAD1234C0DEull);
-    float p1 = sr.range(0.f, 2.f * kPi), p2 = sr.range(0.f, 2.f * kPi),
-          p3 = sr.range(0.f, 2.f * kPi);
-    float gap1 = sr.range(0.30f, 0.40f), gap2 = sr.range(0.62f, 0.72f);
-    uint64_t crumbKey = sr.next64();
-    for (int y = 0; y < Hh; ++y) {
-      if (y == 0 || y == Hh - 1) continue; /* guaranteed transparent border */
-      int rb = y >> 1; /* 2-row chunky end steps */
-      float leftEnd = 11.f + 9.f * hash01((uint64_t)rb * 131ull + crumbKey);
-      float rightEnd = 117.f - 9.f * hash01((uint64_t)rb * 197ull + crumbKey + 7ull);
-      for (int x = 0; x < W; ++x) {
-        if (x == 0 || x == W - 1) continue;
-        float u = (float)x / (float)(W - 1);
-        /* Uneven thickness + slight centre wander along the dash. */
-        float halfH = 3.4f + 1.5f * std::sin(2.f * kPi * (4.f * u) + p1) +
-                      0.9f * std::sin(2.f * kPi * (9.f * u) + p2);
-        float cy = 15.5f + 1.0f * std::sin(2.f * kPi * (3.f * u) + p2) +
-                   0.6f * std::sin(2.f * kPi * (7.f * u) + p3);
-        float across = clamp01(1.f - std::abs((float)y + 0.5f - cy) / (halfH + 1.6f));
-        if (across <= 0.f) continue;
-        float endFall = clamp01(std::min((float)x - leftEnd, rightEnd - (float)x) / 9.f);
-        if (endFall <= 0.f) continue;
-        float a = std::pow(across, 0.35f) * std::pow(endFall, 0.55f);
-        /* Choppy breaks in the middle of the dash (not a smooth sine). */
-        float g1 = clamp01(std::abs(u - gap1) / 0.024f);
-        float g2 = clamp01(std::abs(u - gap2) / 0.020f);
-        a *= std::min(g1, g2);
-        /* Coarse 8x4 chunk brightness variation. */
-        float chunk = 0.76f + 0.24f * hash01(((uint64_t)(x >> 3) * 73ull +
-                                              (uint64_t)(y >> 2) * 151ull) ^ crumbKey);
-        a *= chunk;
-        float b = bayer8f(x, y);
-        /* Ragged dithered ends and crumbly rim: ordered threshold instead of
-           a smooth gradient, still with radial falloff to zero. */
-        if (a < 0.92f && b > a * 1.08f) a *= 0.14f;
-        /* Sparse interior crystal crumbs. */
-        if (hash01((uint64_t)y * W + (uint64_t)x + crumbKey) < 0.035f) a *= 0.18f;
-        /* Stepped alpha (8 levels) sells the chunky illustrated dash. */
-        a = std::floor(clamp01(a) * 8.f + 0.5f) / 8.f;
-        if (a < 0.06f) continue;
+    uint64_t key = sr.next64(), key2 = sr.next64();
+    int gap1 = 47 + (int)(7.f * sr.range(0.f, 1.f));
+    for (int y = 2; y < Hh - 2; ++y) {
+      int rb = y >> 1; /* 2-row chunky stepping */
+      /* Integer stepped ends (per 2 rows) + 1-row chisel bites. */
+      int l0 = 25 + (int)(12.f * hash01((uint64_t)rb * 131ull + key));
+      int r0 = 103 - (int)(12.f * hash01((uint64_t)rb * 197ull + key + 7ull));
+      float bite = hash01((uint64_t)y * 313ull + key2);
+      int l = l0 + (bite < 0.24f ? 2 + (int)(5.f * hash01((uint64_t)y * 41ull + key)) : 0);
+      int r = r0 - (bite > 0.76f ? 2 + (int)(5.f * hash01((uint64_t)y * 53ull + key)) : 0);
+      for (int x = 2; x < W - 2; ++x) {
+        if (x < l || x > r) continue;
+        /* Blocky chipped ends: drop whole 4x2 cells near the tips. */
+        int cx = x >> 2, cy2 = y >> 1;
+        uint64_t cellH = (uint64_t)cx * 73ull + (uint64_t)cy2 * 151ull;
+        if (x < l + 8 && hash01(cellH ^ key) < 0.20f) continue;
+        if (x > r - 8 && hash01(cellH ^ (key + 19ull)) < 0.20f) continue;
+        /* Centre + thickness vary in 16x2 blocks: pixel-stepped outline. */
+        int xb = (x - 2) >> 4;
+        uint64_t blockH = (uint64_t)rb * 271ull + (uint64_t)xb * 97ull + key2;
+        int ctr = 16 + (int)std::lround(2.0f * (hash01(blockH) - 0.5f));
+        int halfH = 8 + (int)(3.f * hash01(blockH + 11ull)); /* 8..10 -> 17..21 rows */
+        int dy = std::abs(y - ctr);
+        if (dy > halfH) continue;
+        /* One crisp jagged interior break (3-4 px); varied dash lengths with
+           some particles unbroken so the field mixes long and short dashes. */
+        int g1x = gap1 + (int)std::lround(3.f * (hash01((uint64_t)y * 17ull + key) - 0.5f));
+        bool brk1 = (x >= g1x && x < g1x + 4) && (hash01((uint64_t)rb * 59ull + key) > 0.42f);
+        if (brk1) continue;
+        /* 4-level chunky opacity along the dash (hard steps, no gradient). */
+        float cv = hash01(cellH ^ (key2 + 5ull));
+        float a = (cv < 0.16f) ? 0.60f : (cv < 0.38f ? 0.80f : (cv < 0.68f ? 0.94f : 1.0f));
+        /* Crisp dim rim (outer row) and dim stepped tips. */
+        if (dy >= halfH - 1) a *= 0.68f;
+        if (x < l + 7 || x > r - 7) a *= 0.80f;
+        /* Sparse 2x2 crumb holes + Bayer rim stipple only on dim chunks. */
+        if (hash01(cellH + key + 37ull) < 0.040f) a *= 0.30f;
+        if (a < 0.74f && bayer8f(x, y) > a * 1.12f) a *= 0.38f;
+        /* Hard 6-level alpha quantization sells the illustrated paint dash. */
+        a = std::floor(clamp01(a) * 6.f + 0.5f) / 6.f;
+        if (a < 0.12f) continue;
         alb.set(x, y, 255, 255, 255, u8unit(a));
       }
     }
@@ -1647,18 +1652,36 @@ ProceduralTextures generateProceduralTextures(uint64_t seed) {
     t.iceRough = rough;
   }
 
-  /* ---------------- dither: 64x64 monochrome ordered-dither / halftone ----
-     8x8 ordered Bayer tiled 8x8 with subtle deterministic paper grain so the
-     64x64 tile doesn't read as a mechanical 8x8 checker. Grayscale in RGB
-     (range ~12..244, mean ~128), alpha 255. Upload linear (srgb=false) with
-     GL_REPEAT; sample with gl_FragCoord.xy / 64.0 in the post/solid shader. */
+  /* ---------------- dither: 64x64 crisp ordered halftone / stipple -------
+     8x8 dispersed Bayer base blended with a 4x4 clustered-dot field (radial
+     threshold tie-broken by the embedded 4x4 Bayer), then S-curved toward
+     crisp high-contrast thresholds and perturbed by only +-2 paper grain.
+     Zero-mean (~128), grayscale RGB, alpha 255; at 768x432 screen-space UV
+     (gl_FragCoord.xy / 64.0) this reads as a fine ordered halftone dot field
+     with 4px clusters and no large-period moire. Upload linear (srgb=false),
+     GL_REPEAT, prefer GL_NEAREST or mip bias 0 to keep dots crisp. */
   {
     const int W = 64, Hh = 64;
     Rng dr(seed ^ 0xD178A7C0FFEE1234ull);
     Image im(W, Hh);
+    float st[64 * 64], sMean = 0.f;
     for (int y = 0; y < Hh; ++y) {
       for (int x = 0; x < W; ++x) {
-        float v = 12.f + 232.f * bayer8f(x, y) + dr.range(-5.f, 5.f);
+        float dx = (float)(x & 3) - 1.5f, dy = (float)(y & 3) - 1.5f;
+        float rad = std::sqrt(dx * dx + dy * dy) / 2.12132034f; /* 0..1 */
+        float b4 = ((float)(kBayer8[y & 3][x & 3] >> 2) + 0.5f) / 16.f;
+        float cluster = 0.72f * rad + 0.28f * b4;
+        float t = 0.68f * bayer8f(x, y) + 0.32f * cluster;
+        float ss = t * t * (3.f - 2.f * t);
+        float s = lerpf(t, ss, 0.80f); /* slight S-curve: crisp but not binary */
+        st[(size_t)y * W + x] = s;
+        sMean += s;
+      }
+    }
+    sMean /= (float)(W * Hh); /* exact zero-centering (no exposure drift) */
+    for (int y = 0; y < Hh; ++y) {
+      for (int x = 0; x < W; ++x) {
+        float v = 128.f + 248.f * (st[(size_t)y * W + x] - sMean) + dr.range(-2.f, 2.f);
         uint8_t u = u8c(clampf(v, 4.f, 250.f));
         im.set(x, y, u, u, u, 255);
       }

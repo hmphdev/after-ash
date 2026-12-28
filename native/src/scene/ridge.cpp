@@ -12,16 +12,32 @@ constexpr float kPi = 3.14159265f;
 constexpr int kMatStoneDark = 2;
 constexpr int kMatRock = 3;
 constexpr int kMatSnow = 4;
-constexpr int kMatIce = 23; /* NEW: World must create materials[23] (teal ice) */
+constexpr int kMatIce = 23; /* World creates materials[23] (teal ice) */
 
 /* Crest axis A(-10,-6) -> B(8,4) in XZ, shifted parallel so it passes
-   through the origin. u = normalize(B-A) = (0.87386, 0.48626) in XZ;
-   v = (u.z, -u.x): s > 0 points NE (steep side -> frame-right from a
-   south camera, per Ref 2). A' = A + v*dot(0-A, v) = (-10.19,-5.66),
-   B' = B + v*dot(0-B, v) = (7.81,4.34); |AB| = 20.5913 m. */
+   through the origin. u = normalize(B-A) = (0.874157, 0.485643) in XZ;
+   v = (u.z, -u.x): s > 0 points NE (rising rocky snow slope, upper-right
+   on screen from the locked SE camera), s < 0 points SW (camera side:
+   hanging faceted ice cliff + abyss, below the ledge on screen).
+   A' = (-10.19,-5.66), B' = (7.81,4.34); |AB| = 20.5913 m.
+   Camera (world.cpp locked az .48, el .50, dist 9.4) stands at
+   u=+6.89, s=-4.55, y=+4.51 relative to the pair, looking back along
+   -u: the crest projects upper-left -> lower-right, with s<0 (cliff +
+   abyss) BELOW the diagonal and s>0 (rocky snow slope) above/right. */
 constexpr float kAx = -10.19f, kAz = -5.66f;
 constexpr float kBx = 7.81f,  kBz = 4.34f;
 constexpr float kSegLen = 20.5913f;
+
+/* v20 precipice stations in the (along, s) ridge frame:
+   s in [-0.50, +0.10]  narrow flat walkable snow ledge (crestH; both
+                        figures at s=-0.16/-0.27 sit exactly on it);
+   s > +0.10            steep rocky snow slope rising ~6.5 m, with dark
+                        crags and snow bands (upper-right frame);
+   s < -0.50            sheer precipice: the snow sheet plunges out of
+                        sight into the abyss and the mat-23 faceted ice
+                        cliff hangs directly under the s=-0.50 snow lip. */
+constexpr float kLipS = -0.50f;
+constexpr float kInnerS = 0.10f;
 
 struct RidgeFrame { float t, s; };
 
@@ -36,7 +52,6 @@ Vec2 normalize2(float x, float z) {
 }
 
 const Vec2 kDirU = normalize2(kBx - kAx, kBz - kAz);
-/* v = (u.z, -u.x): s>0 -> NE (ice wall, frame-right from south). */
 const Vec2 kDirV{kDirU.y, -kDirU.x};
 
 RidgeFrame ridgeFrame(float x, float z) {
@@ -46,13 +61,7 @@ RidgeFrame ridgeFrame(float x, float z) {
   return {along / kSegLen, s};
 }
 
-/* Deterministic 2D value noise: integer lattice hash of (ix, iz,
-   octaveSeed) with smooth (cubic) interpolation. latticeHash draws
-   nothing from Rng; the grid is seeded by the caller's rng draws. */
 uint32_t latticeHash(int ix, int iz, uint32_t seed) {
-  /* Unsigned products: (uint32_t)ix * C wraps mod 2^32 identically to the
-     historical signed-wrap result, but without signed-overflow UB (which
-     let GCC -O2 elide loop bounds in callers such as hash01). */
   uint32_t h = seed ^ ((uint32_t)ix * 374761393u) ^ ((uint32_t)iz * 668265263u);
   h = (h ^ (h >> 13)) * 1274126177u;
   h ^= h >> 16;
@@ -63,11 +72,6 @@ float latticeVal(int ix, int iz, uint32_t seed) {
   return (float)(latticeHash(ix, iz, seed) & 0xFFFFu) / 65535.f;
 }
 
-/* Value noise; `freq` is the lattice frequency (cells per metre):
-   coarse octaves use 0.22 (~4.5 m cells), the v6 fine octave 0.83
-   (~1.2 m cells). Range ~-1..1. Rng-perturbed: the lattice
-   coordinates are offset by two rng draws (ox, oz) so the same seed
-   reproduces identical fields. */
 float valueNoise(float x, float z, float ox, float oz, uint32_t seed, float freq) {
   const float gx = (x + ox) * freq;
   const float gz = (z + oz) * freq;
@@ -86,42 +90,9 @@ struct RidgeNoise {
   uint32_t seed = 0;
 };
 
-/* Cross-section falloff below the crest (shared by the mesh build
-   and the noise cap below). v5 tightened vs v4 (ice wall 3.5 -> 2.6 m,
-   gentle slope 14 -> 6 m) so the crest reads as a defined line and
-   the SE wall is a steep, near-vertical face from the south camera. */
-float crestFalloff(float s) {
-  return (s >= 0.f) ? 7.f * smoothstep01(s / 2.6f)
-                    : 1.5f * smoothstep01(-s / 6.f);
-}
-
-/* Crest-safe value noise (three octaves). Sealed to exactly 0 for
-   |s| <= 1 m (covers both default figure spots, s = -0.17/-0.28, so
-   ridgeSurfaceHeightAt seats them exactly on the mesh), then tapered
-   to full amplitude by |s| = 2.5 m so the flanks gain form in the
-   moon/lamp light up to the crest approach. The cap keeps the crest
-   a strict local maximum across s at s = 0 (verified in the v6 harness
-   at t = .1...9 against the analytic surface):
-   h(s,t) <= crestH(t) - falloff(s) with equality only in the sealed
-   band, so no flank noise can poke through the crest line at any
-   station. The penalty is negative-only on the ice face (cap scaled
-   0.45x) so positive noise cannot bulge off the wall either.
-
-   v6 relief changes (slope still rendered smooth/featureless blue in
-   lamp-off with the coarse 0.9 m grid + low-amplitude octaves at
-   grazing moonlight, so the flanks need shorter-wavelength relief):
-   - a fine octave (0.83 cells/m, ~1.2 m wavelength, weight 0.07)
-     joins the two coarse octaves (0.22/m, ~4.5 m) -- max |fine| contribution
-     is the 0.07 weight itself (each octave spans ~[-1,1]);
-   - cap raised 0.70 -> 0.85 (before the 0.45x ice-face scale);
-   - every octave shares the same |s| taper (0 at <=1 m, full by
-     2.5 m) and the same hard negative-only clamp outside the sealed
-     band, so the crest invariant and the sealed band are untouched.
-   Ice-wall face (|s| in [0.3,2.6], s > 0) deliberately stays
-   negative-only: positive bumps there were rejected for v6 to
-   protect the crest invariant (a raised ice-shoulder point could
-   rival the crest height at a downhill-along-t station). Reported
-   for the record, not applied. */
+/* Crest-safe value noise: sealed to 0 for |s| <= 1 m (covers both figure
+   spots), tapered to full amplitude by |s| = 2.5 m, negative-only outside
+   so no flank bump can rival the crest line. */
 float noiseHeight(float x, float z, float s, const RidgeNoise& n) {
   const float as = std::fabs(s);
   if (as <= 1.f) return 0.f;
@@ -130,22 +101,31 @@ float noiseHeight(float x, float z, float s, const RidgeNoise& n) {
   const float a = valueNoise(x, z, n.ox, n.oz, n.seed, 0.22f);
   const float b = valueNoise(x, z, n.ox2, n.oz2, n.seed ^ 0x9e3779b9u, 0.22f);
   const float c = valueNoise(x, z, n.ox3, n.oz3, n.seed ^ 0x85ebca6bu, 0.83f);
-  float cap = 0.18f + 0.45f * crestFalloff(s);
+  float cap = 0.18f + 0.45f * (s > 0.f ? 6.5f * smoothstep01((s - kInnerS) / 2.8f)
+                                       : 5.0f * smoothstep01((kLipS - s) / 0.9f));
   cap = std::min(0.85f, cap);
-  if (s > 0.f) cap *= 0.45f;
+  if (s < 0.f) cap *= 0.45f;
   float v = clampf(0.55f * a + 0.30f * b + 0.07f * c, -cap, cap);
-  /* Outer skirt is negative-only: noise can roughen the flanks down
-     (gullies/shadow form) but never raise them toward the crest line
-     from outside the sealed analytic band. */
   if (v > 0.f) v = 0.f;
   return w * v;
 }
 
-/* Analytic (noiseless) surface height. Shared by the mesh build and
-   the public helpers so World placement matches the mesh exactly. */
-float analyticHeight(float x, float z, const RidgeFrame& f) {
+/* Analytic (noiseless) surface height, shared by mesh and public helpers.
+   On the precipice side (s < kLipS) the snow sheet drops sheer out of the
+   camera's sight, so the lower frame is dark abyss + teal ice, never a
+   bright foreground snow ramp. */
+constexpr float kEndT = 0.76f; /* near end of the promontory (behind pair) */
+
+float analyticHeight(float, float, const RidgeFrame& f) {
   const float crest = lerpf(0.8f, 2.6f, clampf(f.t, 0.f, 1.f));
-  return crest - crestFalloff(f.s);
+  if (f.s > kInnerS)
+    return crest + 6.5f * smoothstep01((f.s - kInnerS) / 2.8f);
+  if (f.s < kLipS) {
+    const float d = kLipS - f.s;
+    return crest - 5.0f * smoothstep01(d / 0.85f)
+                 - 34.0f * smoothstep01((d - 0.85f) / 1.4f);
+  }
+  return crest;
 }
 
 float surfaceHeight(float x, float z, const RidgeNoise& n) {
@@ -165,60 +145,150 @@ void addItem(Environment& env, Mesh mesh, const Vec3& pos, const Vec3& euler,
   env.items.push_back(std::move(item));
 }
 
-/* ---- v12 deterministic edge shapes (no Rng draws anywhere here) ----
-   Cornice: s-coordinate sine roughening (0.04..0.06 m, tapered to 0 at
-   the inner edge s = -0.20 so the lip never sinks into the slope) plus
-   along-t outer-lip undulation (0.25 m peak amplitude, within 0.12..0.28)
-   and a squared-sine scalloped droop (up to 0.16 m, within 0.12..0.25). */
+/* ---- deterministic edge / facet helpers (no Rng draws) ---- */
+
 float corniceRoughS(float s, float along) {
-  const float w = smoothstep01((s + 0.20f) / 0.30f);
-  return w * 0.06f * std::sin(s * (2.f * kPi / 1.4f) +
+  const float w = smoothstep01((kInnerS - s) / 0.30f);
+  return w * 0.05f * std::sin(s * (2.f * kPi / 1.4f) +
                               along * (2.f * kPi / 7.0f) + 0.3f);
 }
 float corniceLipDelta(float along) {
-  const float und = 0.18f * std::sin(along * (2.f * kPi / 3.5f) + 0.7f) +
-                    0.07f * std::sin(along * (2.f * kPi / 1.6f) + 2.1f);
+  const float und = 0.16f * std::sin(along * (2.f * kPi / 3.5f) + 0.7f) +
+                    0.06f * std::sin(along * (2.f * kPi / 1.6f) + 2.1f);
   const float sc = 0.5f + 0.5f * std::sin(along * (2.f * kPi / 2.6f) + 1.3f);
-  return und - 0.16f * sc * sc;
+  return und - 0.14f * sc * sc;
 }
 float corniceDelta(float s, float along) {
   return corniceRoughS(s, along) +
-         smoothstep01((s - 0.15f) / 0.40f) * corniceLipDelta(along);
-}
-
-/* v12 fractured ice shelf: outer edge tapers from s = 1.90 near the
-   camera-facing mid-crest (t <= 0.35, where the elevated camera sees the
-   broad teal ice cliff below the lip) back to s = 1.30 toward the far NW
-   end (t >= 0.75), matching the [0.25, 1.30] near-crest patch band.
-   In the cornice overlap (s <= 0.55) the shelf stays 0.60..0.68 m above
-   crestH (and >= 0.20 m above the actual undulating cornice lip); past
-   the lip it steps down to 0.25 m at the outer edge, so upward-
-   facing facets catch moonlight and iceSheen over the drop. */
-float shelfOuterS(float t) {
-  return 1.95f - 0.65f * smoothstep01((t - 0.35f) / 0.40f);
-}
-float shelfLift(float s, float s1) {
-  if (s <= 0.55f)
-    return 0.680f - 0.080f * clampf((s - 0.25f) / 0.30f, 0.f, 1.f);
-  return 0.600f - 0.350f * clampf((s - 0.55f) / (s1 - 0.55f), 0.f, 1.f);
-}
-float shelfJag(float along, float s) {
-  const float w = smoothstep01((s - 0.55f) / 0.35f);
-  return 0.03f * std::sin(along * (2.f * kPi / 1.3f) + s * 3.1f) +
-         w * (0.11f * std::sin(along * (2.f * kPi / 3.1f) + 1.2f) +
-              0.06f * std::sin(along * (2.f * kPi / 1.7f) + s * 2.4f));
-}
-float shelfHeight(float crest, float s, float s1, float along, float lipY) {
-  const float h = crest + shelfLift(s, s1) + shelfJag(along, s);
-  return (s <= 0.55f) ? std::max(h, lipY + 0.20f) : h;
+         smoothstep01((kLipS + 0.40f - s) / 0.40f) * corniceLipDelta(along);
 }
 float hash01(int i, int k) {
   return (float)(latticeHash(i, k, 0x51a2c3d4u) & 0xFFFFu) / 65535.f;
 }
 
-/* Flat-shaded triangle appended to a Mesh; `upOnly` forces +Y winding
-   (used for the fractured shelf facets), otherwise `outwardRef` orients
-   the normal away from a shard's centroid. */
+/* Flat-shaded triangle with EXPLICIT CCW winding (no orientation heuristic). */
+/* Vertices are passed BY VALUE: push_back may reallocate m.pos, so binding
+   references to existing mesh vertices would dangle mid-function. */
+void appendFixedTri(Mesh& m, Vec3 a, Vec3 b, Vec3 c) {
+  Vec3 n = (b - a).cross(c - a);
+  const float l = n.length();
+  if (l < 1e-8f) return;
+  n = n / l;
+  const uint32_t base = (uint32_t)m.pos.size();
+  m.pos.push_back(a); m.pos.push_back(b); m.pos.push_back(c);
+  m.nrm.push_back(n); m.nrm.push_back(n); m.nrm.push_back(n);
+  m.uv.push_back({0.f, 0.f}); m.uv.push_back({1.f, 0.f}); m.uv.push_back({0.5f, 1.f});
+  m.idx.push_back(base); m.idx.push_back(base + 1u); m.idx.push_back(base + 2u);
+}
+
+/* Quad with normal (p10-p00) x (p01-p00); two CCW triangles, split on an
+   alternating diagonal so adjacent quads read as broad angular facets. */
+void addQuad(Mesh& m, Vec3 p00, Vec3 p10,
+             Vec3 p11, Vec3 p01, bool flipDiag = false) {
+  if (!flipDiag) {
+    appendFixedTri(m, p00, p10, p11);
+    appendFixedTri(m, p00, p11, p01);
+  } else {
+    appendFixedTri(m, p00, p10, p01);
+    appendFixedTri(m, p10, p11, p01);
+  }
+}
+
+/* Watertight faceted ice prism hanging DOWN from the snow lip: four
+   polygonal rings (top buried under the cornice, mid levels broad and
+   splayed toward the camera, bottom tucked in) plus pointed icicle teeth.
+   Every face has explicit CCW outward winding around the solid (basis
+   u x v = +Y), so each geometric edge is shared by exactly two triangles
+   with opposite directed winding. Alternating facet diagonals give broad
+   planar teal faces and internal crack seams. */
+void appendIceColumn(Mesh& m, const Vec3& uDir, const Vec3& vDir,
+                     float along0, float s0, float y0,
+                     float len, float thick, float depth,
+                     int seed, int nTeeth) {
+  constexpr int kN = 3;   /* along-crest samples (broad planar facets) */
+  constexpr int kM = 3;   /* thickness samples (j=0: camera face) */
+  constexpr int kY = 3;   /* vertical rings (k=0 top .. k=2 bottom) */
+  Vec3 P[kY][kN][kM];
+  const float jitterA = (hash01(seed, 101) - 0.5f) * 0.28f;
+  const float jitterS = (hash01(seed, 103) - 0.5f) * 0.16f;
+  for (int i = 0; i < kN; ++i) {
+    const float fa = (float)i / (float)(kN - 1);
+    const float edgeJag = (i == 0 || i == kN - 1) ? 0.f
+      : 0.28f * (hash01(seed + i * 7, 107) - 0.5f);
+    const float a = along0 + (fa - 0.5f) * len + edgeJag + jitterA;
+    for (int j = 0; j < kM; ++j) {
+      const float fs = (float)j / (float)(kM - 1);
+      const float s = std::min(kLipS + 0.06f,
+                               s0 + (fs - 0.5f) * thick + jitterS);
+      const float r = hash01(seed + i * 13 + j * 3, 109);
+      const float rMid = hash01(seed + i * 17 + j * 5, 113);
+      const float h[3] = {
+        y0 - 0.10f - 0.22f * r,
+        y0 - depth * (0.48f + 0.14f * r),
+        y0 - depth * (0.86f + 0.18f * rMid)
+      };
+      /* Descend and splay toward -v (camera), so the broad angular faces
+         tilt upward toward the elevated camera and catch moonlight. */
+      const float ss[3] = {
+        s,
+        s - (0.70f - fs) * 0.38f - 0.18f * (r - 0.5f),
+        s - (0.70f - fs) * 0.46f - 0.14f * (rMid - 0.5f)
+      };
+      const float aa[3] = {
+        a,
+        a + 0.28f * (r - 0.5f),
+        a + 0.30f * (rMid - 0.5f)
+      };
+      for (int k = 0; k < kY; ++k)
+        P[k][i][j] = {kAx + kDirU.x * aa[k] + kDirV.x * ss[k], h[k],
+                      kAz + kDirU.y * aa[k] + kDirV.y * ss[k]};
+    }
+  }
+  /* Top cap (+Y: u x v = +Y), bottom cap (-Y). */
+  for (int i = 0; i < kN - 1; ++i) for (int j = 0; j < kM - 1; ++j) {
+    addQuad(m, P[0][i][j], P[0][i + 1][j], P[0][i + 1][j + 1], P[0][i][j + 1]);
+    addQuad(m, P[kY-1][i][j], P[kY-1][i][j + 1],
+            P[kY-1][i + 1][j + 1], P[kY-1][i + 1][j]);
+  }
+  /* Camera-facing wall j=0 (-v: down x u = -v) and far wall j=kM-1 (+v). */
+  for (int k = 0; k < kY - 1; ++k) for (int i = 0; i < kN - 1; ++i) {
+    addQuad(m, P[k][i][0], P[k + 1][i][0], P[k + 1][i + 1][0], P[k][i + 1][0],
+            ((i + k) & 1) != 0);
+    addQuad(m, P[k][i][kM - 1], P[k][i + 1][kM - 1],
+            P[k + 1][i + 1][kM - 1], P[k + 1][i][kM - 1]);
+  }
+  /* End walls i=0 (-u: v x down = -u) and i=kN-1 (+u). */
+  for (int k = 0; k < kY - 1; ++k) for (int j = 0; j < kM - 1; ++j) {
+    addQuad(m, P[k][0][j], P[k][0][j + 1], P[k + 1][0][j + 1], P[k + 1][0][j]);
+    addQuad(m, P[k][kN - 1][j], P[k + 1][kN - 1][j],
+            P[k + 1][kN - 1][j + 1], P[k][kN - 1][j + 1]);
+  }
+
+  /* Long icicle teeth hanging from the lower camera-facing lip. */
+  for (int k = 0; k < nTeeth; ++k) {
+    const float fi = 0.08f + 0.84f * ((float)k + 0.5f) / (float)nTeeth;
+    const int i = std::min(kN - 2, (int)(fi * (kN - 1)));
+    const float frac = fi * (kN - 1) - (float)i;
+    Vec3 lip = P[kY-1][i][0] + (P[kY-1][i + 1][0] - P[kY-1][i][0]) * frac;
+    const float r0 = hash01(seed + k * 17, 131), r1 = hash01(seed + k * 17, 137);
+    const float h = 0.60f + 1.25f * r0 * r0;
+    const float w = 0.18f + 0.24f * r1;
+    const Vec3 apex = lip + Vec3{0.f, -h, 0.f}
+                    + uDir * (0.12f * (r0 - 0.5f)) + vDir * (-0.10f - 0.18f * r1);
+    Vec3 ring[3];
+    ring[0] = lip - uDir * (w * 0.5f);
+    ring[1] = lip + uDir * (w * 0.5f);
+    ring[2] = lip - vDir * (w * 0.65f) + Vec3{0.f, -0.12f, 0.f};
+    appendFixedTri(m, ring[0], ring[2], ring[1]);
+    appendFixedTri(m, ring[0], ring[1], apex);
+    appendFixedTri(m, ring[1], ring[2], apex);
+    appendFixedTri(m, ring[2], ring[0], apex);
+  }
+}
+
+/* Flat-shaded triangle appended to a Mesh; `upOnly` forces +Y winding,
+   otherwise `outwardRef` is a point INSIDE the solid and the normal is
+   oriented away from it. */
 void appendFlatTri(Mesh& m, const Vec3& a0, Vec3 b, Vec3 c,
                    const Vec3& outwardRef, bool upOnly) {
   Vec3 a = a0;
@@ -239,10 +309,7 @@ void appendFlatTri(Mesh& m, const Vec3& a0, Vec3 b, Vec3 c,
   m.idx.push_back(base); m.idx.push_back(base + 1u); m.idx.push_back(base + 2u);
 }
 
-/* A single faceted ice shard: buried base quad, tapered shoulder quad,
-   and a two-point apex ridge. `lean` tips the shard toward +v (downslope
-   s > 0), `skew` tilts it along the crest (u). All faces are flat-shaded
-   with outward normals so iceSheen's fresnel varies facet to facet. */
+/* A closed faceted ice shard (used for overhang chunks); watertight CCW. */
 void appendShard(Mesh& m, const Vec3& base, const Vec3& uDir, const Vec3& vDir,
                  float w, float d, float h, float lean, float skew) {
   const Vec3 up = (Vec3{0.f, 1.f, 0.f} + vDir * lean + uDir * skew).normalized();
@@ -299,82 +366,65 @@ Environment buildRidge(Rng& rng) {
   noise.ox2 = rng.range(-40.f, 40.f);
   noise.oz2 = rng.range(-40.f, 40.f);
   noise.seed = rng.next32();
-  /* v6 fine-octave offsets drawn last, so the five v5 draws above (and
-     thus both coarse fields) stay identical for a given caller seed. */
   noise.ox3 = rng.range(-40.f, 40.f);
   noise.oz3 = rng.range(-40.f, 40.f);
 
-  /* ---- slope grid: x[-18,18] step 0.5 (73 verts), z[-16,12] step
-     28/56 = 0.5 (57 verts). v6 densified from 41x32 @ ~0.9 m so the
-     relief octave reads; coverage unchanged (36 x 28 m). --------- */
-  constexpr float kMinX = -18.f, kStepX = 0.5f; /* 72 steps -> max x = 18 */
-  constexpr float kMinZ = -16.f, kStepZ = 28.f / 56.f; /* 56 steps -> max z = 12 */
+  /* ---- slope grid: x[-18,18], z[-16,12] step 0.5 (73x57 verts) ---- */
+  constexpr float kMinX = -18.f, kStepX = 0.5f;
+  constexpr float kMinZ = -16.f, kStepZ = 28.f / 56.f;
   constexpr int kNX = 73, kNZ = 57;
   const auto gridX = [&](int i) { return kMinX + (float)i * kStepX; };
   const auto gridZ = [&](int j) { return kMinZ + (float)j * kStepZ; };
-
-  Mesh slope;
   {
     std::vector<float> h((size_t)kNX * kNZ);
     for (int j = 0; j < kNZ; ++j)
-      for (int i = 0; i < kNX; ++i) {
-        const float x = gridX(i), z = gridZ(j);
-        h[(size_t)j * kNX + i] = surfaceHeight(x, z, noise);
-      }
+      for (int i = 0; i < kNX; ++i)
+        h[(size_t)j * kNX + i] = surfaceHeight(gridX(i), gridZ(j), noise);
+    Mesh slope;
     slope.pos.reserve((size_t)kNX * kNZ);
     slope.nrm.reserve((size_t)kNX * kNZ);
     slope.uv.reserve((size_t)kNX * kNZ);
-    for (int j = 0; j < kNZ; ++j) {
+    for (int j = 0; j < kNZ; ++j)
       for (int i = 0; i < kNX; ++i) {
-        const float x = gridX(i), z = gridZ(j);
-        const float hl = h[(size_t)j * kNX + std::max(0, i - 1)];
-        const float hr = h[(size_t)j * kNX + std::min(kNX - 1, i + 1)];
-        const float hd = h[(size_t)std::max(0, j - 1) * kNX + i];
-        const float hu = h[(size_t)std::min(kNZ - 1, j + 1) * kNX + i];
-        const float dxs = (i == 0 || i == kNX - 1) ? kStepX : 2.f * kStepX;
-        const float dzs = (j == 0 || j == kNZ - 1) ? kStepZ : 2.f * kStepZ;
-        const float dhdx = (hr - hl) / dxs;
-        const float dhdz = (hu - hd) / dzs;
-        Vec3 n{-dhdx, 1.f, -dhdz};
-        const float l = n.length();
-        n = l > 1e-9f ? n / l : Vec3{0.f, 1.f, 0.f};
-        slope.pos.push_back({x, h[(size_t)j * kNX + i], z});
+        const float x = gridX(i), z = gridZ(j), y = h[(size_t)j * kNX + i];
+        const float hL = h[(size_t)j * kNX + std::max(0, i - 1)];
+        const float hR = h[(size_t)j * kNX + std::min(kNX - 1, i + 1)];
+        const float hD = h[(size_t)std::max(0, j - 1) * kNX + i];
+        const float hU = h[(size_t)std::min(kNZ - 1, j + 1) * kNX + i];
+        Vec3 n{-(hR - hL) / ((std::min(kNX - 1, i + 1) - std::max(0, i - 1)) * kStepX),
+               1.f,
+               -(hU - hD) / ((std::min(kNZ - 1, j + 1) - std::max(0, j - 1)) * kStepZ)};
+        n = n.normalized();
+        slope.pos.push_back({x, y, z});
         slope.nrm.push_back(n);
         slope.uv.push_back({x / 3.f, z / 3.f});
       }
-    }
     slope.idx.reserve((size_t)(kNX - 1) * (kNZ - 1) * 6);
-    for (int j = 0; j < kNZ - 1; ++j) {
+    for (int j = 0; j < kNZ - 1; ++j)
       for (int i = 0; i < kNX - 1; ++i) {
+        /* The snow sheet covers ONLY the walkable ledge + rising slope:
+           past kEndT the promontory breaks off, and for s < kLipS the
+           faceted mat-23 ice cliff is the entire precipice face. This
+           keeps bright snow out of the lower abyss band. */
+        const float cx = 0.25f * (gridX(i) + gridX(i + 1) + gridX(i) + gridX(i + 1));
+        const float cz = 0.25f * (gridZ(j) + gridZ(j) + gridZ(j + 1) + gridZ(j + 1));
+        const RidgeFrame cf = ridgeFrame(cx, cz);
+        if (cf.t > kEndT + 0.005f || cf.s < kLipS - 0.02f) continue;
         const uint32_t a = (uint32_t)(j * kNX + i);
         const uint32_t b = a + 1u;
         const uint32_t c = a + (uint32_t)kNX;
         const uint32_t d = c + 1u;
-        /* (a,c,b)(b,c,d): +Y geometric normal, CCW front under RH
-           view (GL_CCW), matching makePlane. */
         slope.idx.push_back(a); slope.idx.push_back(c); slope.idx.push_back(b);
         slope.idx.push_back(b); slope.idx.push_back(c); slope.idx.push_back(d);
       }
-    }
+    addItem(env, std::move(slope), {0.f, 0.f, 0.f}, {0.f, 0.f, 0.f},
+            {1.f, 1.f, 1.f}, kMatSnow, false);
   }
-  addItem(env, std::move(slope), {0.f, 0.f, 0.f}, {0.f, 0.f, 0.f},
-          {1.f, 1.f, 1.f}, kMatSnow, false);
 
-  /* ---- cornice: bright snow lip along the crest (v11) --------------
-     Band s in [-0.20, +0.55], 49 t-rows x 7 s-cols, mat 4. Heights are
-     the ANALYTIC CREST height (s-independent, noise-free sealed band):
-     a flat shelf at crestH+0.045, so the lip silhouettes the crest
-     edge over the ice drop instead of hugging the falling shoulder.
-     (A surface-hugging band would sit only ~5 mm above the strip in
-     the overlap and read as more slope; the shelf separates from the
-     strip start by the shoulder drop, >= 0.28 m across the overlap
-     s in [0.30, 0.55] -- no z-fight.) Offset is along the finite-diff
-     normal of the crest surface (gentle: d(crestH)/ds_along =
-     1.8/20.59 ~= 0.087, so the normal is within ~5 deg of +Y). Draws
-     no Rng, so every later stream position is unchanged. */
+  /* ---- cornice: narrow bright snow ledge along the full crest (mat 4) ---- */
   {
-    constexpr int kNS = 7;    /* s samples -0.20 .. 0.55 step 0.125 */
-    constexpr int kNT = 49;   /* t samples along the crest */
+    constexpr int kNS = 7;
+    constexpr int kNT = 65;
     constexpr float kOff = 0.045f;
     Mesh lip;
     lip.pos.reserve((size_t)kNS * kNT);
@@ -382,15 +432,12 @@ Environment buildRidge(Rng& rng) {
     lip.uv.reserve((size_t)kNS * kNT);
     const float eps = 0.25f;
     for (int it = 0; it < kNT; ++it) {
-      const float t = (float)it / (float)(kNT - 1);          /* 0..1 */
+      const float t = -0.03f + (kEndT + 0.03f) * (float)it / (float)(kNT - 1);
       const float along = t * kSegLen;
       for (int is = 0; is < kNS; ++is) {
-        const float s = -0.20f + (0.55f - (-0.20f)) * (float)is / (float)(kNS - 1);
+        const float s = kLipS + (kInnerS - kLipS) * (float)is / (float)(kNS - 1);
         const float px = kAx + kDirU.x * along + kDirV.x * s;
         const float pz = kAz + kDirU.y * along + kDirV.y * s;
-        /* Shelf heights: analytic CREST height only (s-independent,
-           noise-free). The finite-diff normal is therefore within
-           ~5 deg of +Y (d crestH/d along = 1.8/20.59 ~= 0.087). */
         const float h0 = ridgeCrestHeightAt(px, pz);
         const float hx1 = ridgeCrestHeightAt(px + eps, pz);
         const float hx0 = ridgeCrestHeightAt(px - eps, pz);
@@ -399,142 +446,109 @@ Environment buildRidge(Rng& rng) {
         Vec3 n{-(hx1 - hx0) / (2.f * eps), 1.f, -(hz1 - hz0) / (2.f * eps)};
         const float l = n.length();
         n = l > 1e-9f ? n / l : Vec3{0.f, 1.f, 0.f};
-        /* v12: deterministic s-sine roughness + along-t outer-lip
-           undulation/droop; zero at the inner edge, Ny stays > 0. */
         const float d = corniceDelta(s, along);
         lip.pos.push_back({px + n.x * kOff, h0 + n.y * kOff + d, pz + n.z * kOff});
         lip.nrm.push_back(n);
-        lip.uv.push_back({px / 3.f, pz / 3.f});
+        lip.uv.push_back({along / 3.f, s / 1.f});
       }
     }
     lip.idx.reserve((size_t)(kNT - 1) * (kNS - 1) * 6);
-    for (int it = 0; it < kNT - 1; ++it) {
+    for (int it = 0; it < kNT - 1; ++it)
       for (int is = 0; is < kNS - 1; ++is) {
         const uint32_t a = (uint32_t)(it * kNS + is);
         const uint32_t b = a + 1u;
         const uint32_t c = a + (uint32_t)kNS;
         const uint32_t d = c + 1u;
-        /* (a,c,b)(b,c,d): +Y geometric normal, CCW front -- same as strip. */
         lip.idx.push_back(a); lip.idx.push_back(c); lip.idx.push_back(b);
         lip.idx.push_back(b); lip.idx.push_back(c); lip.idx.push_back(d);
       }
-    }
     addItem(env, std::move(lip), {0.f, 0.f, 0.f}, {0.f, 0.f, 0.f},
             {1.f, 1.f, 1.f}, kMatSnow, false);
   }
 
-  /* ---- ice strip: grid band along the crest, s in [0.30, 2.0] -----
-     v11: start pulled from 0.35 to 0.30 and outer edge from 3.0 to
-     2.0, so the near-crest ice face is prominent in frame-right and
-     denser (14 s-columns over 1.70 m, step 0.131, x 49 t-rows).
-     No z-fight: the shelf is at crestH+0.045 while the strip at
-     s=0.30 is the shoulder surface (+0.035 normal offset) ~0.26 m
-     below crestH, so the bands are >= 0.28 m apart throughout the
-     overlap s in [0.30, 0.55]. */
+  /* ---- ice apron: continuous flat-faceted teal curtain under the lip ---
+     Covers the full crest length so no bright snow shows between columns.
+     Normal faces -v (camera) and +Y, catching moon + ice sheen. */
   {
-    constexpr int kNS = 14;   /* s samples 0.30 .. 2.0 step 1.70/13 */
-    constexpr int kNT = 49;   /* t samples along the crest */
-    Mesh strip;
-    strip.pos.reserve((size_t)kNS * kNT);
-    strip.nrm.reserve((size_t)kNS * kNT);
-    strip.uv.reserve((size_t)kNS * kNT);
-    /* Heights and (outward) normals sampled from the (densified-sheet)
-       surface via the same height function, offset 0.035 along the
-       normal so the strip clears the finer 0.5 m slope grid without
-       z-fighting. */
-    const float eps = 0.25f;
+    constexpr int kNT = 65;
+    constexpr int kNH = 5;
+    Mesh apron;
+    apron.pos.reserve((size_t)kNT * kNH);
+    apron.nrm.reserve((size_t)kNT * kNH);
+    apron.uv.reserve((size_t)kNT * kNH);
     for (int it = 0; it < kNT; ++it) {
-      const float t = (float)it / (float)(kNT - 1);          /* 0..1 */
+      const float t = -0.03f + (kEndT + 0.03f) * (float)it / (float)(kNT - 1);
       const float along = t * kSegLen;
-      for (int is = 0; is < kNS; ++is) {
-        const float s = 0.30f + (2.0f - 0.30f) * (float)is / (float)(kNS - 1); /* 0.30..2.0 */
+      const float y0 = lerpf(0.8f, 2.6f, clampf(t, 0.f, 1.f)) + 0.045f
+                     + corniceDelta(kLipS, along);
+      const float jag = 0.45f * (hash01(it, 211) - 0.5f);
+      for (int ih = 0; ih < kNH; ++ih) {
+        const float fh = (float)ih / (float)(kNH - 1);
+        const float s = kLipS + 0.02f - (1.05f + jag) * fh;
+        const float y = y0 - (3.7f + 0.6f * jag) * fh
+                      - 0.16f * std::sin(along * 2.1f + fh * 3.7f) * fh;
         const float px = kAx + kDirU.x * along + kDirV.x * s;
         const float pz = kAz + kDirU.y * along + kDirV.y * s;
-        const float h0 = surfaceHeight(px, pz, noise);
-        const float hx1 = surfaceHeight(px + eps, pz, noise);
-        const float hx0 = surfaceHeight(px - eps, pz, noise);
-        const float hz1 = surfaceHeight(px, pz + eps, noise);
-        const float hz0 = surfaceHeight(px, pz - eps, noise);
-        Vec3 n{-(hx1 - hx0) / (2.f * eps), 1.f, -(hz1 - hz0) / (2.f * eps)};
-        const float l = n.length();
-        n = l > 1e-9f ? n / l : Vec3{0.f, 1.f, 0.f};
-        strip.pos.push_back({px + n.x * 0.035f, h0 + n.y * 0.035f, pz + n.z * 0.035f});
-        strip.nrm.push_back(n);
-        strip.uv.push_back({px / 3.f, pz / 3.f});
+        apron.pos.push_back({px, y, pz});
+        apron.nrm.push_back({-kDirV.x * 0.9f, 0.44f, -kDirV.y * 0.9f});
+        apron.uv.push_back({along / 2.5f, fh * 2.f});
       }
     }
-    strip.idx.reserve((size_t)(kNT - 1) * (kNS - 1) * 6);
-    for (int it = 0; it < kNT - 1; ++it) {
-      for (int is = 0; is < kNS - 1; ++is) {
-        const uint32_t a = (uint32_t)(it * kNS + is);
+    for (int it = 0; it < kNT - 1; ++it)
+      for (int ih = 0; ih < kNH - 1; ++ih) {
+        const uint32_t a = (uint32_t)(it * kNH + ih);
         const uint32_t b = a + 1u;
-        const uint32_t c = a + (uint32_t)kNS;
+        const uint32_t c = a + (uint32_t)kNH;
         const uint32_t d = c + 1u;
-        /* Order (a,c,b)(b,c,d) gives a +Y geometric normal — CCW front
-           under the RH view (GL_CCW) — matching makePlane and the slope. */
-        strip.idx.push_back(a); strip.idx.push_back(c); strip.idx.push_back(b);
-        strip.idx.push_back(b); strip.idx.push_back(c); strip.idx.push_back(d);
+        /* (top,bottom) x (along) => +Y -v, toward camera. */
+        addQuad(apron, apron.pos[a], apron.pos[b], apron.pos[d], apron.pos[c],
+                ((it + ih) & 1) != 0);
       }
-    }
-    addItem(env, std::move(strip), {0.f, 0.f, 0.f}, {0.f, 0.f, 0.f},
+    addItem(env, std::move(apron), {0.f, 0.f, 0.f}, {0.f, 0.f, 0.f},
             {1.f, 1.f, 1.f}, kMatIce, false);
   }
 
-  /* ---- ice slabs: thin boxes tilted onto the steep face ----------
-     v11: the ridge camera (az .62/el .64) sits on the s < 0 snow side,
-     so the s > 0 ice wall lies behind the crest; v10's small, low fins
-     were almost entirely occluded by the near shoulder and the snow
-     cornice shelf (227 visible ice px at t=2). Slabs now sit close to
-     the crest (s 0.55..2.0), taller and wider (w 0.75..1.15,
-     h 2.6..4.0, th 0.18) with gentler tilt 0.30..0.75 so their
-     upward-normal -Z faces and tops catch the teal ice sheen and
-     silhouette above the crest into frame-right. Their centres sit
-     0.55*hgt above the local surface, and each box is slid along +v
-     just enough to keep every corner at s >= 0.02 (no crest crossing
-     at any seed). Rng draw order/count per slab unchanged (t jitter,
-     s, yaw jitter, tilt, w, h, roll), so the pattern still maps 1:1
-     onto v10/v9/v8/v7/v6. */
+  /* ---- ice slabs: broad planar fins embedded in the cliff face ------
+     Same 14 rng slots/order as v11-v12; centres sit BELOW the snow lip. */
   {
     std::vector<Mesh> parts;
     parts.reserve(16);
     constexpr int kSlabs = 14;
     for (int i = 0; i < kSlabs; ++i) {
-      /* along-crest t spread over the visible mid-crest, jittered */
-      const float t = 0.15f + 0.70f * ((float)i / (float)(kSlabs - 1)) +
+      const float t = 0.04f + (kEndT - 0.08f) * ((float)i / (float)(kSlabs - 1)) +
                       rng.range(-0.013f, 0.013f);
-      const float s = rng.range(0.55f, 2.0f);
+      const float s = rng.range(-1.75f, -1.30f);
       const float along = t * kSegLen;
       const float px = kAx + kDirU.x * along + kDirV.x * s;
       const float pz = kAz + kDirU.y * along + kDirV.y * s;
-      const float py = surfaceHeight(px, pz, noise);
+      /* Seat slabs on the hanging cliff (NOT on the plunged snow sheet). */
+      const float py = lerpf(0.8f, 2.6f, clampf(t, 0.f, 1.f))
+                     + 0.045f + corniceDelta(kLipS, along) - 1.65f;
       const float yaw = std::atan2(-kDirU.y, kDirU.x) + rng.range(-0.22f, 0.22f);
-      const float tilt = rng.range(0.30f, 0.75f); /* upslope lean (-s) */
+      const float tilt = rng.range(0.30f, 0.75f);
       const float w = rng.range(0.75f, 1.15f);
-      const float hgt = rng.range(2.6f, 4.0f);
+      const float hgt = rng.range(1.2f, 1.8f);
       const float th = 0.18f;
-      /* Euler (pitch=tilt about local X after yaw): the large -Z face
-         has +Y normal sin(tilt) and faces the s<0 camera, so it reads
-         as an upward/teal-lit ice facet. Lift the centre above the
-         local shoulder so the top rises past the crest silhouette. */
       const Vec3 eul{tilt, yaw, rng.range(-0.08f, 0.08f)};
       const Mat4 m = Mat4::fromTRS({0.f, 0.f, 0.f}, eul, {1.f, 1.f, 1.f});
-      Vec3 centre{px, py + hgt * 0.55f, pz};
+      Vec3 centre{px, py, pz};
+      /* Keep every corner at s <= -0.42 so the walking ledge is clear. */
       {
         const Vec3 ex = m.transformPoint({1.f, 0.f, 0.f});
         const Vec3 ey = m.transformPoint({0.f, 1.f, 0.f});
         const Vec3 ez = m.transformPoint({0.f, 0.f, 1.f});
-        float minS = 1e9f;
+        float maxS = -1e9f;
         for (int ix = -1; ix <= 1; ix += 2)
           for (int iy = -1; iy <= 1; iy += 2)
             for (int iz = -1; iz <= 1; iz += 2) {
               const Vec3 q = centre + ex * (ix * w * 0.5f) + ey * (iy * hgt * 0.5f) +
                              ez * (iz * th * 0.5f);
-              minS = std::min(minS, (q.x - kAx) * kDirV.x + (q.z - kAz) * kDirV.y);
+              maxS = std::max(maxS, (q.x - kAx) * kDirV.x + (q.z - kAz) * kDirV.y);
             }
-        if (minS < 0.02f) {
-          const float d = 0.02f - minS;
-          centre.x += kDirV.x * d;
-          centre.z += kDirV.y * d;
+        if (maxS > -0.42f) {
+          const float d = maxS + 0.42f;
+          centre.x -= kDirV.x * d;
+          centre.z -= kDirV.y * d;
         }
       }
       parts.push_back(transformed(makeBox(w, hgt, th), centre, eul, {1.f, 1.f, 1.f}));
@@ -543,20 +557,16 @@ Environment buildRidge(Rng& rng) {
             {1.f, 1.f, 1.f}, kMatIce, false);
   }
 
-  /* ---- rocks near the crest (mat 3, colliders r*1.05) ------------- */
+  /* ---- rocks near the crest (mat 3, colliders r*1.05) -------------
+     First 5 rock rng slots/positions/colliders are byte-identical to v12. */
   {
     struct RockDef { float tx, tz, r, yaw; };
-    /* Positions in (t along crest, s lateral). v5: all shrunk
-       (r <= 0.9) and pushed off the crest walking line (|s| >= 2.4)
-       and out of the camera foreground near the figures, so they read
-       as flank boulders rather than dark blobs; y comes from the
-       surface so rocks sit half-buried. */
     const RockDef defs[] = {
-        {0.35f, -3.2f, 0.75f, 0.7f},  /* NW gentle flank, clear of figures */
-        {0.85f, -2.4f, 0.9f,  2.1f},  /* far SE flank beyond the figures */
-        {0.30f,  2.0f, 0.55f, 4.0f},  /* on the ice face shoulder */
-        {0.68f, -3.4f, 0.6f,  1.2f},  /* mid gentle flank, behind figures */
-        {0.15f, -4.5f, 0.5f,  5.3f},  /* small, far NW flank */
+        {0.35f, -3.2f, 0.75f, 0.7f},
+        {0.85f, -2.4f, 0.9f,  2.1f},
+        {0.30f,  2.0f, 0.55f, 4.0f},
+        {0.68f, -3.4f, 0.6f,  1.2f},
+        {0.15f, -4.5f, 0.5f,  5.3f},
     };
     for (const RockDef& d : defs) {
       const float along = d.tx * kSegLen;
@@ -578,7 +588,7 @@ Environment buildRidge(Rng& rng) {
         {-15.f,  -4.f, 1.3f, 7.f, 1.1f},
     };
     for (const Spire& sp : defs) {
-      const float baseY = surfaceHeight(sp.x, sp.z, noise) - 3.f; /* buried */
+      const float baseY = surfaceHeight(sp.x, sp.z, noise) - 3.f;
       std::vector<Mesh> parts;
       parts.push_back(transformed(makeBox(sp.w, sp.h, sp.w * 0.8f),
                                   {0.f, sp.h * 0.5f, 0.f}, {0.f, 0.f, 0.f}, {1.f, 1.f, 1.f}));
@@ -589,111 +599,273 @@ Environment buildRidge(Rng& rng) {
     }
   }
 
-  /* ---- v12: fractured ice shelf + crest teeth + overhang chunks ----
-     ONE new mat-23 DrawItem (items 11 -> 12); zero Rng draws, so the
-     entire noise/rock/spire/collider stream and all seating heights are
-     invariant. All geometry sits at s >= 0.20 (well past the sealed
-     |s| <= 1 walking band's figure positions at s = -0.17 / -0.28), so
-     it never occludes hero or companion (depth-tested behind them).
-       (a) fractured shelf: s in [0.25, 1.30] with a tapered outer wing
-           to s = 1.95 near t <= 0.35, flat upward-facing facets
-           (Ny > 0) lifted >= 0.20 m above the undulating cornice lip and
-           >= 0.15 m above the ice strip; moonlit teal facets overhang
-           the drop into frame-right / lower-right.
-       (b) 16 faceted ice teeth along the crest lip (s 0.20..0.65,
-           h 0.35..1.10, w 0.18..0.45), leaning toward +s so their tips
-           silhouette against the dark navy void.
-       (c) 4 small overhang ice chunks with irregular angles near the
-           lip (mat 23). */
+  /* ---- v20: thick faceted teal ice cliff hanging under the ledge ----
+     ONE mat-23 DrawItem (item 11); zero Rng draws, so figure seating and
+     all 5 colliders are invariant. All geometry sits at s <= -0.38:
+       (a) 14 broad angular planar ice columns spanning the entire crest
+           (t -.02..1.02, depth 4.4..5.8 m) with alternating diagonals,
+           internal crack seams and 3-5 icicle teeth each;
+       (b) 26 long downward icicle teeth along the snow lip;
+       (c) 5 overhang chunks near the lip. */
   {
     Mesh extra;
     const Vec3 uDir{kDirU.x, 0.f, kDirU.y};
     const Vec3 vDir{kDirV.x, 0.f, kDirV.y};
-    constexpr float kShelfS0 = 0.25f;
     const auto crestAt = [&](float along) {
       return lerpf(0.8f, 2.6f, clampf(along / kSegLen, 0.f, 1.f));
     };
     const auto lipYAt = [&](float s, float along) {
       return crestAt(along) + 0.045f + corniceDelta(s, along);
     };
-    const auto shelfYAt = [&](float s, float t, float along) {
-      return shelfHeight(crestAt(along), s, shelfOuterS(t), along, lipYAt(s, along));
-    };
-    /* (a) fractured ice shelf */
+    /* (a) 14 broad faceted hanging ice columns across the visible crest */
     {
-      constexpr int kNS = 9;    /* s .25 .. shelfOuterS(t) */
-      constexpr int kNT = 57;   /* t rows along the crest */
-      Mesh shelf;
-      shelf.pos.reserve((size_t)(kNT - 1) * (kNS - 1) * 6);
-      shelf.nrm.reserve((size_t)(kNT - 1) * (kNS - 1) * 6);
-      shelf.uv.reserve((size_t)(kNT - 1) * (kNS - 1) * 6);
-      shelf.idx.reserve((size_t)(kNT - 1) * (kNS - 1) * 6);
-      const auto corner = [&](int it, int is) -> Vec3 {
-        const float t = 0.050f + 0.900f * (float)it / (float)(kNT - 1);
+      Mesh cliff;
+      constexpr int kCols = 9;
+      for (int i = 0; i < kCols; ++i) {
+        const float r0 = hash01(i, 3), r1 = hash01(i, 11), r2 = hash01(i, 19);
+        const float r3 = hash01(i, 29);
+        const float t = -0.02f + (kEndT + 0.02f) * ((float)i + 0.5f) / (float)kCols;
         const float along = t * kSegLen;
-        const float s = kShelfS0 + (shelfOuterS(t) - kShelfS0) * (float)is / (float)(kNS - 1);
-        const float px = kAx + kDirU.x * along + kDirV.x * s;
-        const float pz = kAz + kDirU.y * along + kDirV.y * s;
-        return {px, shelfYAt(s, t, along), pz};
-      };
-      for (int it = 0; it < kNT - 1; ++it) {
-        for (int is = 0; is < kNS - 1; ++is) {
-          const Vec3 a = corner(it, is), b = corner(it, is + 1);
-          const Vec3 c = corner(it + 1, is), d = corner(it + 1, is + 1);
-          appendFlatTri(shelf, a, c, b, Vec3{0.f, 0.f, 0.f}, true);
-          appendFlatTri(shelf, b, c, d, Vec3{0.f, 0.f, 0.f}, true);
-        }
+        const float s = -0.92f - 0.22f * r1;
+        const float y0 = lipYAt(kLipS, along) - 0.10f;
+        const float len = kSegLen * (1.24f / (float)kCols) * (1.00f + 0.16f * r0);
+        const float thick = 1.10f + 0.45f * r2;
+        const float depth = 3.2f + 1.0f * r3;
+        const int nTeeth = 3 + (i % 3);
+        appendIceColumn(cliff, uDir, vDir, along, s, y0,
+                        len, thick, depth, i * 11 + 7, nTeeth);
       }
-      appendMesh(extra, shelf);
+      appendMesh(extra, cliff);
     }
 
-    /* (b) jagged ice teeth along the crest lip: 16 faceted shards */
+    /* (b) long downward icicle teeth along the snow lip */
     {
       Mesh teeth;
-      constexpr int kTeeth = 16;
+      constexpr int kTeeth = 26;
       for (int i = 0; i < kTeeth; ++i) {
         const float r0 = hash01(i, 3), r1 = hash01(i, 11), r2 = hash01(i, 19);
         const float r3 = hash01(i, 29), r4 = hash01(i, 37), r5 = hash01(i, 43);
-        const float t = 0.14f + 0.76f * ((float)i + 0.5f) / (float)kTeeth +
-                        (r0 - 0.5f) * 0.014f;
+        const float t = -0.01f + (kEndT + 0.01f) * ((float)i + 0.5f) / (float)kTeeth +
+                        (r0 - 0.5f) * 0.010f;
         const float along = t * kSegLen;
-        const float s = 0.20f + 0.44f * r1;             /* 0.20 .. 0.64 */
+        const float s = kLipS - 0.06f - 0.20f * r1;
         const float px = kAx + kDirU.x * along + kDirV.x * s;
         const float pz = kAz + kDirU.y * along + kDirV.y * s;
-        const float hgt = 0.35f + 0.75f * r2;           /* 0.35 .. 1.10 m */
-        const float w = 0.18f + 0.27f * r3;             /* 0.18 .. 0.45 m */
-        const float d = 0.16f + 0.14f * r4;
-        const float lean = 0.12f + 0.18f * r5;          /* downslope (+s) */
-        const float skew = (hash01(i, 53) - 0.5f) * 0.26f;
-        /* Near shards sit on the snow lip; outer shards rise from the
-           fractured ice shelf so every tip clears the shelf silhouette. */
-        const float baseY = (s <= 0.30f) ? lipYAt(s, along) : shelfYAt(s, t, along);
-        appendShard(teeth, {px, baseY, pz}, uDir, vDir, w, d, hgt, lean, skew);
+        const float hgt = 0.70f + 1.45f * r2;
+        const float w = 0.16f + 0.22f * r3;
+        const float d = 0.18f + 0.18f * r4;
+        const float lean = -(0.10f + 0.22f * r5);
+        const float skew = (hash01(i, 53) - 0.5f) * 0.24f;
+        const float baseY = lipYAt(s, along) - 0.08f;
+        const Vec3 apex = {px + vDir.x * (hgt * lean) + uDir.x * (hgt * skew),
+                           baseY - hgt,
+                           pz + vDir.y * (hgt * lean) + uDir.y * (hgt * skew)};
+        Vec3 ring[3];
+        ring[0] = {px - uDir.x * (w * 0.5f), baseY, pz - uDir.y * (w * 0.5f)};
+        ring[1] = {px + uDir.x * (w * 0.5f), baseY, pz + uDir.y * (w * 0.5f)};
+        ring[2] = {px - vDir.x * (d * 0.6f), baseY - 0.12f,
+                   pz - vDir.y * (d * 0.6f)};
+        appendFixedTri(teeth, ring[0], ring[2], ring[1]);
+        appendFixedTri(teeth, ring[0], ring[1], apex);
+        appendFixedTri(teeth, ring[1], ring[2], apex);
+        appendFixedTri(teeth, ring[2], ring[0], apex);
+      }
+      /* Three ragged icicle fangs at the broken near end of the cliff */
+      for (int i = 0; i < 3; ++i) {
+        const float along = (kEndT + 0.028f - 0.012f * (float)i) * kSegLen;
+        const float s = -0.90f - 0.28f * (float)i;
+        const float px = kAx + kDirU.x * along + kDirV.x * s;
+        const float pz = kAz + kDirU.y * along + kDirV.y * s;
+        const float baseY = lipYAt(kLipS, along) - 0.20f - 0.15f * (float)i;
+        const float hgt = 2.8f + 0.7f * hash01(i + 300, 7);
+        const float w = 0.35f + 0.18f * hash01(i + 300, 13);
+        const Vec3 apex{px + uDir.x * (0.25f * (hash01(i + 300, 19) - 0.5f))
+                        + vDir.x * (-0.25f), baseY - hgt,
+                        pz + uDir.y * (0.25f * (hash01(i + 300, 19) - 0.5f))
+                        + vDir.y * (-0.25f)};
+        Vec3 ring[3];
+        ring[0] = {px - uDir.x * (w * 0.5f), baseY, pz - uDir.y * (w * 0.5f)};
+        ring[1] = {px + uDir.x * (w * 0.5f), baseY, pz + uDir.y * (w * 0.5f)};
+        ring[2] = {px - vDir.x * (w * 0.7f), baseY - 0.18f,
+                   pz - vDir.y * (w * 0.7f)};
+        appendFixedTri(teeth, ring[0], ring[2], ring[1]);
+        appendFixedTri(teeth, ring[0], ring[1], apex);
+        appendFixedTri(teeth, ring[1], ring[2], apex);
+        appendFixedTri(teeth, ring[2], ring[0], apex);
       }
       appendMesh(extra, teeth);
     }
 
-    /* (c) 4 small overhang chunks with irregular angles along the lip */
+    /* (c) 5 small overhang chunks with irregular angles along the lip */
     {
       Mesh chunks;
-      const float ct[4] = {0.24f, 0.43f, 0.63f, 0.80f};
-      const float cs[4] = {0.54f, 0.68f, 0.62f, 0.84f};
-      for (int i = 0; i < 4; ++i) {
+      const float ct[5] = {0.10f, 0.26f, 0.42f, 0.58f, 0.74f};
+      const float cs[5] = {-0.64f, -0.74f, -0.68f, -0.80f, -0.70f};
+      for (int i = 0; i < 5; ++i) {
         const float along = ct[i] * kSegLen;
         const float s = cs[i];
         const float px = kAx + kDirU.x * along + kDirV.x * s;
         const float pz = kAz + kDirU.y * along + kDirV.y * s;
         const float r0 = hash01(i + 100, 7), r1 = hash01(i + 100, 17);
-        const float baseY = shelfYAt(s, ct[i], along) - 0.08f;
+        const float baseY = lipYAt(kLipS, along) - 0.28f;
         appendShard(chunks, {px, baseY, pz}, uDir, vDir,
-                    0.28f + 0.20f * r0, 0.22f + 0.14f * r1,
-                    0.24f + 0.22f * r1, 0.35f + 0.30f * r0,
-                    (r0 - 0.5f) * 0.60f);
+                    0.28f + 0.22f * r0, 0.22f + 0.16f * r1,
+                    0.30f + 0.26f * r1, -(0.35f + 0.30f * r0),
+                    (r0 - 0.5f) * 0.55f);
+      }
+      /* Jagged broken near end of the ice promontory (hides the flat cut) */
+      for (int i = 0; i < 3; ++i) {
+        const float t = kEndT - 0.025f + 0.020f * (float)i;
+        const float along = t * kSegLen;
+        const float s = -0.95f - 0.28f * hash01(i + 200, 5);
+        const float px = kAx + kDirU.x * along + kDirV.x * s;
+        const float pz = kAz + kDirU.y * along + kDirV.y * s;
+        const float r0 = hash01(i + 200, 7), r1 = hash01(i + 200, 17);
+        const float baseY = lipYAt(kLipS, along) - (1.0f + 0.8f * r0);
+        appendShard(chunks, {px, baseY, pz}, uDir, vDir,
+                    0.36f + 0.24f * r0, 0.28f + 0.20f * r1,
+                    0.90f + 0.80f * r1, -(0.30f + 0.35f * r0),
+                    (r1 - 0.5f) * 0.50f);
       }
       appendMesh(extra, chunks);
     }
     addItem(env, std::move(extra), {0.f, 0.f, 0.f}, {0.f, 0.f, 0.f},
             {1.f, 1.f, 1.f}, kMatIce, false);
+  }
+
+  /* ---- dark navy abyss floor (mat 2, fogged) ----------------------
+     Broad broken dark-stone floor ~16 m below the ledge; fills the lower
+     band with fogged navy rather than near-black empty sky or bright snow. */
+  {
+    Mesh abyss;
+    constexpr int kNX = 25, kNZ = 25;
+    abyss.pos.reserve((size_t)kNX * kNZ);
+    abyss.nrm.reserve((size_t)kNX * kNZ);
+    abyss.uv.reserve((size_t)kNX * kNZ);
+    for (int j = 0; j < kNZ; ++j) {
+      const float z = -48.f + 96.f * (float)j / (float)(kNZ - 1);
+      for (int i = 0; i < kNX; ++i) {
+        const float x = -48.f + 96.f * (float)i / (float)(kNZ - 1);
+        const float y = -16.f + 1.4f * (hash01(i, j + 71) - 0.5f);
+        abyss.pos.push_back({x, y, z});
+        abyss.nrm.push_back({0.f, 1.f, 0.f});
+        abyss.uv.push_back({x / 6.f, z / 6.f});
+      }
+    }
+    abyss.idx.reserve((size_t)(kNX - 1) * (kNZ - 1) * 6);
+    for (int j = 0; j < kNZ - 1; ++j)
+      for (int i = 0; i < kNX - 1; ++i) {
+        const uint32_t a = (uint32_t)(j * kNX + i);
+        const uint32_t b = a + 1u;
+        const uint32_t c = a + (uint32_t)kNX;
+        const uint32_t d = c + 1u;
+        abyss.idx.push_back(a); abyss.idx.push_back(c); abyss.idx.push_back(b);
+        abyss.idx.push_back(b); abyss.idx.push_back(c); abyss.idx.push_back(d);
+      }
+    addItem(env, std::move(abyss), {0.f, 0.f, 0.f}, {0.f, 0.f, 0.f},
+            {1.f, 1.f, 1.f}, kMatStoneDark, false);
+  }
+
+  /* ---- rocky wall + crags on the rising upper-right slope (mat 3) ---
+     Drawn AFTER every original stream so noise/figures/colliders are
+     byte-identical; one dedicated mat-3 DrawItem (item 13) with identity
+     TRS and no colliders. Offset stays <= 0.32 m so snow caps at +0.58 m
+     sit cleanly above with no poke-through. */
+  {
+    Mesh rockSlope;
+    {
+      Mesh wall;
+      constexpr int kNT = 33, kNS = 9;
+      const auto corner = [&](int it, int is) -> Vec3 {
+        /* Rock wall continues past the promontory end to cover the cut
+           edge of the rising snow slope at frame-right. */
+        const float t = -0.03f + 0.93f * (float)it / (float)(kNT - 1);
+        const float along = t * kSegLen;
+        const float s = 0.12f + (5.0f - 0.12f) * (float)is / (float)(kNS - 1);
+        const float px = kAx + kDirU.x * along + kDirV.x * s;
+        const float pz = kAz + kDirU.y * along + kDirV.y * s;
+        const float h = surfaceHeight(px, pz, noise)
+                      + 0.10f + 0.22f * hash01(it, is + 31);
+        return {px, h, pz};
+      };
+      for (int it = 0; it < kNT - 1; ++it)
+        for (int is = 0; is < kNS - 1; ++is) {
+          const Vec3 p0 = corner(it, is), p1 = corner(it, is + 1);
+          const Vec3 p2 = corner(it + 1, is), p3 = corner(it + 1, is + 1);
+          appendFixedTri(wall, p0, p2, p1);
+          appendFixedTri(wall, p1, p2, p3);
+        }
+      appendMesh(rockSlope, wall);
+    }
+    /* Broken rocky crags on the rising slope (no colliders) */
+    struct Crag { float tx, tz, r, yaw; };
+    const Crag crags[] = {
+        {0.14f, 1.9f, 0.85f, 3.1f},
+        {0.34f, 2.6f, 1.10f, 1.4f},
+        {0.54f, 1.8f, 0.95f, 4.7f},
+        {0.74f, 2.3f, 1.20f, 2.6f},
+        {0.90f, 1.6f, 0.80f, 1.9f},
+        {0.28f, 1.5f, 0.70f, 5.1f},
+        {0.48f, 3.3f, 1.35f, 0.9f},
+        {0.22f, 3.8f, 1.10f, 2.2f},
+        {0.66f, 3.1f, 1.20f, 0.5f},
+        {0.84f, 2.0f, 0.90f, 4.1f},
+    };
+    for (const Crag& c : crags) {
+      const float along = c.tx * kSegLen;
+      const float px = kAx + kDirU.x * along + kDirV.x * c.tz;
+      const float pz = kAz + kDirU.y * along + kDirV.y * c.tz;
+      const float py = surfaceHeight(px, pz, noise);
+      const float yaw = c.yaw + rng.range(0.f, kPi);
+      Mesh crag = transformed(makeRock(c.r, rng),
+                              {px, py + c.r * 0.10f, pz}, {0.f, yaw, 0.f},
+                              {1.f, 1.f, 1.f});
+      appendMesh(rockSlope, crag);
+    }
+    addItem(env, std::move(rockSlope), {0.f, 0.f, 0.f}, {0.f, 0.f, 0.f},
+            {1.f, 1.f, 1.f}, kMatRock, false);
+  }
+
+  /* ---- snow bands on the rocky upper-right slope (mat 4) -----------
+     Clean continuous snow drifts sitting >= 0.15 m above the dark rock
+     wall; gives p5's snow-dusted dark rocky slope. */
+  {
+    Mesh caps;
+    struct Cap { float t0, t1, s0, s1; };
+    const Cap bands[] = {
+        {-0.02f, kEndT, 0.12f, 0.42f},
+        { 0.02f, kEndT - 0.02f, 1.85f, 2.30f},
+        { 0.08f, kEndT - 0.04f, 3.45f, 3.85f},
+    };
+    for (const Cap& b : bands) {
+      constexpr int kNA = 29, kNS = 4;
+      const uint32_t base = (uint32_t)caps.pos.size();
+      for (int ia = 0; ia < kNA; ++ia) {
+        const float t = b.t0 + (b.t1 - b.t0) * (float)ia / (float)(kNA - 1);
+        const float along = t * kSegLen;
+        for (int is = 0; is < kNS; ++is) {
+          const float ss = b.s0 + (b.s1 - b.s0) * (float)is / (float)(kNS - 1);
+          const float px = kAx + kDirU.x * along + kDirV.x * ss;
+          const float pz = kAz + kDirU.y * along + kDirV.y * ss;
+          const float h = surfaceHeight(px, pz, noise) + 0.58f
+                        + 0.10f * std::sin(along * 1.7f + ss * 2.3f);
+          caps.pos.push_back({px, h, pz});
+          caps.nrm.push_back({0.f, 1.f, 0.f});
+          caps.uv.push_back({px / 3.f, pz / 3.f});
+        }
+      }
+      for (int ia = 0; ia < kNA - 1; ++ia)
+        for (int is = 0; is < kNS - 1; ++is) {
+          const uint32_t a = base + (uint32_t)(ia * kNS + is);
+          const uint32_t bb = a + 1u;
+          const uint32_t c = a + (uint32_t)kNS;
+          const uint32_t d = c + 1u;
+          caps.idx.push_back(a); caps.idx.push_back(c); caps.idx.push_back(bb);
+          caps.idx.push_back(bb); caps.idx.push_back(c); caps.idx.push_back(d);
+        }
+    }
+    addItem(env, std::move(caps), {0.f, 0.f, 0.f}, {0.f, 0.f, 0.f},
+            {1.f, 1.f, 1.f}, kMatSnow, false);
   }
   return env;
 }

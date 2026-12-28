@@ -126,9 +126,13 @@ bool World::init(int w, int h, uint64_t seed_, std::string* err, bool ridge) {
   materials[6]=materials[5]; materials[6].albedoTint={0.20f,0.17f,0.14f};
   /* 7 iron */
   materials[7].albedoTint=L(0.24f,0.27f,0.31f); materials[7].roughness=.5f; materials[7].metallic=.8f;
-  /* 8 banner */
+  /* 8 banner — v20 cream fire-lit cloth. albedoTint is a RAW LINEAR multiplier
+     on tex.banner (#5c4f3c ~ (0.104,0.075,0.040) linear); the blue-leaning
+     linear tint compensates fire's {1,.48,.15} orange so cloth reads warm cream
+     (p2 RGB ~152/119/88, L~124, R/B~1.73) in firelight while moon-shadowed
+     folds stay dark rather than glowing. Courtyard-only: ridge never uses mat 8. */
   materials[8].map=bMap; materials[8].hasMap=true; materials[8].doubleSide=true;
-  materials[8].albedoTint={0.26f,0.30f,0.38f}; materials[8].roughness=.95f;
+  materials[8].albedoTint={3.00f,3.35f,3.95f}; materials[8].roughness=.95f;
   /* Snow-mask opt-in: only snow-dusted ground (0) and snow (4) sample the
      world print/scrape mask; shade materials stay untouched. */
   materials[0].useSnowMask=true;
@@ -833,12 +837,16 @@ void World::stepAndDraw(float dt){
   if(!ridgeMode){
     lights.points[1].intensity = std::max(.6f, 1.2f + flick*0.3f - g*0.3f + warm*0.4f);
   }
-  /* v19 misty blue-grey depth through the courtyard arches (p1/p11): lift
-     fogColor ~1.9x and density .045 -> .058 for the courtyard only; the ridge
-     keeps its v13 dark abyss (.045 + g*.032, fogColor {0.0075,.0105,.016}). */
-  lights.fogDensity = (ridgeMode ? .045f : .058f) + g*.032f;
+  /* v20 luminous blue-grey arch mist without milky ground (p1/p11): raise
+     courtyard fogColor 1.5x from {0.014,.0205,.030} to {0.021,.03075,.045}
+     (also the clear color, so sky through arches matches far-fogged ruins)
+     while cutting courtyard fogDensity .058 -> .025 so near/mid ground and
+     stone stay dark (p10 ~16, %<12 ~4) instead of taking a flat fog wash.
+     The ridge keeps its v13 dark abyss (.045 + g*.032, fogColor
+     {0.0075,.0105,.016}). */
+  lights.fogDensity = (ridgeMode ? .045f : .025f) + g*.032f;
   lights.fogColor = ridgeMode ? Vec3{0.0075f, 0.0105f, 0.016f}
-                              : Vec3{0.014f, 0.0205f, 0.030f};
+                              : Vec3{0.021f, 0.03075f, 0.045f};
   lights.exposure = 1.38f - std::min(.14f, g*.07f);
 
   /* headlamp spots (hero slot 0, companion slot 1) — set BEFORE
@@ -970,6 +978,9 @@ void World::stepAndDraw(float dt){
   }
 
   renderer.setViewport(W,H);
+  /* v20: lift the far sky/void through the arch above the near fog without
+     touching the ridge dark abyss (all-zero disables the override). */
+  renderer.setSkyClearColor(ridgeMode ? Vec3{0,0,0} : Vec3{0.024f,0.035f,0.052f});
   renderer.clear({lights.fogColor.x, lights.fogColor.y, lights.fogColor.z}, lights.exposure);
   Mat4 view, proj;
   /* bias target toward the fire so hero+fire both sit in frame (Ref 1) */
