@@ -1,0 +1,34 @@
+#pragma once
+#include "core/math.hpp"
+#include "core/rng.hpp"
+#include <vector>
+#include <cstdint>
+
+namespace aa {
+
+struct Mesh {
+  std::vector<Vec3> pos;
+  std::vector<Vec3> nrm;
+  std::vector<Vec2> uv;
+  std::vector<uint32_t> idx;
+  bool empty() const { return pos.empty() || idx.empty(); }
+};
+
+/* All primitives centered at origin, +Y up, CCW front faces, UVs 0..1. */
+Mesh makeBox(float w, float h, float d);
+Mesh makeCylinder(float rTop, float rBottom, float h, int seg, bool openEnded=false);
+Mesh makeSphere(float r, int wSeg, int hSeg);
+Mesh makeCone(float r, float h, int seg, bool openEnded=false);
+Mesh makeTorus(float R, float r, int radSeg, int tubSeg);
+Mesh makePlane(float w, float d);            /* XZ plane facing +Y, centered */
+Mesh makeDisc(float r, int seg);             /* XZ disc facing +Y */
+Mesh makeQuad();                             /* XY unit quad facing +Z, -0.5..0.5 */
+/* Icosahedron with coherent per-direction displacement (duplicated verts
+   MUST move together by direction hash or the mesh tears into shards). */
+Mesh makeRock(float r, Rng& rng, float flattenY=0.68f);
+
+void appendMesh(Mesh& dst, const Mesh& src); /* concat, indices offset */
+Mesh transformed(const Mesh& src, const Vec3& pos, const Vec3& eulerRad, const Vec3& scale);
+Mesh merged(const std::vector<Mesh>& parts);
+
+} // namespace aa

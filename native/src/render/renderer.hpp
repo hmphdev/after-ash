@@ -1,0 +1,156 @@
+#pragma once
+#include "core/math.hpp"
+#include "core/image.hpp"
+#include "render/geometry.hpp"
+#include <vector>
+#include <unordered_map>
+#include <string>
+#include <cstdint>
+
+namespace aa {
+
+struct Material {
+  Vec3 albedoTint{1,1,1};
+  float roughness = 1.f;
+  float metallic = 0.f;
+  float normalScale = 1.f;
+  bool hasMap = false, hasNormal = false, hasRough = false;
+  unsigned map = 0, normal = 0, rough = 0; /* GL texture ids (owned by TextureStore) */
+  bool doubleSide = false;
+  float opacity = 1.f;       /* <1 → transparent pass */
+  bool additive = false;     /* transparent additive (flames/glows) */
+  float snowSparkle = 0.f;   /* view-dependent snow glints: 0=off, ~1=full */
+  bool useSnowMask = false;  /* sample world snow mask (prints/scrapes) into albedo */
+  float iceSheen = 0.f;      /* teal grazing sheen on unlit ice wall/strip/slabs: 0=off, >0.5=on */
+};
+
+/* Light rig — values are the locked lookdev constants, mirrored from the
+   Three.js scene (docs/LOOKDEV.md). One directional (moon), hemispheric
+   sky/ground ambient, up to 4 point lights (fire = slot 0, animated),
+   up to 2 spotlights (headlamp cones, unshadowed in v1). */
+struct Lights {
+  Vec3 moonDir{0.42f, 0.72f, 0.28f};      /* normalized, pointing FROM scene TO moon */
+  Vec3 moonColor{0.32f, 0.42f, 0.58f};    /* linear */
+  float moonIntensity = 1.35f;
+  Vec3 skyAmbient{0.050f, 0.075f, 0.115f}; /* linear */
+  Vec3 groundAmbient{0.010f, 0.012f, 0.018f};
+  float ambientIntensity = 1.0f;
+  struct Point { Vec3 pos{0,0,0}; Vec3 color{1,0.6,0.24}; float intensity=0; float range=13; };
+  Point points[4]{};
+  int pointCount = 0;
+  /* Headlamp-like spotlights: warm-white cone pool on snow (Refs 2-3).
+     dir is normalized in beginFrame (zero-length falls back to (0,-0.3,-1)
+     normalized in the shader path — see beginFrame). cosInner/cosOuter are
+     cosine of the inner/outer cone half-angles (inner > outer). */
+  struct Spot { Vec3 pos{0,0,0}; Vec3 dir{0,-0.3f,-1}; Vec3 color{1,0.95f,0.85f};
+                float intensity=0; float range=18.f; float cosInner=0.88f; float cosOuter=0.72f; };
+  Spot spots[2]{};
+  int spotCount = 0;
+  float exposure = 1.25f;
+  Vec3 fogColor{0.010f, 0.019f, 0.034f}; /* linear; ACES+exposure lands ~sRGB (16,24,36) */
+  float fogDensity = 0.042f;
+};
+
+/* Uploads Image -> GL texture (sRGB or linear), caches by pointer identity
+   is NOT allowed (images are values) — caller keeps ids in Material. */
+unsigned uploadTexture(const Image& img, bool srgb);
+
+/* Replace a texture id with a fresh upload of img: deletes the old id
+   (if nonzero) and assigns the new one. Returns true on success.
+   Release with releaseTexture(). Avoids leaking one texture per
+   re-upload (e.g. the throttled world snow-mask uploads). */
+bool replaceTexture(unsigned& texId, const Image& img, bool srgb);
+void releaseTexture(unsigned& texId);
+
+struct GpuMesh {
+  unsigned vao = 0, vbo = 0, nbo = 0, uvo = 0, ibo = 0;
+  uint32_t indexCount = 0;
+  /* Local-space bounding sphere (bbox center / max corner distance),
+     computed in uploadMesh; used by Renderer::frustumVisible. */
+  Vec3 boundCenter{0,0,0};
+  float boundRadius = 0.f;
+  bool valid() const { return vao!=0; }
+  void release();
+};
+GpuMesh uploadMesh(const Mesh& m);
+void drawMesh(const GpuMesh& gm);
+
+/* Single PBR forward pipeline. One program, one uniform block for lights.
+   Sprites (flames/glows/fog) use billboard quads via drawInstancedBillboards
+   or plain drawSprite with explicit model matrix — camera-facing handled
+   in vertex shader with uCamRight/uCamUp for Points-friendly use. */
+struct Renderer {
+  unsigned progSolid = 0;   /* textured lit */
+  unsigned progFlat = 0;    /* unlit color (silhouettes, rope, streaks) */
+  unsigned progSprite = 0;  /* additive billboarded quads */
+  unsigned progDepth = 0;   /* pos-only depth pass for shadow casters */
+  unsigned progPost = 0;    /* fullscreen bloom+vignette+grain (display-space) */
+  /* Shadow map state: depth texture + FBO, size actually allocated. */
+  unsigned shadowTex = 0;
+  unsigned shadowFBO = 0;
+  int shadowSize = 0;       /* 0 = unavailable (fallback / FBO incomplete) */
+  bool shadowReady = false;
+  /* Post pass state: viewport px tracked via setViewport, lazily-sized
+     RGBA8 copy target + empty VAO for the gl_VertexID triangle. */
+  int vpW = 0, vpH = 0;
+  unsigned postTex = 0;
+  unsigned postVao = 0;
+  int postTexW = 0, postTexH = 0;
+  Mat4 shadowVP = Mat4::identity();
+  /* Frustum planes from the last beginFrame (inside = dot(n,p)+d >= 0).
+     frustumValid=false until beginFrame runs, so frustumVisible()==true. */
+  float frustumPlanes[24] = {}; /* 6 planes * (nx,ny,nz,d) */
+  bool frustumValid = false;
+  Mat4 frameViewProj = Mat4::identity(); /* last beginFrame VP (planes derived from it) */
+  int savedViewport[4] = {0,0,0,0};      /* main viewport suspended during shadow pass */
+  int savedFramebuffer = 0;              /* caller's FBO suspended during shadow pass (restored in endShadowPass) */
+  bool shadowActive = false;
+  /* World snow mask texture (owned by World, NOT deleted here): bound to
+     unit 4 in drawSolid for materials with useSnowMask. Invalid when
+     maskTex==0 or maskCoverage<=0 -> shader gate off, black fallback bound. */
+  unsigned maskTex = 0;
+  float maskOriginX = 0.f, maskOriginZ = 0.f;
+  float maskCoverage = 14.f;
+  bool maskValid = false;
+  bool init(std::string* err=nullptr);
+  void shutdown();
+  void setViewport(int w, int h);
+  /* Publish the world snow-mask texture + world-space frame (origin =
+     coverage centre in world XZ, coverage = square size in metres).
+     Called by World each frame before drawing; no GL calls here. */
+  void setSnowMask(unsigned tex, float originX, float originZ, float coverage);
+  void clear(const Vec3& color, float exposure = 1.25f) const;
+  void beginFrame(const Mat4& viewProj, const Lights& lights);
+  /* --- PCF shadow pass (moon directional light) --- */
+  bool beginShadowPass(const Mat4& shadowVP_);
+  void endShadowPass();
+  void drawDepth(const GpuMesh& gm, const Mat4& model);
+  void drawSolid(const GpuMesh& gm, const Mat4& model, const Material& mat);
+  void drawFlat(const GpuMesh& gm, const Mat4& model, const Vec3& color);
+  /* Sphere-vs-frustum test using gm bounds + model. True if no planes yet
+     or the transformed bound sphere intersects (or is inside) the frustum. */
+  bool frustumVisible(const GpuMesh& gm, const Mat4& model) const;
+  /* Final post pass: copy the current framebuffer into an internal
+     RGBA8 texture, then draw a fullscreen bloom+vignette+film-grain
+     triangle back into the currently bound FBO (same binding, restored).
+     Works on display values — the scene is already ACES-tonemapped and
+     sRGB-encoded by the solid/flat/sprite shaders, so no tonemap here.
+     No-op if the post program/texture is unavailable or vpW/vpH unset.
+     Caller must setViewport() first (world already does).
+     bloom is display-referred (post-tonemap) cheap bloom: soft 9-tap
+     bright-pass blur added with weight bloom (0 = off). */
+  void drawPost(float time, float vignette = 0.30f, float grain = 0.045f, float bloom = 0.40f);
+  /* Billboarded sprite: center + sizeXZ world units, yaw-locked to camera. */
+  void drawSprite(const GpuMesh& quad, const Vec3& center, float sizeX, float sizeY,
+                  const Vec3& tint, float opacity, unsigned tex);
+  /* Rolled billboard sprite: like drawSprite, but the local quad offset is
+     rotated by rollRad in the camera-right/camera-up plane before the
+     camera basis is applied. Positive roll rotates +X toward +Y
+     (counterclockwise in the camera-right/camera-up plane); for an
+     elongated quad with sizeX >> sizeY, the long axis follows this
+     rotation. drawSprite delegates here with rollRad=0. */
+  void drawSpriteRoll(const GpuMesh& quad, const Vec3& center, float sizeX, float sizeY,
+                      const Vec3& tint, float opacity, unsigned tex, float rollRad);
+};
+
+} // namespace aa

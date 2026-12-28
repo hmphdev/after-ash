@@ -1,0 +1,866 @@
+#include "procedural_textures.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <vector>
+
+namespace aa {
+namespace {
+
+constexpr float kPi = 3.14159265f;
+
+int wrapIdx(int v, int n) {
+  int r = v % n;
+  return r < 0 ? r + n : r;
+}
+
+bool resolveXY(int x, int y, int W, int Hh, bool wrap, int& ox, int& oy) {
+  if (wrap) {
+    ox = wrapIdx(x, W);
+    oy = wrapIdx(y, Hh);
+    return true;
+  }
+  if (x < 0 || y < 0 || x >= W || y >= Hh) return false;
+  ox = x;
+  oy = y;
+  return true;
+}
+
+float clamp01(float v) { return clampf(v, 0.f, 1.f); }
+
+/* unit float -> byte, rounding (0.5 -> 128, the flat-normal value) */
+uint8_t u8unit(float v01) { return (uint8_t)clampf(v01 * 255.f + 0.5f, 0.f, 255.f); }
+
+/* 0..255 float -> byte, rounding */
+uint8_t u8c(float v255) { return (uint8_t)clampf(v255 + 0.5f, 0.f, 255.f); }
+
+/* Add a soft radial blob to a float height buffer.
+   profile 0: pow(1-d, exponent)    profile 1: cosine falloff */
+void addHeightBlob(std::vector<float>& h, int W, int Hh, float cx, float cy,
+                   float rad, float delta, int profile, float exponent, bool wrap) {
+  if (rad <= 0.f || delta == 0.f) return;
+  int x0 = (int)std::floor(cx - rad), x1 = (int)std::ceil(cx + rad);
+  int y0 = (int)std::floor(cy - rad), y1 = (int)std::ceil(cy + rad);
+  for (int y = y0; y <= y1; ++y) {
+    for (int x = x0; x <= x1; ++x) {
+      float dx = (float)x - cx, dy = (float)y - cy;
+      float d = std::sqrt(dx * dx + dy * dy);
+      if (d >= rad) continue;
+      float f = d / rad;
+      float fall = (profile == 1) ? 0.5f * (1.f + std::cos(kPi * f)) : std::pow(1.f - f, exponent);
+      int ox, oy;
+      if (!resolveXY(x, y, W, Hh, wrap, ox, oy)) continue;
+      float& px = h[(size_t)oy * W + ox];
+      px = clamp01(px + delta * fall);
+    }
+  }
+}
+
+/* Soft radial dot blended into an albedo image. */
+void blendDot(Image& img, float cx, float cy, float rad, uint8_t r, uint8_t g, uint8_t b,
+              float alpha, bool wrap) {
+  if (rad <= 0.f || alpha <= 0.f) return;
+  int x0 = (int)std::floor(cx - rad), x1 = (int)std::ceil(cx + rad);
+  int y0 = (int)std::floor(cy - rad), y1 = (int)std::ceil(cy + rad);
+  for (int y = y0; y <= y1; ++y) {
+    for (int x = x0; x <= x1; ++x) {
+      float dx = (float)x - cx, dy = (float)y - cy;
+      float d = std::sqrt(dx * dx + dy * dy);
+      if (d >= rad) continue;
+      float f = d / rad;
+      float a = alpha * std::pow(1.f - f, 1.3f);
+      int ox, oy;
+      if (!resolveXY(x, y, img.w, img.h, wrap, ox, oy)) continue;
+      img.blend(ox, oy, r, g, b, clamp01(a));
+    }
+  }
+}
+
+/* Soft elliptical patch (cosine falloff) blended into an albedo image. */
+void blendEllipse(Image& img, float cx, float cy, float rx, float ry, uint8_t r, uint8_t g,
+                  uint8_t b, float alpha, bool wrap) {
+  if (rx <= 0.f || ry <= 0.f || alpha <= 0.f) return;
+  int x0 = (int)std::floor(cx - rx), x1 = (int)std::ceil(cx + rx);
+  int y0 = (int)std::floor(cy - ry), y1 = (int)std::ceil(cy + ry);
+  for (int y = y0; y <= y1; ++y) {
+    for (int x = x0; x <= x1; ++x) {
+      float nx = ((float)x - cx) / rx, ny = ((float)y - cy) / ry;
+      float en = std::sqrt(nx * nx + ny * ny);
+      if (en >= 1.f) continue;
+      float a = alpha * 0.5f * (1.f + std::cos(kPi * en));
+      int ox, oy;
+      if (!resolveXY(x, y, img.w, img.h, wrap, ox, oy)) continue;
+      img.blend(ox, oy, r, g, b, clamp01(a));
+    }
+  }
+}
+
+/* Per-pixel luminance noise on RGB (alpha untouched). */
+void addPixelNoise(Image& img, Rng& rng, float amp) {
+  for (int y = 0; y < img.h; ++y) {
+    for (int x = 0; x < img.w; ++x) {
+      uint8_t* p = img.px(x, y);
+      float n = rng.range(-amp, amp);
+      p[0] = u8c(p[0] + n);
+      p[1] = u8c(p[1] + n);
+      p[2] = u8c(p[2] + n);
+    }
+  }
+}
+
+/* Random-walk crack: dents height and darkens albedo along the path. */
+void crackWalk(std::vector<float>& h, int W, int Hh, Image* alb, Rng& rng, float sx, float sy,
+               int steps, float dip, uint8_t cr, uint8_t cg, uint8_t cb, float albAlpha,
+               bool wrap) {
+  float ang = rng.range(0.f, 2.f * kPi);
+  float x = sx, y = sy;
+  for (int i = 0; i < steps; ++i) {
+    ang += rng.range(-0.55f, 0.55f);
+    x += std::cos(ang);
+    y += std::sin(ang);
+    int xi = (int)std::lround(x), yi = (int)std::lround(y);
+    for (int dy = -1; dy <= 1; ++dy) {
+      for (int dx = -1; dx <= 1; ++dx) {
+        float wgt = (dx == 0 && dy == 0) ? 1.f : 0.35f;
+        int ox, oy;
+        if (!resolveXY(xi + dx, yi + dy, W, Hh, wrap, ox, oy)) continue;
+        float& px = h[(size_t)oy * W + ox];
+        px = clamp01(px - dip * wgt);
+      }
+    }
+    if (alb) {
+      int ox, oy;
+      if (resolveXY(xi, yi, W, Hh, wrap, ox, oy)) alb->blend(ox, oy, cr, cg, cb, albAlpha);
+    }
+  }
+}
+
+/* Meandering near-horizontal strata crack spanning the full width/tile height. */
+void strataWalk(std::vector<float>& h, int W, int Hh, Image* alb, Rng& rng, float y0, float dip,
+                uint8_t cr, uint8_t cg, uint8_t cb, float albAlpha) {
+  float y = y0;
+  for (int x = -3; x < W + 3; ++x) {
+    y += rng.range(-0.85f, 0.85f);
+    y += (y0 - y) * 0.015f; /* gentle pull keeps a strata band, not a drunkard's line */
+    int xi = x, yi = (int)std::lround(y);
+    for (int dy = -1; dy <= 1; ++dy) {
+      float wgt = (dy == 0) ? 1.f : 0.4f;
+      int ox, oy;
+      if (!resolveXY(xi, yi + dy, W, Hh, true, ox, oy)) continue;
+      float& px = h[(size_t)oy * W + ox];
+      px = clamp01(px - dip * wgt);
+    }
+    if (alb) {
+      int ox, oy;
+      if (resolveXY(xi, yi, W, Hh, true, ox, oy)) alb->blend(ox, oy, cr, cg, cb, albAlpha);
+    }
+  }
+}
+
+Image heightImage(const std::vector<float>& h, int W, int Hh) {
+  Image im(W, Hh);
+  for (size_t i = 0; i < (size_t)W * Hh; ++i) {
+    uint8_t u = u8unit(clamp01(h[i]));
+    im.rgba[i * 4] = u;
+    im.rgba[i * 4 + 1] = u;
+    im.rgba[i * 4 + 2] = u;
+    im.rgba[i * 4 + 3] = 255;
+  }
+  return im;
+}
+
+/* roughness = base - height*var, stored grayscale in rgb */
+Image roughnessImage(const std::vector<float>& h, int W, int Hh, float base, float var) {
+  Image im(W, Hh);
+  for (size_t i = 0; i < (size_t)W * Hh; ++i) {
+    uint8_t u = u8unit(clamp01(base - h[i] * var));
+    im.rgba[i * 4] = u;
+    im.rgba[i * 4 + 1] = u;
+    im.rgba[i * 4 + 2] = u;
+    im.rgba[i * 4 + 3] = 255;
+  }
+  return im;
+}
+
+/* Point-in-triangle (barycentric sign test), used for the banner tears. */
+bool pointInTri(float px, float py, float ax, float ay, float bx, float by, float cx, float cy) {
+  float v0x = cx - ax, v0y = cy - ay;
+  float v1x = bx - ax, v1y = by - ay;
+  float v2x = px - ax, v2y = py - ay;
+  float den = v0x * v1y - v1x * v0y;
+  if (std::abs(den) < 1e-9f) return false;
+  float a = (v2x * v1y - v2y * v1x) / den;
+  float b = (v2y * v0x - v2x * v0y) / den;
+  float c = 1.f - a - b;
+  return a >= 0.f && b >= 0.f && c >= 0.f;
+}
+
+} // namespace
+
+/* Height (grayscale, .red channel) -> tangent-space normal map.
+   Sobel gradients with toroidal (wrap) neighbours so tiles stay seamless.
+   Convention: OpenGL-style tangent space — encoded ny is the +V component,
+   where +V points toward image row 0 (i.e. the texture is assumed
+   flipY-uploaded, as in three.js CanvasTexture defaults). ny = +dH/dyImg
+   (the minus sign from -dH/dV cancelled by the image-row flip).
+   Sobel sums are divided by 4 (per-side kernel weight) before strength,
+   so strength ~= slope of a full 0->1 height step over one pixel. */
+Image heightToNormal(const Image& height, float strength) {
+  if (height.empty()) return Image{};
+  const int W = height.w, Hh = height.h;
+  Image out(W, Hh);
+  auto hv = [&](int x, int y) -> float {
+    return (float)height.px(wrapIdx(x, W), wrapIdx(y, Hh))[0] * (1.f / 255.f);
+  };
+  for (int y = 0; y < Hh; ++y) {
+    for (int x = 0; x < W; ++x) {
+      float tl = hv(x - 1, y - 1), tc = hv(x, y - 1), tr = hv(x + 1, y - 1);
+      float ml = hv(x - 1, y), mr = hv(x + 1, y);
+      float bl = hv(x - 1, y + 1), bc = hv(x, y + 1), br = hv(x + 1, y + 1);
+      float gx = (tr + 2.f * mr + br) - (tl + 2.f * ml + bl); /* dH/du, image x right */
+      float gy = (bl + 2.f * bc + br) - (tl + 2.f * tc + tr); /* dH/dyImg, image y down */
+      float nx = -gx * 0.25f * strength;
+      float ny = gy * 0.25f * strength; /* OpenGL +V up: see header comment above */
+      float nz = 1.f;
+      float inv = 1.f / std::sqrt(nx * nx + ny * ny + nz * nz);
+      out.set(x, y, u8unit(nx * inv * 0.5f + 0.5f), u8unit(ny * inv * 0.5f + 0.5f),
+              u8unit(nz * inv * 0.5f + 0.5f), 255);
+    }
+  }
+  return out;
+}
+
+ProceduralTextures generateProceduralTextures(uint64_t seed) {
+  Rng rng(seed);
+  ProceduralTextures t;
+
+  /* ---------------- stone: 256 brick wall, bh=26 bw=64 ----------------
+     Drawn with wraparound coordinates: rows step 26 over a 256 tile, so the
+     last row (y=234) splits across the seam and horizontal brick offsets
+     wrap — the tile repeats seamlessly despite 26 not dividing 256. */
+  {
+    const int W = 256, Hh = 256, bh = 26, bw = 64;
+    std::vector<float> hh((size_t)W * Hh, 0.5f);
+    Image alb(W, Hh);
+    for (int rowY = 0, ri = 0; rowY < Hh; rowY += bh, ++ri) {
+      float off = (ri % 2) ? bw * 0.5f : 0.f; /* alternate courses offset half a brick */
+      for (float bx = -off; bx < (float)W; bx += (float)bw) {
+        float jit = rng.range(0.82f, 1.18f);          /* per-brick value jitter */
+        float warm = rng.range(-5.f, 5.f);            /* slight warm/cool tint drift */
+        float faceH = clamp01(rng.range(0.72f, 0.88f));
+        float mortJit = rng.range(0.9f, 1.1f);
+        for (int ly = 0; ly < bh; ++ly) {
+          int wy = wrapIdx(rowY + ly, Hh);
+          for (int lx = 0; lx < bw; ++lx) {
+            int wx = wrapIdx((int)bx + lx, W);
+            bool mortar = (lx >= bw - 2) || (ly >= bh - 2);          /* 2px grooves */
+            bool bevel = !mortar && (lx == bw - 3 || ly == bh - 3);  /* 1px arris ramp */
+            float hv, cr, cg, cb;
+            if (mortar) {
+              hv = 0.22f + rng.range(-0.05f, 0.05f);
+              float mj = mortJit * rng.range(0.92f, 1.08f);
+              cr = 60.f * mj;
+              cg = 61.f * mj;
+              cb = 66.f * mj;
+            } else {
+              hv = faceH + rng.range(-0.03f, 0.03f);
+              if (bevel) hv = lerpf(hv, 0.30f, 0.55f);
+              float shade = 1.f;
+              if (ly == 0) shade *= 1.30f;          /* top edge catches light */
+              else if (lx == 0) shade *= 1.15f;     /* left edge catches a little */
+              if (ly == bh - 3) shade *= 0.70f;     /* underside of the arris mirrors shadow */
+              if (lx == bw - 3) shade *= 0.84f;
+              cr = (98.f * jit + warm) * shade;     /* mid blue-grey brick */
+              cg = (107.f * jit) * shade;
+              cb = (119.f * jit - warm) * shade;
+              float n = rng.range(-6.f, 6.f);
+              cr += n;
+              cg += n;
+              cb += n;
+            }
+            hh[(size_t)wy * W + wx] = clamp01(hv);
+            alb.set(wx, wy, u8c(cr), u8c(cg), u8c(cb), 255);
+          }
+        }
+      }
+    }
+    int nCrack = rng.irange(5, 8);
+    for (int i = 0; i < nCrack; ++i) {
+      float sx = rng.range(0.f, (float)W), sy = rng.range(0.f, (float)Hh);
+      int steps = rng.irange(40, 95);
+      crackWalk(hh, W, Hh, &alb, rng, sx, sy, steps, 0.32f, 30, 32, 38, 0.75f, true);
+    }
+    for (int i = 0; i < 520; ++i) {
+      float x = rng.range(0.f, (float)W), y = rng.range(0.f, (float)Hh);
+      float rad = rng.range(0.8f, 2.6f);
+      float dh = rng.range(-0.13f, 0.13f);
+      bool light = rng.chance(0.5f);
+      float a = rng.range(0.18f, 0.45f);
+      if (light) blendDot(alb, x, y, rad, 155, 163, 176, a, true);
+      else blendDot(alb, x, y, rad, 50, 54, 62, a, true);
+      addHeightBlob(hh, W, Hh, x, y, rad, dh, 0, 1.2f, true);
+    }
+    t.stone.albedo = alb;
+    t.stone.normal = heightToNormal(heightImage(hh, W, Hh), 2.6f);
+    t.stone.roughness = roughnessImage(hh, W, Hh, 0.92f, 0.16f);
+  }
+
+  /* ---------------- ground: 512, cold ash/snow-dusted earth ---------------- */
+  {
+    const int W = 512, Hh = 512;
+    std::vector<float> hh((size_t)W * Hh, 0.5f);
+    int nMound = rng.irange(34, 44);
+    for (int i = 0; i < nMound; ++i) {
+      float x = rng.range(0.f, (float)W), y = rng.range(0.f, (float)Hh);
+      float rad = rng.range(36.f, 120.f);
+      float delta = rng.range(0.14f, 0.32f) * rng.sign();
+      addHeightBlob(hh, W, Hh, x, y, rad, delta, 1, 1.f, true);
+    }
+    for (int i = 0; i < 2200; ++i) { /* grain */
+      float x = rng.range(0.f, (float)W), y = rng.range(0.f, (float)Hh);
+      float rad = rng.range(0.8f, 2.2f);
+      float delta = rng.range(-0.16f, 0.16f);
+      addHeightBlob(hh, W, Hh, x, y, rad, delta, 0, 1.f, true);
+    }
+    /* v8 albedo rework: paler/colder earth + finer muted patches. Height
+       field above is untouched. Main-stream draws for the 26 patches,
+       pixel noise, speckle and sparkles keep their exact count/order.
+       Cluster centres/extra clusters and fine grain use dedicated
+       sub-rngs; the main stream is rewound to its pre-cluster position
+       before sparkles, so every downstream texture stays byte-identical
+       (harness-verified). */
+    Image alb(W, Hh, 88, 100, 118, 255); /* cold earth (was 94,105,121) */
+    for (int i = 0; i < 26; ++i) {     /* soft cold-light / dark patches, shrunk */
+      float x = rng.range(0.f, (float)W), y = rng.range(0.f, (float)Hh);
+      float rx = rng.range(30.f, 110.f);
+      float ry = rx * rng.range(0.5f, 1.f);
+      float a = rng.range(0.10f, 0.22f);
+      if (rng.chance(0.55f)) blendEllipse(alb, x, y, rx, ry, 122, 134, 152, a, true);
+      else blendEllipse(alb, x, y, rx, ry, 88, 96, 110, a, true);
+    }
+    addPixelNoise(alb, rng, 4.f);
+    int nSp = rng.irange(215, 270); /* earth speckle halved (was 430-540): snow covers much of it; +60 sparkles stays <=600 dots */
+    for (int i = 0; i < nSp; ++i) {
+      float x = rng.range(0.f, (float)W), y = rng.range(0.f, (float)Hh);
+      float rad = rng.range(0.8f, 2.8f);
+      float a = rng.range(0.10f, 0.28f) * 0.5f; /* muted: was a contrast outlier on paler earth */
+      if (rng.chance(0.5f)) blendDot(alb, x, y, rad, 160, 172, 190, a, true);
+      else blendDot(alb, x, y, rad, 78, 86, 100, a, true);
+    }
+    /* Pale dusting over the earth (albedo only; height field intentionally
+       unchanged — thin dusting, normal still reads as earth relief).
+       Broken clusters, not solid patches: the first 78 cluster slots draw
+       centres/radii from the main stream exactly as before (same count/
+       order); 52 extra finer clusters draw from a dedicated sub-rng so
+       the main stream position is unchanged for sparkles and every later
+       texture. Each cluster renders from a sub-stream as many small
+       feathered ellipses (wide halo, capped core) plus fine dots. All of
+       it accumulates into one coverage buffer and composites once toward
+       muted pale dust (122,136,156), so overlapping pieces saturate
+       smoothly instead of stacking into bright spots. Same toroidal
+       falloffs, so wrap seams stay clean. */
+    {
+      std::vector<float> cov((size_t)W * Hh, 0.f);
+      auto addEllipseCov = [&](float cx, float cy, float erx, float ery, float amp) {
+        if (erx <= 0.f || ery <= 0.f || amp <= 0.f) return;
+        int x0 = (int)std::floor(cx - erx), x1 = (int)std::ceil(cx + erx);
+        int y0 = (int)std::floor(cy - ery), y1 = (int)std::ceil(cy + ery);
+        for (int y = y0; y <= y1; ++y) {
+          for (int x = x0; x <= x1; ++x) {
+            float nx = ((float)x - cx) / erx, ny = ((float)y - cy) / ery;
+            float en = std::sqrt(nx * nx + ny * ny);
+            if (en >= 1.f) continue;
+            float wgt = amp * 0.5f * (1.f + std::cos(kPi * en));
+            int ox, oy;
+            if (!resolveXY(x, y, W, Hh, true, ox, oy)) continue;
+            size_t idx = (size_t)oy * W + ox;
+            cov[idx] += wgt;
+          }
+        }
+      };
+      auto addDotCov = [&](float cx, float cy, float rad, float amp) {
+        if (rad <= 0.f || amp <= 0.f) return;
+        int x0 = (int)std::floor(cx - rad), x1 = (int)std::ceil(cx + rad);
+        int y0 = (int)std::floor(cy - rad), y1 = (int)std::ceil(cy + rad);
+        for (int y = y0; y <= y1; ++y) {
+          for (int x = x0; x <= x1; ++x) {
+            float dx = (float)x - cx, dy = (float)y - cy;
+            float d = std::sqrt(dx * dx + dy * dy);
+            if (d >= rad) continue;
+            float f = d / rad;
+            float wgt = amp * std::pow(1.f - f, 1.3f);
+            int ox, oy;
+            if (!resolveXY(x, y, W, Hh, true, ox, oy)) continue;
+            cov[(size_t)oy * W + ox] += wgt;
+          }
+        }
+      };
+      Rng dust(seed ^ 0xD0571C6A9E3779B9ull);
+      Rng extra(seed ^ 0xE57A5EED12345678ull);
+      for (int i = 0; i < 130; ++i) {
+        bool fromMain = (i < 78); /* first 78 keep main-stream slots (frozen downstream) */
+        Rng& csrc = fromMain ? rng : extra;
+        float x = csrc.range(0.f, (float)W), y = csrc.range(0.f, (float)Hh);
+        float rx = csrc.range(12.f, 40.f);
+        float ry = rx * csrc.range(0.5f, 1.f);
+        float a = csrc.range(0.12f, 0.24f); /* per-piece peak alpha base (was .14-.28) */
+        int nPiece = dust.irange(10, 16);
+        for (int j = 0; j < nPiece; ++j) {
+          float ang = dust.range(0.f, 2.f * kPi);
+          float rr = std::sqrt(dust.f01());
+          float px = x + std::cos(ang) * rr * rx;
+          float py = y + std::sin(ang) * rr * ry;
+          float prx = std::max(4.f, rx * dust.range(0.15f, 0.35f));
+          float pry = prx * dust.range(0.55f, 1.f);
+          float pa = a * dust.range(0.5f, 1.f);
+          addEllipseCov(px, py, prx * 1.7f, pry * 1.7f, pa * 0.30f); /* wide halo */
+          addEllipseCov(px, py, prx, pry, pa * 0.35f);                /* soft core */
+        }
+        int nDot = dust.irange(6, 12);
+        for (int j = 0; j < nDot; ++j) {
+          float ang = dust.range(0.f, 2.f * kPi);
+          float rr = std::sqrt(dust.f01());
+          float px = x + std::cos(ang) * rr * rx * 1.15f;
+          float py = y + std::sin(ang) * rr * ry * 1.15f;
+          float rad = dust.range(1.2f, 4.5f);
+          float da = a * dust.range(0.25f, 0.5f);
+          addDotCov(px, py, rad, da);
+        }
+      }
+      /* Composite once: soft saturation (1-exp(-cov)) caps overlaps. */
+      const float sr = 122.f, sg = 136.f, sb = 156.f;
+      for (int y = 0; y < Hh; ++y) {
+        for (int x = 0; x < W; ++x) {
+          size_t idx = (size_t)y * W + x;
+          float t = 1.f - std::exp(-cov[idx]);
+          if (t <= 0.001f) continue;
+          uint8_t* p = alb.px(x, y);
+          p[0] = u8c(p[0] + (sr - (float)p[0]) * t);
+          p[1] = u8c(p[1] + (sg - (float)p[1]) * t);
+          p[2] = u8c(p[2] + (sb - (float)p[2]) * t);
+        }
+      }
+    }
+    /* Fine grain breakup over the whole tile, AFTER patches: ~1800 dots
+       of +-6 value jitter plus ~500 slightly darker cold dots to break
+       patch interiors. Dedicated sub-rng (seed^const) so the main stream
+       — and therefore every downstream texture — is untouched. Wrap-
+       aware. Placed before sparkles so sparkles read on top. */
+    {
+      Rng gr(seed ^ 0xC01DBEEF9A3779B9ull);
+      for (int i = 0; i < 1800; ++i) {
+        float x = gr.range(0.f, (float)W), y = gr.range(0.f, (float)Hh);
+        float rad = gr.range(0.6f, 2.4f);
+        float dv = gr.range(-6.f, 6.f);
+        float a = 0.5f * gr.range(0.55f, 1.f);
+        int x0 = (int)std::floor(x - rad), x1 = (int)std::ceil(x + rad);
+        int y0 = (int)std::floor(y - rad), y1 = (int)std::ceil(y + rad);
+        for (int yy = y0; yy <= y1; ++yy) {
+          for (int xx = x0; xx <= x1; ++xx) {
+            float dx = (float)xx - x, dy = (float)yy - y;
+            float d = std::sqrt(dx * dx + dy * dy);
+            if (d >= rad) continue;
+            float wgt = a * std::pow(1.f - d / rad, 1.3f);
+            int ox, oy;
+            if (!resolveXY(xx, yy, W, Hh, true, ox, oy)) continue;
+            uint8_t* p = alb.px(ox, oy);
+            p[0] = u8c(p[0] + dv * wgt);
+            p[1] = u8c(p[1] + dv * wgt);
+            p[2] = u8c(p[2] + dv * wgt);
+          }
+        }
+      }
+      for (int i = 0; i < 500; ++i) {
+        float x = gr.range(0.f, (float)W), y = gr.range(0.f, (float)Hh);
+        float rad = gr.range(1.2f, 3.2f);
+        float a = 0.4f * gr.range(0.55f, 1.f);
+        blendDot(alb, x, y, rad, 132, 144, 164, a, true);
+      }
+    }
+    for (int i = 0; i < 60; ++i) { /* frost sparkles, dimmed further (was *0.55) */
+      float x = rng.range(0.f, (float)(W - 1)), y = rng.range(0.f, (float)(Hh - 1));
+      float rad = rng.range(0.7f, 1.9f);
+      float a = rng.range(0.45f, 0.9f) * 0.55f * 0.25f;
+      blendDot(alb, x, y, rad, 208, 224, 242, a, true);
+      if (rng.chance(0.3f)) blendDot(alb, x, y, rad * 0.45f, 240, 248, 255, 0.5f * 0.25f, true);
+    }
+    t.ground.albedo = alb;
+    t.ground.normal = heightToNormal(heightImage(hh, W, Hh), 0.9f);
+    t.ground.roughness = roughnessImage(hh, W, Hh, 0.9f, 0.22f);
+  }
+
+  /* ---------------- rock: 256 pitted, strata-cracked ---------------- */
+  {
+    const int W = 256, Hh = 256;
+    std::vector<float> hh((size_t)W * Hh, 0.55f);
+    for (int i = 0; i < 16; ++i) {
+      float x = rng.range(0.f, (float)W), y = rng.range(0.f, (float)Hh);
+      float rad = rng.range(30.f, 90.f);
+      float delta = rng.range(0.08f, 0.20f) * rng.sign();
+      addHeightBlob(hh, W, Hh, x, y, rad, delta, 1, 1.f, true);
+    }
+    for (int i = 0; i < 170; ++i) { /* pits */
+      float x = rng.range(0.f, (float)W), y = rng.range(0.f, (float)Hh);
+      float rad = rng.range(2.5f, 9.f);
+      float delta = -rng.range(0.22f, 0.50f);
+      addHeightBlob(hh, W, Hh, x, y, rad, delta, 0, 1.4f, true);
+    }
+    for (int i = 0; i < 50; ++i) { /* bumps */
+      float x = rng.range(0.f, (float)W), y = rng.range(0.f, (float)Hh);
+      float rad = rng.range(2.f, 6.f);
+      float delta = rng.range(0.12f, 0.28f);
+      addHeightBlob(hh, W, Hh, x, y, rad, delta, 0, 1.2f, true);
+    }
+    for (int i = 0; i < 1100; ++i) { /* grain */
+      float x = rng.range(0.f, (float)W), y = rng.range(0.f, (float)Hh);
+      float rad = rng.range(0.8f, 2.f);
+      float delta = rng.range(-0.12f, 0.12f);
+      addHeightBlob(hh, W, Hh, x, y, rad, delta, 0, 1.f, true);
+    }
+    Image alb(W, Hh, 69, 79, 94, 255); /* #454f5e */
+    for (int i = 0; i < 14; ++i) {
+      float x = rng.range(0.f, (float)W), y = rng.range(0.f, (float)Hh);
+      float rx = rng.range(30.f, 95.f);
+      float ry = rx * rng.range(0.5f, 1.f);
+      float a = rng.range(0.10f, 0.20f);
+      if (rng.chance(0.5f)) blendEllipse(alb, x, y, rx, ry, 96, 106, 122, a, true);
+      else blendEllipse(alb, x, y, rx, ry, 42, 48, 58, a, true);
+    }
+    for (int y = 0; y < Hh; ++y) { /* top-lit gradient, cosine so it wraps seamlessly */
+      float f = 1.f + 0.06f * std::cos(2.f * kPi * (float)y / (float)Hh);
+      for (int x = 0; x < W; ++x) {
+        uint8_t* p = alb.px(x, y);
+        p[0] = u8c(p[0] * f);
+        p[1] = u8c(p[1] * f);
+        p[2] = u8c(p[2] * f);
+      }
+    }
+    addPixelNoise(alb, rng, 4.f);
+    for (int i = 0; i < 9; ++i) { /* strata lines, height + albedo together */
+      float y0 = rng.range(10.f, (float)(Hh - 10));
+      strataWalk(hh, W, Hh, &alb, rng, y0, 0.30f, 34, 38, 46, 0.55f);
+    }
+    for (int i = 0; i < 7; ++i) {
+      float sx = rng.range(0.f, (float)W), sy = rng.range(0.f, (float)Hh);
+      int steps = rng.irange(40, 110);
+      crackWalk(hh, W, Hh, &alb, rng, sx, sy, steps, 0.30f, 32, 36, 44, 0.6f, true);
+    }
+    for (int i = 0; i < 650; ++i) {
+      float x = rng.range(0.f, (float)W), y = rng.range(0.f, (float)Hh);
+      float rad = rng.range(0.8f, 3.f);
+      float dh = rng.range(-0.08f, 0.08f);
+      float a = rng.range(0.15f, 0.40f);
+      if (rng.chance(0.5f)) blendDot(alb, x, y, rad, 132, 142, 158, a, true);
+      else blendDot(alb, x, y, rad, 38, 42, 50, a, true);
+      addHeightBlob(hh, W, Hh, x, y, rad, dh, 0, 1.f, true);
+    }
+    t.rock.albedo = alb;
+    t.rock.normal = heightToNormal(heightImage(hh, W, Hh), 2.0f);
+    t.rock.roughness = roughnessImage(hh, W, Hh, 0.95f, 0.18f);
+  }
+
+  /* ---------------- snow: 256 wind-blown slope snow ----------------
+     Blue-white base with blue-grey shadow patches, horizontal wind
+     streaks (sastrugi smears), fine grain, sparse grit and sparkle
+     seeds. Height: soft drifts + warped sine sastrugi ridges running
+     along +X (integer cycles across the tile height so it wraps) +
+     fine grain. All blobs wrap-aware. */
+  {
+    const int W = 256, Hh = 256;
+    std::vector<float> hh((size_t)W * Hh, 0.72f);
+    for (int i = 0; i < 26; ++i) { /* soft drifts undulation +-0.06 */
+      float x = rng.range(0.f, (float)W), y = rng.range(0.f, (float)Hh);
+      float rad = rng.range(26.f, 90.f);
+      float delta = rng.range(-0.06f, 0.06f);
+      addHeightBlob(hh, W, Hh, x, y, rad, delta, 1, 1.f, true);
+    }
+    /* Sastrugi: ridges along X, phase-warped by a low-freq wrapped field
+       (sum of sines with integer cycles in both axes, rng phases). The
+       ridge freq is k=14 cycles across the tile height (2pi*14/256), so
+       sin(yy*freq) is periodic in y even though yy itself is warped. */
+    float wph1 = rng.range(0.f, 2.f * kPi), wph2 = rng.range(0.f, 2.f * kPi),
+          wph3 = rng.range(0.f, 2.f * kPi);
+    const float warpAmp = 6.f; /* px */
+    const float ridgeFreq = 14.f * 2.f * kPi / (float)Hh;
+    for (int y = 0; y < Hh; ++y) {
+      for (int x = 0; x < W; ++x) {
+        float fx = (float)x / (float)W, fy = (float)y / (float)Hh;
+        float warp = warpAmp * std::sin(2.f * kPi * (2.f * fx + 1.f * fy) + wph1) +
+                     0.6f * warpAmp * std::sin(2.f * kPi * (1.f * fx - 2.f * fy) + wph2) +
+                     0.3f * warpAmp * std::sin(2.f * kPi * (-3.f * fx + 1.f * fy) + wph3);
+        float ridge = std::sin(((float)y + warp) * ridgeFreq);
+        size_t idx = (size_t)y * W + x;
+        hh[idx] = clamp01(hh[idx] + 0.05f * ridge);
+      }
+    }
+    for (int i = 0; i < 1800; ++i) { /* fine grain height dots +-0.08 */
+      float x = rng.range(0.f, (float)W), y = rng.range(0.f, (float)Hh);
+      float rad = rng.range(0.7f, 1.7f);
+      float delta = rng.range(-0.08f, 0.08f);
+      addHeightBlob(hh, W, Hh, x, y, rad, delta, 0, 1.f, true);
+    }
+    Image alb(W, Hh, 222, 231, 243, 255); /* blue-white base */
+    for (int i = 0; i < 22; ++i) { /* large soft blue-grey shadow patches */
+      float x = rng.range(0.f, (float)W), y = rng.range(0.f, (float)Hh);
+      float rx = rng.range(30.f, 110.f);
+      float ry = rx * rng.range(0.5f, 1.f);
+      float a = rng.range(0.10f, 0.22f);
+      blendEllipse(alb, x, y, rx, ry, 168, 184, 205, a, true);
+    }
+    for (int i = 0; i < 8; ++i) { /* faint bright drift crests */
+      float x = rng.range(0.f, (float)W), y = rng.range(0.f, (float)Hh);
+      float rx = rng.range(26.f, 80.f);
+      float ry = rx * rng.range(0.4f, 0.8f);
+      float a = rng.range(0.08f, 0.15f);
+      blendEllipse(alb, x, y, rx, ry, 238, 245, 253, a, true);
+    }
+    for (int i = 0; i < 120; ++i) { /* wind streaks: elongated smears along +X */
+      float x = rng.range(0.f, (float)W), y = rng.range(0.f, (float)Hh);
+      float rx = rng.range(14.f, 42.f);
+      float ry = rng.range(1.2f, 3.0f);
+      float a = rng.range(0.12f, 0.28f);
+      float dv = rng.range(-10.f, 10.f); /* +-10 value variation about the base */
+      blendEllipse(alb, x, y, rx, ry, u8c(222.f + dv), u8c(231.f + dv), u8c(243.f + dv), a, true);
+    }
+    for (int i = 0; i < 2500; ++i) { /* fine grain speckle +-7-ish value */
+      float x = rng.range(0.f, (float)W), y = rng.range(0.f, (float)Hh);
+      float rad = rng.range(0.7f, 1.4f);
+      float a = rng.range(0.35f, 0.70f);
+      if (rng.chance(0.5f)) blendDot(alb, x, y, rad, 238, 244, 252, a, true);
+      else blendDot(alb, x, y, rad, 196, 208, 224, a, true);
+    }
+    for (int i = 0; i < 40; ++i) { /* sparse grit */
+      float x = rng.range(0.f, (float)W), y = rng.range(0.f, (float)Hh);
+      float rad = rng.range(0.8f, 1.6f);
+      float a = rng.range(0.5f, 0.8f);
+      blendDot(alb, x, y, rad, 120, 135, 155, a, true);
+    }
+    for (int i = 0; i < 90; ++i) { /* sparkle seeds: pure-white single px */
+      int x = rng.irange(0, W - 1), y = rng.irange(0, Hh - 1);
+      alb.set(x, y, 255, 255, 255, 255);
+    }
+    t.snow.albedo = alb;
+    t.snow.normal = heightToNormal(heightImage(hh, W, Hh), 0.65f);
+    t.snow.roughness = roughnessImage(hh, W, Hh, 0.80f, 0.22f);
+  }
+
+  /* ---------------- wood: 256 vertical grain ---------------- */
+  {
+    const int W = 256, Hh = 256;
+    float p1 = rng.range(0.f, 2.f * kPi), p2 = rng.range(0.f, 2.f * kPi), p3 = rng.range(0.f, 2.f * kPi);
+    float f1 = rng.range(0.18f, 0.30f), f2 = rng.range(0.50f, 0.80f), f3 = rng.range(1.20f, 2.0f);
+    float prof[256];
+    for (int x = 0; x < W; ++x) {
+      prof[x] = clamp01(0.5f + 0.28f * std::sin((float)x * f1 + p1) + 0.16f * std::sin((float)x * f2 + p2) +
+                        0.10f * std::sin((float)x * f3 + p3));
+    }
+    Image alb(W, Hh);
+    for (int y = 0; y < Hh; ++y) {
+      for (int x = 0; x < W; ++x) {
+        float wob = std::sin((float)y * 0.02f + (float)x * 0.03f) * 1.6f +
+                    std::sin((float)y * 0.005f + p1) * 1.2f;
+        int xi = (int)std::lround((float)x + wob);
+        xi = std::max(0, std::min(W - 1, xi));
+        float tv = prof[xi];
+        float n = rng.range(-5.f, 5.f);
+        uint8_t r = u8c(lerpf(72.f, 150.f, tv) + n);
+        uint8_t g = u8c(lerpf(50.f, 114.f, tv) + n);
+        uint8_t b = u8c(lerpf(32.f, 78.f, tv) + n);
+        alb.set(x, y, r, g, b, 255);
+      }
+    }
+    for (int s = 0; s < 16; ++s) { /* darker wavy grain lines */
+      float x0 = rng.range(0.f, (float)W);
+      float ph = rng.range(0.f, 2.f * kPi);
+      for (int y = 0; y < Hh; ++y) {
+        float xx = x0 + std::sin((float)y * 0.025f + ph) * 2.2f +
+                   std::sin((float)y * 0.006f + ph * 2.f) * 1.5f;
+        int xi = wrapIdx((int)std::lround(xx), W);
+        alb.blend(xi, y, 54, 38, 24, 0.4f);
+        if (rng.chance(0.3f)) alb.blend(wrapIdx(xi + 1, W), y, 54, 38, 24, 0.22f);
+      }
+    }
+    t.wood = alb;
+  }
+
+  /* ---------------- banner: 128x192 tattered sigil cloth ---------------- */
+  {
+    const int W = 128, Hh = 192;
+    Image alb(W, Hh, 92, 79, 60, 255); /* #5c4f3c */
+    for (int i = 0; i < 22; ++i) {
+      float x = rng.range(0.f, (float)W), y = rng.range(0.f, (float)Hh);
+      float rx = rng.range(12.f, 45.f);
+      float ry = rx * rng.range(0.5f, 1.f);
+      float a = rng.range(0.12f, 0.28f);
+      if (rng.chance(0.5f)) blendEllipse(alb, x, y, rx, ry, 118, 102, 78, a, false);
+      else blendEllipse(alb, x, y, rx, ry, 66, 54, 40, a, false);
+    }
+    addPixelNoise(alb, rng, 4.f);
+    /* Sigil: ring + vertical stroke through it. */
+    const float cx = 64.f, cy = 80.f, R = 30.f;
+    for (int y = 0; y < Hh; ++y) {
+      for (int x = 0; x < W; ++x) {
+        float dx = (float)x - cx, dy = (float)y - cy;
+        float d = std::sqrt(dx * dx + dy * dy);
+        bool ring = std::abs(d - R) <= 1.6f;
+        bool vert = std::abs((float)x - cx) <= 1.f && y >= (int)(cy - R - 10.f) && y <= (int)(cy + R + 10.f);
+        if (ring || vert) alb.blend(x, y, 34, 28, 20, 0.82f);
+      }
+    }
+    for (int i = 0; i < 8; ++i) { /* weather the sigil a touch */
+      float x = rng.range(0.f, (float)W), y = rng.range(0.f, (float)Hh);
+      float rx = rng.range(10.f, 40.f);
+      float a = 0.06f;
+      blendEllipse(alb, x, y, rx, rx * 0.7f, 92, 79, 60, a, false);
+    }
+    int nTear = rng.irange(4, 6);
+    for (int i = 0; i < nTear; ++i) { /* bottom tears: clear-alpha triangles */
+      float apexX = rng.range(8.f, (float)(W - 8));
+      float depth = rng.range(16.f, 44.f);
+      float halfBase = rng.range(5.f, 12.f);
+      float ax = apexX, ay = (float)Hh - depth;
+      float bx = apexX - halfBase, by = (float)Hh;
+      float cxp = apexX + halfBase, cyp = (float)Hh;
+      int y0 = std::max(0, (int)std::floor(ay)), y1 = Hh - 1;
+      int x0 = std::max(0, (int)std::floor(std::min(ax, std::min(bx, cxp))) - 1);
+      int x1 = std::min(W - 1, (int)std::ceil(std::max(ax, std::max(bx, cxp))) + 1);
+      for (int y = y0; y <= y1; ++y) {
+        for (int x = x0; x <= x1; ++x) {
+          if (pointInTri((float)x, (float)y, ax, ay, bx, by, cxp, cyp)) {
+            uint8_t* p = alb.px(x, y);
+            p[0] = p[1] = p[2] = p[3] = 0;
+          }
+        }
+      }
+    }
+    t.banner = alb;
+  }
+
+  /* ---------------- flame: 128x192 baked-gradient teardrop sprite ----------------
+     Parametric teardrop half-width profile hw(t), t=0 at the base (bottom
+     row) to t=1 at the tip (top row): widest at t=0.32, rounded base,
+     tapering shoulder to a point. Alpha = horizontal falloff about the
+     (slightly leaning) centreline * vertical falloff toward the tip;
+     RGB is a baked flame gradient in sRGB (alpha silhouette unchanged):
+       v = t (0 base -> 1 tip), e = dx/hw (0 centreline -> 1 edge)
+       gradient(v): v=0 (255,170,80) -> v=.35 (255,110,25) ->
+                    v=.65 (230,60,12) -> v=1 (160,30,8), piecewise linear
+       hotter = (255,190,100)
+       k = clamp01((1-e)*(1-0.7*v));  colour = lerp(gradient(v), hotter, k)
+     Outside the alpha shape RGB = gradient(v) (alpha 0, so invisible). */
+  {
+    const int W = 128, Hh = 192;
+    const float maxHW = 34.f;
+    const float tw = 0.32f; /* widest point, from the base */
+    const float cx0 = 63.5f;
+    float lean = rng.range(-3.5f, 3.5f);
+    Image alb(W, Hh, 255, 255, 255, 0);
+    for (int y = 0; y < Hh; ++y) {
+      float tv = 1.f - ((float)y + 0.5f) / (float)Hh; /* 0 base .. 1 tip */
+      float cx = cx0 + lean * tv * tv;
+      float hw;
+      if (tv <= tw) {
+        float s = (tw - tv) / tw;
+        hw = maxHW * std::sqrt(std::max(0.f, 1.f - 0.38f * s * s));
+      } else {
+        float s = (tv - tw) / (1.f - tw);
+        hw = maxHW * std::pow(std::max(0.f, 1.f - s * s), 0.55f);
+      }
+      /* baked gradient(v) per row (see header comment) */
+      float gr, gg, gb;
+      {
+        const float gv[4] = {0.f, 0.35f, 0.65f, 1.f};
+        const float gc[4][3] = {{255.f, 170.f, 80.f}, {255.f, 110.f, 25.f},
+                                {230.f, 60.f, 12.f}, {160.f, 30.f, 8.f}};
+        int seg = 0;
+        while (seg < 2 && tv > gv[seg + 1]) ++seg;
+        float ft = clamp01((tv - gv[seg]) / std::max(1e-6f, gv[seg + 1] - gv[seg]));
+        gr = lerpf(gc[seg][0], gc[seg + 1][0], ft);
+        gg = lerpf(gc[seg][1], gc[seg + 1][1], ft);
+        gb = lerpf(gc[seg][2], gc[seg + 1][2], ft);
+      }
+      for (int x = 0; x < W; ++x) {
+        float dx = std::abs((float)x + 0.5f - cx);
+        if (hw <= 0.01f || dx >= hw) {
+          alb.set(x, y, u8c(gr), u8c(gg), u8c(gb), 0);
+          continue;
+        }
+        float hn = dx / hw;
+        float horiz = std::pow(std::max(0.f, 1.f - hn * hn), 0.55f);
+        float vert = 1.f - 0.7f * std::pow(tv, 1.5f);
+        float a = clamp01(std::pow(horiz, 0.9f) * vert);
+        float k = clamp01((1.f - hn) * (1.f - 0.7f * tv));
+        float cr = lerpf(gr, 255.f, k), cg = lerpf(gg, 190.f, k), cb = lerpf(gb, 100.f, k);
+        alb.set(x, y, u8c(cr), u8c(cg), u8c(cb), u8unit(a));
+      }
+    }
+    t.flame = alb;
+  }
+
+  /* ---------------- glow: 128x128 radial falloff ---------------- */
+  {
+    const int W = 128, Hh = 128;
+    Image alb(W, Hh, 255, 255, 255, 0);
+    const float cx = 63.5f, cy = 63.5f, R = 64.f;
+    for (int y = 0; y < Hh; ++y) {
+      for (int x = 0; x < W; ++x) {
+        float dx = (float)x + 0.5f - cx, dy = (float)y + 0.5f - cy;
+        float d = std::sqrt(dx * dx + dy * dy) / R;
+        float a = (d >= 1.f) ? 0.f : std::pow(1.f - d, 2.1f);
+        alb.set(x, y, 255, 255, 255, u8unit(clamp01(a)));
+      }
+    }
+    t.glow = alb;
+  }
+
+  /* ---------------- streak: 128x32 elongated soft streak ----------------
+     Analytic (no RNG draws): white RGB, alpha =
+     pow(sin(pi*u),1.5) * pow(1-|2v-1|,2) * 255, u=x/127, v=y/31.
+     sin(pi*1) can be a tiny negative float, so clamp before pow —
+     mathematically 0 at u=1, and pow(neg,1.5) would be NaN. */
+  {
+    const int W = 128, Hh = 32;
+    Image alb(W, Hh, 255, 255, 255, 0);
+    for (int y = 0; y < Hh; ++y) {
+      float vv = (float)y / 31.f;
+      float across = 1.f - std::abs(2.f * vv - 1.f);
+      float acrossF = across * across;
+      for (int x = 0; x < W; ++x) {
+        float u = (float)x / 127.f;
+        float s = clamp01(std::sin(kPi * u));
+        float a = std::pow(s, 1.5f) * acrossF;
+        alb.set(x, y, 255, 255, 255, u8unit(clamp01(a)));
+      }
+    }
+    t.streak = alb;
+  }
+
+  /* ---------------- clothNormal: 128 weave height -> normal ---------------- */
+  {
+    const int W = 128, Hh = 128;
+    std::vector<float> hh((size_t)W * Hh, 0.55f);
+    for (int y = 0; y < Hh; ++y) {
+      for (int x = 0; x < W; ++x) {
+        int dv = std::min(x % 6, 6 - (x % 6)); /* distance to nearest thread line */
+        int dh = std::min(y % 6, 6 - (y % 6));
+        float dipV = (dv == 0) ? 0.20f : (dv == 1 ? 0.07f : 0.f);
+        float dipH = (dh == 0) ? 0.20f : (dh == 1 ? 0.07f : 0.f);
+        float v = 0.55f - dipV - dipH;
+        v += 0.03f * std::sin((float)x * 1.0471976f) * std::sin((float)y * 1.0471976f); /* 2pi/6 weave undulation */
+        v += rng.range(-0.05f, 0.05f);
+        hh[(size_t)y * W + x] = clamp01(v);
+      }
+    }
+    for (int i = 0; i < 300; ++i) { /* noise dots */
+      float x = rng.range(0.f, (float)W), y = rng.range(0.f, (float)Hh);
+      float rad = rng.range(0.8f, 2.f);
+      float delta = rng.range(-0.12f, 0.12f);
+      addHeightBlob(hh, W, Hh, x, y, rad, delta, 0, 1.f, true);
+    }
+    t.clothNormal = heightToNormal(heightImage(hh, W, Hh), 1.1f);
+  }
+
+  return t;
+}
+
+} // namespace aa

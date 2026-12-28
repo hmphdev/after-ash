@@ -1,0 +1,38 @@
+#pragma once
+#include "core/math.hpp"
+#include "core/rng.hpp"
+#include "render/geometry.hpp"
+#include "render/renderer.hpp"
+#include <vector>
+
+namespace aa {
+
+struct DrawItem {
+  Mesh mesh;
+  Vec3 pos{0,0,0};
+  Vec3 euler{0,0,0};
+  Vec3 scale{1,1,1};
+  /* materialId indexes World::materials */
+  int materialId = -1;
+  bool castShadow = true;
+};
+
+struct Collider { float x=0, z=0, r=0; };
+
+struct Environment {
+  std::vector<DrawItem> items;
+  std::vector<Collider> colliders;
+  Vec3 firePos{-0.55f, 0, 1.75f};
+  /* banners: cloth meshes animated in game loop (vertex ripple) */
+  struct Banner { int itemIndex=-1; Vec3 topPos{0,0,0}; };
+  std::vector<Banner> banners;
+};
+
+/* Builds the Ref-1 courtyard: ground, rocks+drifts, 3 broken arches,
+   wall stub, palisade+banners, campfire (ring/logs/tripod), distant
+   silhouettes. Material ids are assigned by the builder in this order:
+   0 ground, 1 stone, 2 stoneDark, 3 rock, 4 snow, 5 wood, 6 woodDark,
+   7 iron, 8 banner. World::init creates the matching Material array. */
+Environment buildEnvironment(Rng& rng);
+
+} // namespace aa

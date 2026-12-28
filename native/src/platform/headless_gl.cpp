@@ -1,0 +1,206 @@
+#include "platform/headless_gl.hpp"
+
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <GLES3/gl3.h>
+
+#include <cstring>
+#include <vector>
+
+#ifndef EGL_PLATFORM_SURFACELESS_MESA
+#define EGL_PLATFORM_SURFACELESS_MESA 0x31DD
+#endif
+
+namespace aa {
+namespace {
+
+EGLDisplay acquireDisplay() {
+  EGLDisplay dpy = eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA,
+                                         EGL_DEFAULT_DISPLAY, nullptr);
+  if (dpy == EGL_NO_DISPLAY)
+    dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+  return dpy;
+}
+
+bool makeCurrentSurfaceless(EGLDisplay dpy, EGLContext ctx) {
+  if (dpy == EGL_NO_DISPLAY || ctx == EGL_NO_CONTEXT) return false;
+  return eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx) == EGL_TRUE;
+}
+
+/* Caller must have a context current. Zeroes the fields it deletes. */
+void deleteAttachments(unsigned& fbo, unsigned& color, unsigned& depth) {
+  if (fbo)   { glDeleteFramebuffers(1, &fbo);   fbo = 0; }
+  if (color) { glDeleteTextures(1, &color);     color = 0; }
+  if (depth) { glDeleteTextures(1, &depth);     depth = 0; }
+}
+
+/* Caller must have a context current. Binds the new FBO on success;
+   on failure everything created here is freed and fields stay 0. */
+bool buildAttachments(unsigned& fbo, unsigned& color, unsigned& depth,
+                      int w, int h) {
+  fbo = color = depth = 0;
+  glGenFramebuffers(1, &fbo);
+  if (!fbo) return false;
+  glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+
+  glGenTextures(1, &color);
+  if (!color) { deleteAttachments(fbo, color, depth); return false; }
+  glBindTexture(GL_TEXTURE_2D, color);
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0,
+               GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                         GL_TEXTURE_2D, color, 0);
+
+  glGenTextures(1, &depth);
+  if (!depth) { deleteAttachments(fbo, color, depth); return false; }
+  glBindTexture(GL_TEXTURE_2D, depth);
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, w, h, 0,
+               GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, nullptr);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT,
+                         GL_TEXTURE_2D, depth, 0);
+
+  glBindTexture(GL_TEXTURE_2D, 0);
+
+  if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+    deleteAttachments(fbo, color, depth);
+    return false;
+  }
+  return true;
+}
+
+} // namespace
+
+bool HeadlessGL::create(int w, int h) {
+  if (w <= 0 || h <= 0) return false;
+  if (context || display) destroy();
+
+  EGLDisplay dpy = acquireDisplay();
+  if (dpy == EGL_NO_DISPLAY) return false;
+  display = dpy;
+
+  EGLint major = 0, minor = 0;
+  if (eglInitialize(dpy, &major, &minor) != EGL_TRUE) {
+    eglTerminate(dpy);
+    display = nullptr;
+    return false;
+  }
+  if (eglBindAPI(EGL_OPENGL_ES_API) != EGL_TRUE) { destroy(); return false; }
+
+  static const EGLint cfgAttribs[] = {
+    EGL_SURFACE_TYPE,       EGL_PBUFFER_BIT,
+    EGL_RENDERABLE_TYPE,    EGL_OPENGL_ES2_BIT | EGL_OPENGL_ES3_BIT,
+    EGL_RED_SIZE,           8,
+    EGL_GREEN_SIZE,         8,
+    EGL_BLUE_SIZE,          8,
+    EGL_ALPHA_SIZE,         8,
+    EGL_DEPTH_SIZE,         24,
+    EGL_STENCIL_SIZE,       8,
+    EGL_NONE
+  };
+  EGLConfig config = nullptr;
+  EGLint numConfigs = 0;
+  if (eglChooseConfig(dpy, cfgAttribs, &config, 1, &numConfigs) != EGL_TRUE ||
+      numConfigs <= 0) {
+    destroy();
+    return false;
+  }
+
+  static const EGLint ctxAttribs3[] = { EGL_CONTEXT_MAJOR_VERSION, 3, EGL_NONE };
+  static const EGLint ctxAttribs2[] = { EGL_CONTEXT_MAJOR_VERSION, 2, EGL_NONE };
+  EGLContext ctx = eglCreateContext(dpy, config, EGL_NO_CONTEXT, ctxAttribs3);
+  if (ctx == EGL_NO_CONTEXT)
+    ctx = eglCreateContext(dpy, config, EGL_NO_CONTEXT, ctxAttribs2);
+  if (ctx == EGL_NO_CONTEXT) { destroy(); return false; }
+  context = ctx;
+
+  if (!makeCurrentSurfaceless(dpy, ctx)) { destroy(); return false; }
+
+  width = w;
+  height = h;
+  if (!buildAttachments(fbo, colorTex, depthTex, w, h)) {
+    destroy();
+    return false;
+  }
+  return true;
+}
+
+void HeadlessGL::destroy() {
+  EGLDisplay dpy = (EGLDisplay)display;
+  EGLContext ctx = (EGLContext)context;
+  if (dpy != EGL_NO_DISPLAY && ctx != EGL_NO_CONTEXT) {
+    if (eglGetCurrentContext() != ctx)
+      makeCurrentSurfaceless(dpy, ctx); /* best effort, re-checked below */
+    if (eglGetCurrentContext() == ctx)
+      deleteAttachments(fbo, colorTex, depthTex);
+    eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    eglDestroyContext(dpy, ctx);
+  }
+  if (dpy != EGL_NO_DISPLAY)
+    eglTerminate(dpy);
+  display = nullptr;
+  context = nullptr;
+  fbo = colorTex = depthTex = 0;
+  width = height = 0;
+}
+
+void HeadlessGL::resize(int w, int h) {
+  if (!context || w <= 0 || h <= 0) return;
+  if (w == width && h == height) return;
+  if (!makeCurrentSurfaceless((EGLDisplay)display, (EGLContext)context))
+    return;
+  deleteAttachments(fbo, colorTex, depthTex);
+  width = w;
+  height = h;
+  /* On failure fbo stays 0 and bind()/capture() become safe no-ops. */
+  buildAttachments(fbo, colorTex, depthTex, w, h);
+}
+
+void HeadlessGL::bind() const {
+  EGLContext ctx = (EGLContext)context;
+  if (ctx == EGL_NO_CONTEXT) return;
+  if (eglMakeCurrent((EGLDisplay)display, EGL_NO_SURFACE, EGL_NO_SURFACE,
+                     ctx) == EGL_TRUE)
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+}
+
+Image HeadlessGL::capture() const {
+  Image img;
+  EGLContext ctx = (EGLContext)context;
+  if (ctx == EGL_NO_CONTEXT || width <= 0 || height <= 0 || !fbo)
+    return img;
+
+  if (eglGetCurrentContext() != ctx &&
+      !makeCurrentSurfaceless((EGLDisplay)display, ctx))
+    return img;
+
+  glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+  while (glGetError() != GL_NO_ERROR) { /* drain stale errors */ }
+
+  img.resize(width, height);
+  glPixelStorei(GL_PACK_ALIGNMENT, 4);
+  glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE,
+               img.rgba.data());
+  if (glGetError() != GL_NO_ERROR) return Image{};
+
+  /* GL row 0 is the bottom; Image row 0 is the top. Flip in place. */
+  const size_t rowBytes = (size_t)width * 4;
+  std::vector<uint8_t> tmp(rowBytes);
+  for (int y = 0; y < height / 2; y++) {
+    uint8_t* a = &img.rgba[(size_t)y * rowBytes];
+    uint8_t* b = &img.rgba[(size_t)(height - 1 - y) * rowBytes];
+    std::memcpy(tmp.data(), a, rowBytes);
+    std::memcpy(a, b, rowBytes);
+    std::memcpy(b, tmp.data(), rowBytes);
+  }
+  return img;
+}
+
+} // namespace aa

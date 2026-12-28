@@ -1,0 +1,113 @@
+#pragma once
+#include "core/math.hpp"
+#include "core/rng.hpp"
+#include "platform/headless_gl.hpp"
+#include "assets/procedural_textures.hpp"
+#include "render/renderer.hpp"
+#include "scene/environment.hpp"
+#include "scene/figure.hpp"
+#include "scene/footprints.hpp"
+#include "scene/snowmask.hpp"
+#include <vector>
+#include <string>
+
+namespace aa {
+
+struct CameraRig {
+  float az = 0.22f;      /* azimuth, rad (0 = due south/+Z of target) */
+  float el = 0.55f;      /* elevation ~31deg (lookdev v4) */
+  float dist = 10.2f;    /* wider than v3 8.4: arches enter top, fire in frame */
+  float fovY = 47.f * 3.14159265f/180.f;
+  void place(const Vec3& target, float t, Mat4& view, Mat4& proj, float aspect) const;
+};
+
+struct ScriptState {
+  Vec3 moveDir{0,0,0};   /* world XZ wish dir, normalized or zero */
+  float moveMag = 0;     /* 0..1 */
+  bool lampOn = false;
+  float warm = 0;        /* 0..1 hold near fire */
+  float holdTime = 0;    /* seconds remaining for this command block */
+};
+
+/* Owns the whole scene + stepping. renderShot(t) advances simulation
+   deterministically (fixed dt substeps) and draws one frame. */
+struct World {
+  HeadlessGL gl;
+  Renderer renderer;
+  ProceduralTextures tex;
+  Environment env;
+  Figure heroFigure, companionFigure;
+  std::vector<Material> materials;
+  std::vector<GpuMesh> gpuEnv;      /* per DrawItem */
+  /* Parallel to gpuEnv: low-res variants for decorative rocks (mat 3) and
+     snow drifts (mat 4) only; invalid (vao==0) for other items. Chosen per
+     frame purely by camera distance (>22m), so shots stay reproducible. */
+  std::vector<GpuMesh> gpuEnvLod;
+  std::vector<GpuMesh> gpuHero, gpuCompanion; /* per FigurePart */
+  GpuMesh quadMesh, discMesh, groundMesh, ropeMesh;
+  /* footprint trail: GPU mesh is re-uploaded whenever FootprintTrail dirties */
+  FootprintTrail footprints;
+  GpuMesh footprintGpu;
+  int footprintMatId = -1;
+  float footAccum = 0.f; /* metres walked since last hero print (stride 0.55m) */
+  int footSide = -1;     /* next hero foot: -1 left / +1 right, alternates */
+  float compFootAccum = 0.f; /* metres walked since last companion print (ridge follow, stride 0.55m) */
+  int compFootSide = -1;     /* next companion foot: -1 left / +1 right, alternates */
+  /* World snow mask: CPU density grid rendered into albedo by progSolid
+     (materials 0 ground + 4 snow opt in via useSnowMask). Uploaded to
+     snowMaskTex at most every 0.15s when dirty; recentered near the hero. */
+  SnowMask snowMask;
+  unsigned snowMaskTex = 0;
+  float lastMaskUpload = -10.f;
+  Vec3 heroPos{0.55f, 0, 0.5f};
+  float heroYaw = 2.85f; /* 3/4 front to camera (camera az 0.22 south) */
+  Vec3 companionPos{-0.85f, 0, -0.15f}; /* behind-left of hero */
+  float companionYaw = 2.2f;
+  float walkPhase = 0;
+  float gust = 0, gustTarget = 0, gustTimer = 0;
+  Lights lights;
+  CameraRig cam;
+  int W = 360, H = 720;
+  uint64_t seed = 12345;
+  bool lampOn = false;
+  bool ridgeMode = false;
+  float warm = 0;
+  /* particles */
+  /* size/fallScale derive from the particle index at init (see world.cpp):
+     near layer 0.05/1.0, far layer 0.022/0.55 — no extra rng draws. */
+  struct SnowP { Vec3 p; float vy, vx, phase; float size=0.05f; float fallScale=1.f; };
+  std::vector<SnowP> snow;
+  struct EmberP { float life, speed, drift, sway; };
+  std::vector<EmberP> emberDat;
+  unsigned emberVBO = 0, snowVBO = 0, streakVBO = 0;
+  unsigned flameTexId = 0, glowTexId = 0, streakTexId = 0; /* set in init, cleared in shutdown */
+  float walkAmp = 0; /* 0 idle .. 1 walking; damps pose swings to rest */
+  float simTime = 0;
+
+  bool init(int w, int h, uint64_t seed_, std::string* err=nullptr, bool ridge=false);
+  void shutdown();
+  /* advance dt seconds (substepped 1/120) and draw */
+  void stepAndDraw(float dt);
+  /* advance without drawing (for scripted moves between shots) */
+  void advance(float dt);
+  void applyScript(const ScriptState& s, float dt);
+  Image renderToImage(); /* capture current FBO */
+private:
+  /* Camera right/up for the current frame, extracted from the view matrix
+     in stepAndDraw right after CameraRig::place (see world.cpp). Consumed
+     by drawParticles to roll wind-blown streaks along the projected wind.
+     Defaults are axis-aligned so a draw with no prior place() stays sane. */
+  Vec3 camRight{1.f, 0.f, 0.f};
+  Vec3 camUp{0.f, 1.f, 0.f};
+  void updateFigurePoses(float dt);
+  float updateGust(float dt, float t);
+  void drawFlames(float t, float flick, float g);
+  void drawParticles(float t, float g);
+  /* Volumetric headlamp cones (hero+companion, lampOn only): additive
+     glow billboards stepped along each lamp dir. Runs after figure/rope
+     draws, before flames/particles, in both scenes. */
+  void drawLampCones(float t);
+  void drawRope();
+};
+
+} // namespace aa

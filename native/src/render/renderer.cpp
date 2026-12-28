@@ -1,0 +1,1480 @@
+#include "render/renderer.hpp"
+#include <GLES3/gl3.h>
+#include <cmath>
+#include <cstring>
+#include <string>
+
+namespace aa {
+namespace {
+
+/* ----------------------------- GLSL sources ----------------------------- */
+
+const char* kTonemapChunk = R"GLSL(
+const float PI = 3.14159265;
+vec3 acesTonemap(vec3 x){
+  return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14), 0.0, 1.0);
+}
+vec3 linearToSrgb(vec3 c){
+  c = max(c, vec3(0.0));
+  vec3 hi = 1.055*pow(c, vec3(0.41666666)) - 0.055;
+  vec3 lo = c*12.92;
+  return mix(hi, lo, step(c, vec3(0.0031308)));
+}
+vec3 tonemapOutput(vec3 linearHDR, float exposure){
+  return linearToSrgb(acesTonemap(linearHDR*exposure));
+}
+/* Fog is mixed in linear HDR space, then tonemapped with the surface;
+   Renderer::clear() applies the same ACES+exposure+sRGB to fogColor on
+   CPU, so empty sky == fully-fogged geometry pixel-for-pixel. */
+float fogFactorExp2(float density, float dist){
+  float d2 = density*density*dist*dist;
+  return clamp(1.0 - exp(-d2), 0.0, 1.0);
+}
+)GLSL";
+
+const char* kSolidVS = R"GLSL(#version 300 es
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNrm;
+layout(location=2) in vec2 aUv;
+uniform mat4 uModel;
+uniform mat4 uViewProj;
+uniform mat3 uNormalMat;
+out vec3 vWorldPos;
+out vec3 vNormal;
+out vec2 vUv;
+void main(){
+  vec4 wp = uModel * vec4(aPos, 1.0);
+  vWorldPos = wp.xyz;
+  vNormal = normalize(uNormalMat * aNrm);
+  vUv = aUv;
+  gl_Position = uViewProj * wp;
+}
+)GLSL";
+
+const std::string kSolidFS = std::string(R"GLSL(#version 300 es
+precision highp float;
+uniform sampler2D uMap;
+uniform sampler2D uNormalMap;
+uniform sampler2D uRoughMap;
+uniform vec3 uTint;
+uniform float uRoughness;
+uniform float uMetallic;
+uniform float uNormalScale;
+uniform float uHasNormal;
+uniform float uHasRough;
+uniform float uOpacity;
+uniform float uSnowSparkle;
+uniform sampler2D uSnowMask;
+uniform vec2 uMaskOrigin;
+uniform float uMaskCoverage;
+uniform float uMaskOn;
+uniform float uUseSnowMask;
+uniform float uIceSheen;
+uniform vec3 uCamPos;
+uniform vec3 uMoonDir;
+uniform vec3 uMoonColor;
+uniform float uMoonIntensity;
+uniform vec3 uSkyAmbient;
+uniform vec3 uGroundAmbient;
+uniform float uAmbientIntensity;
+uniform vec3 uFogColor;
+uniform float uFogDensity;
+uniform float uExposure;
+uniform int uPointCount;
+uniform sampler2D uShadowMap;
+uniform mat4 uShadowVP;
+uniform float uShadowEnabled;
+uniform float uShadowTexel;
+uniform vec3 uPointPos[4];
+uniform vec3 uPointColor[4];
+uniform float uPointIntensity[4];
+uniform float uPointRange[4];
+uniform int uSpotCount;
+uniform vec3 uSpotPos[2];
+uniform vec3 uSpotDir[2];
+uniform vec3 uSpotColor[2];
+uniform vec4 uSpotParam[2]; /* (intensity, range, cosInner, cosOuter) */
+in vec3 vWorldPos;
+in vec3 vNormal;
+in vec2 vUv;
+out vec4 fragColor;
+)GLSL") + kTonemapChunk + R"GLSL(
+float ggxD(float ndh, float roughness){
+  float alpha = roughness*roughness;
+  float alpha2 = alpha*alpha;
+  float denom = ndh*ndh*(alpha2-1.0)+1.0;
+  return alpha2/(PI*denom*denom);
+}
+float ggxG1(float ndv, float roughness){
+  float r = roughness+1.0;
+  float k = (r*r)*0.125;
+  return ndv/(ndv*(1.0-k)+k);
+}
+/* Snow shading (snow materials only, gated on uSnowSparkle>0.001): real
+   snow scatters blue skylight into shadowed troughs. Display sRGB targets
+   converted to linear via pow(c,2.2): shadow (0.16,0.24,0.38) ->
+   SNOW_SHADOW_LIN, warm-lit peak (0.76,0.80,0.84) -> SNOW_PEAK_LIN (all
+   linear <0.85, nothing clips flat). Normalizer is the peak's Rec709 luma
+   (~0.603, cf. spec's 0.61) so peak luminance matches the unmodulated
+   albedo, while per-channel the shadow target crushes red hardest
+   (shadow/peak lin ratios ~0.03/0.07/0.17) -> blue shadows, warm peaks. */
+const vec3 SNOW_SHADOW_LIN = vec3(0.01774451, 0.04329769, 0.11899368);
+const vec3 SNOW_PEAK_LIN   = vec3(0.54675140, 0.61206560, 0.68141930);
+const float SNOW_PEAK_LUM  = dot(SNOW_PEAK_LIN, vec3(0.2126, 0.7152, 0.0722));
+bool isSnowMaterial(){ return uSnowSparkle > 0.001; }
+vec3 directLight(vec3 L, vec3 radiance, vec3 N, vec3 V,
+                 vec3 albedo, float roughness, float metallic, vec3 F0){
+  float ndl = dot(N, L);
+  bool snow = isSnowMaterial();
+  /* Half-Lambert wrap (snow only): light bleeds past the terminator so
+     curved drifts roll smoothly. Non-snow keeps the raw ndl<=0 cutoff. */
+  float wrapNdl = snow ? clamp((ndl + 0.35) / 1.35, 0.0, 1.0) : 0.0;
+  if(snow ? (wrapNdl <= 0.0) : (ndl <= 0.0)) return vec3(0.0);
+  /* Specular keeps the raw (clamped) terminator so GGX never wraps. */
+  float ndlSpec = max(ndl, 0.0);
+  float ndv = max(dot(N, V), 0.0);
+  vec3 F = F0; /* snow terminator (ndlSpec==0): kd uses F0 approx, spec=0 */
+  vec3 spec = vec3(0.0);
+  if(ndlSpec > 0.0){
+    vec3 H = normalize(L+V);
+    float ndh = max(dot(N,H), 0.0);
+    float vdh = max(dot(V,H), 0.0);
+    float D = ggxD(ndh, roughness);
+    float G = ggxG1(ndv, roughness)*ggxG1(ndlSpec, roughness);
+    F = F0 + (vec3(1.0)-F0)*pow(1.0-vdh, 5.0);
+    spec = (D*G)*F / max(4.0*ndv*ndlSpec, 1e-4);
+    spec = min(spec, vec3(1.5)); /* fire-light GGX spikes on smooth cloth read as white blobs */
+  }
+  vec3 kd = (vec3(1.0)-F)*(1.0-metallic);
+  if(snow){
+    vec3 snowMod = mix(SNOW_SHADOW_LIN, SNOW_PEAK_LIN, wrapNdl) / SNOW_PEAK_LUM;
+    vec3 diffuse = kd*albedo*snowMod/PI * radiance * wrapNdl;
+    /* Soft rim backscatter at silhouettes. Call sites PI-scale radiance
+       (diffuse cancels via /PI), so divide by PI here: 0.18 is relative
+       to the unscaled light color, keeping the rim subtle. */
+    vec3 rim = pow(clamp(1.0-ndv, 0.0, 1.0), 3.0) * wrapNdl * 0.18 * (radiance/PI);
+    return diffuse + spec*radiance*ndlSpec + rim;
+  }
+  return (kd*albedo/PI + spec) * radiance * ndl;
+}
+/* Deterministic per-cell hash (no texture): fract(sin(dot(...))*big).
+   Offsets decorrelate the channels. Cell coords stay moderate near the
+   origin; distant cells rely on fract() only — precision is acceptable
+   because the values only gate/tilt sparse glints, not base shading. */
+float sparkHash(vec3 p){
+  return fract(sin(dot(p, vec3(127.1, 311.7, 74.7)))*43758.5453123);
+}
+/* Deterministic value-noise FBM for snow/ground detail (3 octaves,
+   lacunarity 2.0, gain 0.5, normalized by the 0.875 weight sum). Sin-hash
+   like sparkHash: cell coords are vWorldPos.xz*3.1 (tens of metres), so
+   fract() precision is acceptable for detail shading only. World-space
+   anchored, hence static under camera motion (no swimming). */
+float snowHash(vec2 p){
+  return fract(sin(dot(p, vec2(127.1, 311.7)))*43758.5453123);
+}
+float snowValueNoise(vec2 p){
+  vec2 ip = floor(p);
+  vec2 fp = fract(p);
+  vec2 u = fp*fp*(3.0-2.0*fp);
+  float a = snowHash(ip);
+  float b = snowHash(ip + vec2(1.0, 0.0));
+  float c = snowHash(ip + vec2(0.0, 1.0));
+  float d = snowHash(ip + vec2(1.0, 1.0));
+  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+float snowFBM(vec2 p){
+  float v = 0.0;
+  float amp = 0.5;
+  v += amp * snowValueNoise(p); p = p*2.03 + vec2(17.3, 9.1); amp *= 0.5;
+  v += amp * snowValueNoise(p); p = p*2.03 + vec2(17.3, 9.1); amp *= 0.5;
+  v += amp * snowValueNoise(p);
+  return clamp(v/0.875, 0.0, 1.0);
+}
+vec3 perturbNormal(vec3 N, vec3 nmap){
+  vec3 dp1 = dFdx(vWorldPos);
+  vec3 dp2 = dFdy(vWorldPos);
+  vec2 duv1 = dFdx(vUv);
+  vec2 duv2 = dFdy(vUv);
+  vec3 dp2perp = cross(dp2, N);
+  vec3 dp1perp = cross(N, dp1);
+  vec3 T = dp2perp*duv1.x + dp1perp*duv2.x;
+  vec3 B = dp2perp*duv1.y + dp1perp*duv2.y;
+  if(dot(T,T) + dot(B,B) < 1e-12) return N;
+  float invmax = inversesqrt(max(dot(T,T), dot(B,B)));
+  vec3 nrm = (T*invmax)*nmap.x + (B*invmax)*nmap.y + N*nmap.z;
+  float l2 = dot(nrm, nrm);
+  return l2 > 1e-10 ? nrm*inversesqrt(l2) : N;
+}
+float shadowVisibility(vec3 worldPos, vec3 nrm){
+  /* Moon-only PCF: receiver offset along the shading normal, then a 3x3
+     texel kernel (~1.5 texel radius); outside the shadow map -> lit. */
+  if(uShadowEnabled < 0.5) return 1.0;
+  float ndl = clamp(dot(nrm, uMoonDir), 0.0, 1.0);
+  float slope = clamp(1.0 - ndl, 0.0, 1.0);
+  vec3 p = worldPos + nrm * (0.02 + 0.06*slope);
+  vec4 sc = uShadowVP * vec4(p, 1.0);
+  if(sc.w <= 0.0) return 1.0;
+  vec3 uvz = sc.xyz / sc.w * 0.5 + 0.5;
+  if(uvz.x < 0.0 || uvz.x > 1.0 || uvz.y < 0.0 || uvz.y > 1.0 ||
+     uvz.z < 0.0 || uvz.z > 1.0) return 1.0;
+  float bias = clamp(0.0012 + 0.004*slope, 0.0, 0.01);
+  float z = uvz.z - bias;
+  vec2 tx = vec2(uShadowTexel) * 1.5;
+  float vis = 0.0;
+  for(int ix=-1; ix<=1; ix++){
+    for(int iy=-1; iy<=1; iy++){
+      float d = texture(uShadowMap, clamp(uvz.xy + vec2(float(ix), float(iy))*tx, 0.0, 1.0)).x;
+      vis += (z > d) ? 0.0 : 1.0;
+    }
+  }
+  return vis / 9.0;
+}
+void main(){
+  vec4 albedoTex = texture(uMap, vUv);
+  vec3 albedo = albedoTex.rgb * uTint;
+  /* World snow mask (boot prints + scrape trails, materials that opt in
+     via uUseSnowMask): muv maps world XZ into the mask coverage square
+     centred on uMaskOrigin. Upload path flips image rows (uploadTexture),
+     so GL v=1 is image row 0 (the SOUTH edge, v=0 in worldToUV terms):
+     sample vec2(muv.x, 1.0-muv.y) or prints mirror in Z. R = depression
+     density, G = rim density. Depression is relative/multiplicative
+     (darken + blue-shift toward 30%/42%/66% of albedo) so grooves darken
+     on both bright snow and dark ground; an absolute target would
+     brighten dark ground. Rim is a restrained absolute brightening. */
+  if(uMaskOn > 0.5 && uUseSnowMask > 0.5){
+    vec2 muv = (vWorldPos.xz - uMaskOrigin) / max(uMaskCoverage, 1e-4) + 0.5;
+    if(all(greaterThanEqual(muv, vec2(0.0))) && all(lessThan(muv, vec2(1.0)))){
+      vec4 m = texture(uSnowMask, vec2(muv.x, 1.0 - muv.y));
+      float dep = m.r;
+      float rim = m.g;
+      albedo *= mix(vec3(1.0), vec3(0.30, 0.42, 0.66), dep);
+      albedo = mix(albedo, vec3(0.50, 0.60, 0.75), rim*0.22);
+    }
+  }
+  float roughness = clamp(mix(uRoughness, texture(uRoughMap, vUv).g, uHasRough),
+                          0.04, 1.0);
+  float metallic = clamp(uMetallic, 0.0, 1.0);
+  vec3 N = normalize(vNormal);
+  if(!gl_FrontFacing) N = -N;
+  if(uHasNormal > 0.5){
+    vec3 nmap = texture(uNormalMap, vUv).rgb*2.0 - 1.0;
+    nmap.xy *= uNormalScale;
+    N = perturbNormal(N, nmap);
+  }
+  /* FBM snow/ground detail (snow mat4 sparkle=1 and ground mat0
+     useSnowMask=1; stone/rock unaffected). Insertion point: AFTER the
+     mask compositing above and AFTER normal-map perturb, so the wrapped
+     snow diffuse picks up the perturbed N. Three FBM evaluations
+     (center + 2 finite offsets, e=0.45m in world => 1.395 in scaled
+     coords) form a world-space gradient vec3(hx-hc,0,hz-hc). Scale 3.1
+     keeps the grain fine (~0.32m cell) rather than cloudy ~0.7m blotches. */
+  float snowDetail = max(step(0.001, uSnowSparkle), uUseSnowMask);
+  if(snowDetail > 0.5){
+    vec2 sp = vWorldPos.xz * 3.1;
+    float e = 0.45 * 3.1;
+    float hc = snowFBM(sp);
+    float hx = snowFBM(sp + vec2(e, 0.0));
+    float hz = snowFBM(sp + vec2(0.0, e));
+    vec3 grad = vec3(hx - hc, 0.0, hz - hc);
+    N = normalize(N - grad * 0.13);
+    albedo *= (0.965 + 0.07*hc);
+  }
+  vec3 V = normalize(uCamPos - vWorldPos);
+  vec3 F0 = mix(vec3(0.04), albedo, metallic);
+  /* Fake AO (no shadow maps in v1): down-facing + low = darker ambient. */
+  float aoN = 0.80 + 0.20*(N.y*0.5+0.5);
+  float aoH = clamp(0.78 + vWorldPos.y*0.045, 0.62, 1.0);
+  float ao = aoN*aoH;
+  vec3 hemi = mix(uGroundAmbient, uSkyAmbient, N.y*0.5+0.5)
+            * uAmbientIntensity * ao;
+  /* Snow only: bluer hemisphere keeps moon-unlit troughs blue. */
+  if(isSnowMaterial()) hemi *= vec3(0.55, 0.72, 1.05);
+  vec3 col = hemi*(albedo*(1.0-metallic) + F0*(0.25+0.75*metallic));
+  /* GGX D peaks above 1 at low roughness; clamp spec energy so flat
+     tint-only surfaces (cloth tints given as sRGB fractions) don't blow out. */
+  /* Radiance scaled by PI: cancels the /PI in the diffuse term below,
+     keeping GGX D correct while diffuse matches lookdev intensities. */
+  col += directLight(uMoonDir, uMoonColor*uMoonIntensity*PI,
+                     N, V, albedo, roughness, metallic, F0)
+       * shadowVisibility(vWorldPos, N);
+  for(int i=0;i<4;i++){
+    if(i >= uPointCount) break;
+    float inten = uPointIntensity[i];
+    if(inten <= 0.0) continue;
+    vec3 Lp = uPointPos[i] - vWorldPos;
+    float d2 = dot(Lp, Lp);
+    float rng = max(uPointRange[i], 0.001);
+    if(d2 < 1e-6) continue;
+    float d = sqrt(d2);
+    if(d >= rng) continue;
+    float window = 1.0 - d/rng;
+    window *= window;
+    float att = inten * window / (1.0 + d2*(3.0/(rng*rng)));
+    col += directLight(Lp/d, uPointColor[i]*att*PI,
+                       N, V, albedo, roughness, metallic, F0);
+  }
+  /* Spotlights (headlamp cones): point attenuation + cone falloff.
+     Shadows ignored in v1 (no shadowVisibility term). */
+  for(int i=0;i<2;i++){
+    if(i >= uSpotCount) break;
+    vec4 sp = uSpotParam[i];
+    float inten = sp.x;
+    if(inten <= 0.0) continue;
+    float rng = max(sp.y, 0.001);
+    vec3 Lp = uSpotPos[i] - vWorldPos;
+    float d2 = dot(Lp, Lp);
+    if(d2 < 1e-6) continue;
+    float d = sqrt(d2);
+    if(d >= rng) continue;
+    float window = 1.0 - d/rng;
+    window *= window;
+    float att = inten * window / (1.0 + d2*(3.0/(rng*rng)));
+    float cosT = dot(-Lp/d, normalize(uSpotDir[i]));
+    float cone = smoothstep(sp.w, sp.z, cosT);
+    if(cone <= 0.0) continue;
+    col += directLight(Lp/d, uSpotColor[i]*att*cone*PI,
+                       N, V, albedo, roughness, metallic, F0);
+  }
+  /* View-dependent snow sparkle (snow material only). uSnowSparkle>0
+     gates the whole block: for non-snow materials the branch is uniform
+     per draw and the driver skips the hashes entirely. World-space cells
+     keep glints glued to the surface as the camera moves. */
+  if(uSnowSparkle > 0.0){
+    vec3 cell = floor(vWorldPos * 14.0);
+    float h1 = sparkHash(cell + vec3(0.0, 0.0, 0.0));
+    float gate = smoothstep(0.996, 1.0, h1);
+    if(gate > 0.0){
+      float h2 = sparkHash(cell + vec3(19.19, 7.13, 3.71));
+      float h3 = sparkHash(cell + vec3(4.37, 23.11, 9.53));
+      float h4 = sparkHash(cell + vec3(11.31, 2.97, 17.41));
+      /* Cheap moon-visibility replicate (shadow result wasn't saved):
+         faces turned from the moon get no glints. */
+      float moonVis = max(dot(N, uMoonDir), 0.0);
+      /* Wrapped moon side for the glint tint (and to keep faint terminator
+         glints): cool skylight on the shadow side, warm on the lit side. */
+      float wrapMoon = clamp((dot(N, uMoonDir) + 0.35) / 1.35, 0.0, 1.0);
+      if(wrapMoon > 0.0){
+        vec3 nSpark = normalize(N + 0.55 * (vec3(h2, h3, h4) - 0.5) * 2.0);
+        float g = pow(max(dot(reflect(-V, nSpark), uMoonDir), 0.0), 8.0);
+        vec3 moonRad = uMoonColor * uMoonIntensity;
+        vec3 glintTint = mix(vec3(0.45, 0.62, 1.05), vec3(1.0, 0.88, 0.68), wrapMoon);
+        vec3 glint = uSnowSparkle * gate * moonVis * moonRad * (2.5 * g + 0.15) * glintTint;
+        col += min(glint, vec3(1.2));
+      }
+    }
+  }
+  /* Ice sheen: subtle teal grazing fill on unlit ice wall/strip/slabs so
+     they read as translucent ice against the dark navy surroundings.
+     Added in linear HDR space, after all direct/point/spot lighting and
+     snow sparkle, before fog and tonemap. */
+  if(uIceSheen > 0.5){
+    float fres = pow(1.0 - clamp(dot(N, V), 0.0, 1.0), 2.0);
+    col += vec3(0.018, 0.085, 0.125) * (0.45 + 0.55*fres);
+  }
+  float dist = length(uCamPos - vWorldPos);
+  float ff = fogFactorExp2(uFogDensity, dist);
+  /* Fog in linear HDR space before tonemap; Renderer::clear() applies the
+     same ACES+exposure+sRGB to fogColor on CPU, so sky == fogged geometry. */
+  vec3 fogged = mix(col, uFogColor, ff);
+  fragColor = vec4(tonemapOutput(fogged, uExposure), albedoTex.a*uOpacity);
+}
+)GLSL";
+
+const char* kFlatVS = R"GLSL(#version 300 es
+layout(location=0) in vec3 aPos;
+uniform mat4 uModel;
+uniform mat4 uViewProj;
+out vec3 vWorldPos;
+void main(){
+  vec4 wp = uModel * vec4(aPos, 1.0);
+  vWorldPos = wp.xyz;
+  gl_Position = uViewProj * wp;
+}
+)GLSL";
+
+const std::string kFlatFS = std::string(R"GLSL(#version 300 es
+precision highp float;
+uniform vec3 uColor;
+uniform vec3 uCamPos;
+uniform vec3 uFogColor;
+uniform float uFogDensity;
+uniform float uExposure;
+in vec3 vWorldPos;
+out vec4 fragColor;
+)GLSL") + kTonemapChunk + R"GLSL(
+void main(){
+  float dist = length(uCamPos - vWorldPos);
+  float ff = fogFactorExp2(uFogDensity, dist);
+  vec3 fogged = mix(uColor, uFogColor, ff);
+  fragColor = vec4(tonemapOutput(fogged, uExposure), 1.0);
+}
+)GLSL";
+
+/* Post pass: fullscreen triangle from gl_VertexID (no attribs, empty VAO).
+   Works on display values: scene shaders already ACES-tonemapped +
+   sRGB-encoded into the FBO, so this pass only adds bloom, darkens
+   (vignette) and adds grain. No tonemapping here. Bloom is
+   display-referred (post-tonemap) cheap bloom: soft 9-tap bright-pass
+   blur on the copied frame, no HDR buffer or mip chain. */
+const char* kPostVS = R"GLSL(#version 300 es
+out vec2 vUv;
+void main(){
+  vec2 p = vec2(float((gl_VertexID<<1)&2), float(gl_VertexID&2));
+  vUv = p;
+  gl_Position = vec4(p*2.0-1.0, 0.0, 1.0);
+}
+)GLSL";
+
+const char* kPostFS = R"GLSL(#version 300 es
+precision highp float;
+uniform sampler2D uScene;
+uniform vec2 uRes;
+uniform float uTime;
+uniform float uVignette;
+uniform float uGrain;
+uniform float uBloom;
+in vec2 vUv;
+out vec4 fragColor;
+float hash12(vec2 p){
+  vec3 p3 = fract(vec3(p.xyx)*0.1031);
+  p3 += dot(p3, p3.yzx+33.33);
+  return fract((p3.x+p3.y)*p3.z);
+}
+float grainChannel(vec2 px, float frame, float chan){
+  return hash12(px + vec2(chan*17.0, chan*29.0) + vec2(frame*19.19, frame*7.13));
+}
+vec3 brightOf(vec3 rgb){
+  float lum = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+  return rgb * smoothstep(0.55, 0.95, lum);
+}
+void main(){
+  vec4 c = texture(uScene, vUv);
+  vec3 col = c.rgb;
+  if(uBloom > 0.0){
+    vec2 texel = 1.0 / max(uRes, vec2(1.0));
+    /* Weighted 9-tap blur of the bright pass; weights sum to 1.0.
+       The brief's center .25 / edges .10 / corners .05 sum to 0.85, so
+       they are rescaled by 1/0.85 (relative proportions kept): center
+       .294, edges .118, corners .059. Bright-pass is per-tap: a bright
+       neighbor blooms even if the center is dark. */
+    vec3 blur = brightOf(texture(uScene, vUv).rgb) * 0.294;
+    blur += brightOf(texture(uScene, vUv + vec2( 2.0, 0.0)*texel).rgb) * 0.118;
+    blur += brightOf(texture(uScene, vUv + vec2(-2.0, 0.0)*texel).rgb) * 0.118;
+    blur += brightOf(texture(uScene, vUv + vec2(0.0,  2.0)*texel).rgb) * 0.118;
+    blur += brightOf(texture(uScene, vUv + vec2(0.0, -2.0)*texel).rgb) * 0.118;
+    blur += brightOf(texture(uScene, vUv + vec2( 3.0,  3.0)*texel).rgb) * 0.059;
+    blur += brightOf(texture(uScene, vUv + vec2(-3.0,  3.0)*texel).rgb) * 0.059;
+    blur += brightOf(texture(uScene, vUv + vec2( 3.0, -3.0)*texel).rgb) * 0.059;
+    blur += brightOf(texture(uScene, vUv + vec2(-3.0, -3.0)*texel).rgb) * 0.059;
+    col = col + uBloom*blur;
+  }
+  vec2 q = vUv - 0.5;
+  float vg = smoothstep(0.45, 0.95, length(q)*1.42);
+  col *= 1.0 - uVignette*vg;
+  float frame = floor(uTime*24.0);
+  vec2 px = floor(vUv*uRes);
+  col.r += (grainChannel(px, frame, 0.0)-0.5)*uGrain;
+  col.g += (grainChannel(px, frame, 1.0)-0.5)*uGrain;
+  col.b += (grainChannel(px, frame, 2.0)-0.5)*uGrain;
+  fragColor = vec4(clamp(col, 0.0, 1.0), c.a);
+}
+)GLSL";
+
+/* Rolled billboard: the local quad offset (aPos.xy * uSize) is rotated by
+   uRoll in the camera plane before the camera basis is applied. Positive
+   roll rotates +X toward +Y (counterclockwise in the camera-right /
+   camera-up plane); for an elongated quad with sizeX >> sizeY the long
+   axis follows this rotation. uRoll=0 is the legacy unrolled sprite. */
+const char* kSpriteVS = R"GLSL(#version 300 es
+layout(location=0) in vec3 aPos;
+layout(location=2) in vec2 aUv;
+uniform mat4 uViewProj;
+uniform vec3 uCamRight;
+uniform vec3 uCamUp;
+uniform vec3 uCamPos;
+uniform vec3 uCenter;
+uniform vec2 uSize;
+uniform float uRoll;
+uniform float uFogDensity;
+out vec2 vUv;
+out float vFogFade;
+void main(){
+  vec2 p = vec2(aPos.x * uSize.x, aPos.y * uSize.y);
+  float c = cos(uRoll); float s = sin(uRoll);
+  vec2 rp = vec2(c * p.x - s * p.y, s * p.x + c * p.y);
+  vec3 world = uCenter + uCamRight * rp.x + uCamUp * rp.y;
+  float dist = length(uCenter - uCamPos);
+  float d2 = uFogDensity*uFogDensity*dist*dist;
+  vFogFade = clamp(exp(-d2), 0.0, 1.0);
+  vUv = aUv;
+  gl_Position = uViewProj * vec4(world, 1.0);
+}
+)GLSL";
+
+/* Pos-only depth pass. The VS writes clip-space position via
+   uShadowVP*uModel; the FS is empty so fragment depth is implicit
+   gl_FragCoord.z from the interpolated clip position (no gl_FragDepth
+   needed). Winding: pipeline is right-handed with glFrontFace(GL_CCW)
+   (see init()), so the depth pass keeps that same CCW convention;
+   drawDepth also disables culling so winding can never invert the
+   shadow mask. */
+const char* kDepthVS = R"GLSL(#version 300 es
+layout(location=0) in vec3 aPos;
+uniform mat4 uModel;
+uniform mat4 uShadowVP;
+void main(){
+  gl_Position = uShadowVP * uModel * vec4(aPos, 1.0);
+}
+)GLSL";
+
+const char* kDepthFS = R"GLSL(#version 300 es
+precision highp float;
+void main(){}
+)GLSL";
+
+const std::string kSpriteFS = std::string(R"GLSL(#version 300 es
+precision highp float;
+uniform sampler2D uTex;
+uniform vec3 uTint;
+uniform float uOpacity;
+uniform float uExposure;
+in vec2 vUv;
+in float vFogFade;
+out vec4 fragColor;
+)GLSL") + kTonemapChunk + R"GLSL(
+void main(){
+  vec4 t = texture(uTex, vUv);
+  vec3 colDisp = tonemapOutput(t.rgb*uTint, uExposure);
+  /* Additive sprites: fog dims toward black (display-space fog = 0 for
+     pure addition); alpha fade ~= 1-exp2 fog factor for consistency. */
+  float a = t.a * uOpacity * vFogFade;
+  fragColor = vec4(colDisp * vFogFade, a);
+}
+)GLSL";
+
+/* --------------------------- compile helpers ---------------------------- */
+
+GLuint compileShader(GLenum type, const std::string& src, std::string& log,
+                     const char* tag){
+  GLuint sh = glCreateShader(type);
+  if(!sh){ log += tag; log += ": glCreateShader failed\n"; return 0; }
+  const char* srcPtr = src.c_str();
+  glShaderSource(sh, 1, &srcPtr, nullptr);
+  glCompileShader(sh);
+  GLint ok = 0;
+  glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+  if(!ok){
+    GLint len = 0;
+    glGetShaderiv(sh, GL_INFO_LOG_LENGTH, &len);
+    log += tag; log += " compile failed:\n";
+    if(len > 1){
+      std::string info((size_t)len, '\0');
+      glGetShaderInfoLog(sh, len, nullptr, info.data());
+      log += info;
+    }
+    glDeleteShader(sh);
+    return 0;
+  }
+  return sh;
+}
+
+GLuint compileProgram(const std::string& vsSrc, const std::string& fsSrc,
+                      std::string& log, const char* tag){
+  GLuint vs = compileShader(GL_VERTEX_SHADER, vsSrc, log, tag);
+  if(!vs) return 0;
+  GLuint fs = compileShader(GL_FRAGMENT_SHADER, fsSrc, log, tag);
+  if(!fs){ glDeleteShader(vs); return 0; }
+  GLuint prog = glCreateProgram();
+  if(!prog){
+    log += tag; log += ": glCreateProgram failed\n";
+    glDeleteShader(vs); glDeleteShader(fs);
+    return 0;
+  }
+  glAttachShader(prog, vs);
+  glAttachShader(prog, fs);
+  glLinkProgram(prog);
+  glDeleteShader(vs);
+  glDeleteShader(fs);
+  GLint ok = 0;
+  glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+  if(!ok){
+    GLint len = 0;
+    glGetProgramiv(prog, GL_INFO_LOG_LENGTH, &len);
+    log += tag; log += " link failed:\n";
+    if(len > 1){
+      std::string info((size_t)len, '\0');
+      glGetProgramInfoLog(prog, len, nullptr, info.data());
+      log += info;
+    }
+    glDeleteProgram(prog);
+    return 0;
+  }
+  return prog;
+}
+
+GLint uloc(GLuint prog, const char* name){ return glGetUniformLocation(prog, name); }
+
+/* Cached uniform locations. Single Renderer instance assumed (one World);
+   re-init() re-queries everything. */
+struct SolidLocs {
+  GLint viewProj=-1, model=-1, normalMat=-1;
+  GLint tint=-1, roughness=-1, metallic=-1, normalScale=-1;
+  GLint hasNormal=-1, hasRough=-1, opacity=-1, snowSparkle=-1, camPos=-1;
+  GLint moonDir=-1, moonColor=-1, moonIntensity=-1;
+  GLint skyAmbient=-1, groundAmbient=-1, ambientIntensity=-1;
+  GLint fogColor=-1, fogDensity=-1, exposure=-1;
+  GLint pointCount=-1, pointPos=-1, pointColor=-1, pointIntensity=-1, pointRange=-1;
+  GLint spotCount=-1, spotPos=-1, spotDir=-1, spotColor=-1, spotParam=-1;
+  GLint shadowVP=-1, shadowEnabled=-1, shadowTexel=-1;
+  GLint snowMask=-1, maskOrigin=-1, maskCoverage=-1, maskOn=-1, useSnowMask=-1, iceSheen=-1;
+};
+struct DepthLocs {
+  GLint shadowVP=-1, model=-1;
+};
+struct FlatLocs {
+  GLint viewProj=-1, model=-1, color=-1, camPos=-1;
+  GLint fogColor=-1, fogDensity=-1, exposure=-1;
+};
+struct SpriteLocs {
+  GLint viewProj=-1, camRight=-1, camUp=-1, camPos=-1;
+  GLint center=-1, size=-1, roll=-1, tint=-1, opacity=-1, fogDensity=-1, exposure=-1;
+};
+struct PostLocs {
+  GLint scene=-1, res=-1, time=-1, vignette=-1, grain=-1, bloom=-1;
+};
+SolidLocs gSolidLocs;
+FlatLocs gFlatLocs;
+SpriteLocs gSpriteLocs;
+DepthLocs gDepthLocs;
+PostLocs gPostLocs;
+
+/* 1x1 fallbacks (bound when Material has no map of that kind). */
+GLuint gWhiteTex = 0;      /* (255,255,255,255) linear */
+GLuint gFlatNormalTex = 0; /* (128,128,255,255) linear tangent-space flat */
+GLuint gBlackTex = 0;      /* (0,0,0,255) linear: snow-mask fallback —
+                              black, NOT white: R=1 would depress the whole
+                              surface if ever sampled ungated */
+
+GLuint makeSolidTex(uint8_t r, uint8_t g, uint8_t b, uint8_t a){
+  GLuint tex = 0;
+  glGenTextures(1, &tex);
+  if(!tex) return 0;
+  const uint8_t px[4] = {r, g, b, a};
+  glBindTexture(GL_TEXTURE_2D, tex);
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+  glBindTexture(GL_TEXTURE_2D, 0);
+  return tex;
+}
+
+void destroyFallbackTextures(){
+  if(gWhiteTex){ glDeleteTextures(1, &gWhiteTex); gWhiteTex = 0; }
+  if(gFlatNormalTex){ glDeleteTextures(1, &gFlatNormalTex); gFlatNormalTex = 0; }
+  if(gBlackTex){ glDeleteTextures(1, &gBlackTex); gBlackTex = 0; }
+}
+
+void ensureFallbackTextures(){
+  if(!gWhiteTex) gWhiteTex = makeSolidTex(255, 255, 255, 255);
+  if(!gFlatNormalTex) gFlatNormalTex = makeSolidTex(128, 128, 255, 255);
+  if(!gBlackTex) gBlackTex = makeSolidTex(0, 0, 0, 255);
+}
+
+/* ------------------------------ math helpers ---------------------------- */
+
+/* Column-major 4x4 inverse via cofactors. Returns false if singular. */
+bool invertMat4(const float m[16], float inv[16]){
+  float a[4][4];
+  for(int r=0;r<4;r++) for(int c=0;c<4;c++) a[r][c] = m[c*4+r];
+  auto det3 = [](const float x[3][3]){
+    return x[0][0]*(x[1][1]*x[2][2]-x[1][2]*x[2][1])
+         - x[0][1]*(x[1][0]*x[2][2]-x[1][2]*x[2][0])
+         + x[0][2]*(x[1][0]*x[2][1]-x[1][1]*x[2][0]);
+  };
+  float cof[4][4];
+  for(int r=0;r<4;r++) for(int c=0;c<4;c++){
+    float minor[3][3];
+    int ii = 0;
+    for(int i=0;i<4;i++){
+      if(i == r) continue;
+      int jj = 0;
+      for(int j=0;j<4;j++){
+        if(j == c) continue;
+        minor[ii][jj++] = a[i][j];
+      }
+      ii++;
+    }
+    float d = det3(minor);
+    cof[r][c] = ((r+c)&1) ? -d : d;
+  }
+  float det = a[0][0]*cof[0][0] + a[0][1]*cof[0][1]
+            + a[0][2]*cof[0][2] + a[0][3]*cof[0][3];
+  if(std::fabs(det) < 1e-12f) return false;
+  float s = 1.0f/det;
+  for(int r=0;r<4;r++) for(int c=0;c<4;c++) inv[c*4+r] = cof[c][r]*s;
+  return true;
+}
+
+/* Inverse-transpose of model's upper 3x3 (= cofactor matrix / det),
+   written column-major for glUniformMatrix3fv. Identity if degenerate. */
+void normalMatrixFromModel(const Mat4& model, float out9[9]){
+  const float a00=model.m[0], a01=model.m[4], a02=model.m[8];
+  const float a10=model.m[1], a11=model.m[5], a12=model.m[9];
+  const float a20=model.m[2], a21=model.m[6], a22=model.m[10];
+  float c00 =  (a11*a22 - a12*a21);
+  float c01 = -(a10*a22 - a12*a20);
+  float c02 =  (a10*a21 - a11*a20);
+  float c10 = -(a01*a22 - a02*a21);
+  float c11 =  (a00*a22 - a02*a20);
+  float c12 = -(a00*a21 - a01*a20);
+  float c20 =  (a01*a12 - a02*a11);
+  float c21 = -(a00*a12 - a02*a10);
+  float c22 =  (a00*a11 - a01*a10);
+  float det = a00*c00 + a01*c01 + a02*c02;
+  if(std::fabs(det) < 1e-12f){
+    for(int i=0;i<9;i++) out9[i] = 0.f;
+    out9[0] = out9[4] = out9[8] = 1.f;
+    return;
+  }
+  float s = 1.0f/det;
+  /* element (row,col) at out9[col*3+row] */
+  out9[0]=c00*s; out9[1]=c10*s; out9[2]=c20*s;
+  out9[3]=c01*s; out9[4]=c11*s; out9[5]=c21*s;
+  out9[6]=c02*s; out9[7]=c12*s; out9[8]=c22*s;
+}
+
+bool isPow2(int v){ return v > 0 && (v & (v-1)) == 0; }
+
+/* Gribb-Hartmann frustum extraction from a column-major VP (clip = VP*p).
+   Math rows of VP are r_j = {m[j], m[4+j], m[8+j], m[12+j]} (storage is
+   column-major); the 6 clip planes are r3 +/- r_j, normalized by xyz
+   length, stored as (nx,ny,nz,d) with inside = dot(n,p)+d >= 0. Order:
+   left,right,bottom,top,near,far. VP is right-handed GL clip space
+   (lookAt det=+1), so the standard row combinations already face
+   inward — no sign correction. */
+bool extractFrustumPlanes(const Mat4& vp, float out24[24]){
+  const float* m = vp.m;
+  float r[4][4];
+  for(int j=0;j<4;j++){
+    r[j][0]=m[j]; r[j][1]=m[4+j]; r[j][2]=m[8+j]; r[j][3]=m[12+j];
+  }
+  float planes[6][4];
+  for(int k=0;k<4;k++){
+    planes[0][k] = r[3][k] + r[0][k];
+    planes[1][k] = r[3][k] - r[0][k];
+    planes[2][k] = r[3][k] + r[1][k];
+    planes[3][k] = r[3][k] - r[1][k];
+    planes[4][k] = r[3][k] + r[2][k];
+    planes[5][k] = r[3][k] - r[2][k];
+  }
+  for(int p=0;p<6;p++){
+    float nx=planes[p][0], ny=planes[p][1], nz=planes[p][2], d=planes[p][3];
+    float l = std::sqrt(nx*nx+ny*ny+nz*nz);
+    if(l < 1e-12f) return false;
+    out24[p*4+0]=nx/l; out24[p*4+1]=ny/l; out24[p*4+2]=nz/l; out24[p*4+3]=d/l;
+  }
+  return true;
+}
+
+/* Depth-texture + FBO for the shadow map. Try 2048 first, fall back to
+   1024 when the FBO is incomplete (small GPUs / strict llvmpipe limits).
+   Texture is sampled with texture() (no compare mode) in the solid FS. */
+bool makeShadowTarget(unsigned& texOut, unsigned& fboOut, int size){
+  texOut = 0; fboOut = 0;
+  GLuint tex = 0, fbo = 0;
+  glGenTextures(1, &tex);
+  if(!tex) return false;
+  glBindTexture(GL_TEXTURE_2D, tex);
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, size, size, 0,
+               GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, nullptr);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+  glGenFramebuffers(1, &fbo);
+  if(!fbo){ glDeleteTextures(1, &tex); glBindTexture(GL_TEXTURE_2D, 0); return false; }
+  glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, tex, 0);
+  { const GLenum none = GL_NONE; glDrawBuffers(1, &none); }
+  bool ok = (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+  glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  glBindTexture(GL_TEXTURE_2D, 0);
+  if(!ok){ glDeleteTextures(1, &tex); glDeleteFramebuffers(1, &fbo); return false; }
+  texOut = tex; fboOut = fbo;
+  return true;
+}
+
+void destroyShadowTarget(unsigned& tex, unsigned& fbo){
+  if(tex){ glDeleteTextures(1, &tex); tex = 0; }
+  if(fbo){ glDeleteFramebuffers(1, &fbo); fbo = 0; }
+}
+
+float srgbEncodef(float c){
+  c = clampf(c, 0.f, 1.f);
+  if(c <= 0.0031308f) return c*12.92f;
+  return 1.055f*std::pow(c, 0.41666666f) - 0.055f;
+}
+
+} // namespace
+
+/* ------------------------------ textures -------------------------------- */
+
+unsigned uploadTexture(const Image& img, bool srgb){
+  if(img.empty()) return 0;
+  if(img.w <= 0 || img.h <= 0) return 0;
+  GLuint tex = 0;
+  glGenTextures(1, &tex);
+  if(!tex) return 0;
+  glBindTexture(GL_TEXTURE_2D, tex);
+  /* Image rows are top-first; GL UV (0,0) is bottom-left, and the Three.js
+     original used flipY textures — flip rows so image-up == V-up. */
+  std::vector<uint8_t> flipped;
+  const uint8_t* data = img.rgba.data();
+  if(img.h > 1){
+    flipped.resize(img.rgba.size());
+    size_t rowBytes = (size_t)img.w*4;
+    for(int y=0;y<img.h;y++){
+      std::memcpy(&flipped[(size_t)y*rowBytes],
+                  &img.rgba[(size_t)(img.h-1-y)*rowBytes], rowBytes);
+    }
+    data = flipped.data();
+  }
+  GLint internal = srgb ? (GLint)GL_SRGB8_ALPHA8 : (GLint)GL_RGBA8;
+  glTexImage2D(GL_TEXTURE_2D, 0, internal, img.w, img.h, 0,
+               GL_RGBA, GL_UNSIGNED_BYTE, data);
+  flipped.clear();
+  flipped.shrink_to_fit();
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+  if(isPow2(img.w) && isPow2(img.h)){
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    glGenerateMipmap(GL_TEXTURE_2D);
+  }else{
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+  }
+  glBindTexture(GL_TEXTURE_2D, 0);
+  return (unsigned)tex;
+}
+
+void releaseTexture(unsigned& texId){
+  if(texId){
+    GLuint t = (GLuint)texId;
+    glDeleteTextures(1, &t);
+    texId = 0;
+  }
+}
+
+bool replaceTexture(unsigned& texId, const Image& img, bool srgb){
+  unsigned fresh = uploadTexture(img, srgb);
+  if(!fresh) return false; /* old id kept: caller can retry next frame */
+  releaseTexture(texId);
+  texId = fresh;
+  return true;
+}
+
+/* -------------------------------- meshes -------------------------------- */
+
+void GpuMesh::release(){
+  if(vao) glDeleteVertexArrays(1, &vao);
+  if(vbo) glDeleteBuffers(1, &vbo);
+  if(nbo) glDeleteBuffers(1, &nbo);
+  if(uvo) glDeleteBuffers(1, &uvo);
+  if(ibo) glDeleteBuffers(1, &ibo);
+  vao = vbo = nbo = uvo = ibo = 0;
+  indexCount = 0;
+  boundCenter = Vec3{0,0,0};
+  boundRadius = 0.f;
+}
+
+GpuMesh uploadMesh(const Mesh& m){
+  GpuMesh gm;
+  if(m.empty() || m.pos.empty() || m.idx.empty()) return gm;
+  GLuint vao = 0, vbo = 0, nbo = 0, uvo = 0, ibo = 0;
+  glGenVertexArrays(1, &vao);
+  if(!vao) return gm;
+  glBindVertexArray(vao);
+
+  glGenBuffers(1, &vbo);
+  glBindBuffer(GL_ARRAY_BUFFER, vbo);
+  glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(m.pos.size()*3*sizeof(float)),
+               m.pos.data(), GL_STATIC_DRAW);
+  glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 0, nullptr);
+  glEnableVertexAttribArray(0);
+
+  if(!m.nrm.empty()){
+    glGenBuffers(1, &nbo);
+    glBindBuffer(GL_ARRAY_BUFFER, nbo);
+    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(m.nrm.size()*3*sizeof(float)),
+                 m.nrm.data(), GL_STATIC_DRAW);
+    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 0, nullptr);
+    glEnableVertexAttribArray(1);
+  }
+
+  if(!m.uv.empty()){
+    glGenBuffers(1, &uvo);
+    glBindBuffer(GL_ARRAY_BUFFER, uvo);
+    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(m.uv.size()*2*sizeof(float)),
+                 m.uv.data(), GL_STATIC_DRAW);
+    glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+    glEnableVertexAttribArray(2);
+  }
+
+  glGenBuffers(1, &ibo);
+  glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
+  glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)(m.idx.size()*sizeof(uint32_t)),
+               m.idx.data(), GL_STATIC_DRAW);
+
+  glBindBuffer(GL_ARRAY_BUFFER, 0);
+  glBindVertexArray(0);
+
+  gm.vao = vao; gm.vbo = vbo; gm.nbo = nbo; gm.uvo = uvo; gm.ibo = ibo;
+  gm.indexCount = (uint32_t)m.idx.size();
+  /* Local bounding sphere: bbox center, radius = max dist to bbox corners.
+     Big single planes (ground) get a huge radius and always pass the
+     frustum test — intended. */
+  Vec3 mn = m.pos[0], mx = m.pos[0];
+  for(const Vec3& p : m.pos){
+    mn.x = std::min(mn.x, p.x); mn.y = std::min(mn.y, p.y); mn.z = std::min(mn.z, p.z);
+    mx.x = std::max(mx.x, p.x); mx.y = std::max(mx.y, p.y); mx.z = std::max(mx.z, p.z);
+  }
+  gm.boundCenter = (mn + mx) * 0.5f;
+  float r2 = 0.f;
+  for(int cx=0;cx<2;cx++) for(int cy=0;cy<2;cy++) for(int cz=0;cz<2;cz++){
+    Vec3 c{cx?mx.x:mn.x, cy?mx.y:mn.y, cz?mx.z:mn.z};
+    float d2 = (c.x-gm.boundCenter.x)*(c.x-gm.boundCenter.x)
+             + (c.y-gm.boundCenter.y)*(c.y-gm.boundCenter.y)
+             + (c.z-gm.boundCenter.z)*(c.z-gm.boundCenter.z);
+    if(d2 > r2) r2 = d2;
+  }
+  gm.boundRadius = std::sqrt(r2);
+  return gm;
+}
+
+void drawMesh(const GpuMesh& gm){
+  if(!gm.valid() || gm.indexCount == 0) return;
+  glBindVertexArray(gm.vao);
+  glDrawElements(GL_TRIANGLES, (GLsizei)gm.indexCount, GL_UNSIGNED_INT, nullptr);
+  glBindVertexArray(0);
+}
+
+/* ------------------------------- renderer ------------------------------- */
+
+bool Renderer::init(std::string* err){
+  shutdown();
+  std::string log;
+  progSolid  = compileProgram(kSolidVS, kSolidFS, log, "progSolid");
+  if(progSolid) progFlat  = compileProgram(kFlatVS, kFlatFS, log, "progFlat");
+  if(progSolid && progFlat)
+    progSprite = compileProgram(kSpriteVS, kSpriteFS, log, "progSprite");
+  /* Depth pass is optional: a missing depth program disables shadows
+     but must not fail the whole renderer. */
+  if(progSolid && progFlat && progSprite)
+    progDepth = compileProgram(kDepthVS, kDepthFS, log, "progDepth");
+  /* Post pass is likewise optional: drawPost() no-ops without it. */
+  if(progSolid && progFlat && progSprite)
+    progPost = compileProgram(kPostVS, kPostFS, log, "progPost");
+  if(!progSolid || !progFlat || !progSprite){
+    if(err) *err = log;
+    shutdown();
+    return false;
+  }
+  /* Sensible pipeline defaults (draw*() override/restore per-draw state). */
+  glEnable(GL_DEPTH_TEST);
+  glDepthFunc(GL_LESS);
+  glEnable(GL_CULL_FACE);
+  glCullFace(GL_BACK);
+  /* Right-handed pipeline (lookAt det=+1, authored geometry CCW):
+     CCW triangles are front faces. */
+  glFrontFace(GL_CCW);
+  glDisable(GL_BLEND);
+
+  ensureFallbackTextures();
+
+  /* Cache uniform locations. */
+  SolidLocs& S = gSolidLocs;
+  S.viewProj = uloc(progSolid, "uViewProj");
+  S.model = uloc(progSolid, "uModel");
+  S.normalMat = uloc(progSolid, "uNormalMat");
+  S.tint = uloc(progSolid, "uTint");
+  S.roughness = uloc(progSolid, "uRoughness");
+  S.metallic = uloc(progSolid, "uMetallic");
+  S.normalScale = uloc(progSolid, "uNormalScale");
+  S.hasNormal = uloc(progSolid, "uHasNormal");
+  S.hasRough = uloc(progSolid, "uHasRough");
+  S.opacity = uloc(progSolid, "uOpacity");
+  S.snowSparkle = uloc(progSolid, "uSnowSparkle");
+  S.camPos = uloc(progSolid, "uCamPos");
+  S.moonDir = uloc(progSolid, "uMoonDir");
+  S.moonColor = uloc(progSolid, "uMoonColor");
+  S.moonIntensity = uloc(progSolid, "uMoonIntensity");
+  S.skyAmbient = uloc(progSolid, "uSkyAmbient");
+  S.groundAmbient = uloc(progSolid, "uGroundAmbient");
+  S.ambientIntensity = uloc(progSolid, "uAmbientIntensity");
+  S.fogColor = uloc(progSolid, "uFogColor");
+  S.fogDensity = uloc(progSolid, "uFogDensity");
+  S.exposure = uloc(progSolid, "uExposure");
+  S.pointCount = uloc(progSolid, "uPointCount");
+  S.pointPos = uloc(progSolid, "uPointPos[0]");
+  S.pointColor = uloc(progSolid, "uPointColor[0]");
+  S.pointIntensity = uloc(progSolid, "uPointIntensity[0]");
+  S.pointRange = uloc(progSolid, "uPointRange[0]");
+  S.spotCount = uloc(progSolid, "uSpotCount");
+  S.spotPos = uloc(progSolid, "uSpotPos[0]");
+  S.spotDir = uloc(progSolid, "uSpotDir[0]");
+  S.spotColor = uloc(progSolid, "uSpotColor[0]");
+  S.spotParam = uloc(progSolid, "uSpotParam[0]");
+  S.shadowVP = uloc(progSolid, "uShadowVP");
+  S.shadowEnabled = uloc(progSolid, "uShadowEnabled");
+  S.shadowTexel = uloc(progSolid, "uShadowTexel");
+  S.snowMask = uloc(progSolid, "uSnowMask");
+  S.maskOrigin = uloc(progSolid, "uMaskOrigin");
+  S.maskCoverage = uloc(progSolid, "uMaskCoverage");
+  S.maskOn = uloc(progSolid, "uMaskOn");
+  S.useSnowMask = uloc(progSolid, "uUseSnowMask");
+  S.iceSheen = uloc(progSolid, "uIceSheen");
+
+  if(progDepth){
+    gDepthLocs.shadowVP = uloc(progDepth, "uShadowVP");
+    gDepthLocs.model = uloc(progDepth, "uModel");
+  }
+
+  FlatLocs& F = gFlatLocs;
+  F.viewProj = uloc(progFlat, "uViewProj");
+  F.model = uloc(progFlat, "uModel");
+  F.color = uloc(progFlat, "uColor");
+  F.camPos = uloc(progFlat, "uCamPos");
+  F.fogColor = uloc(progFlat, "uFogColor");
+  F.fogDensity = uloc(progFlat, "uFogDensity");
+  F.exposure = uloc(progFlat, "uExposure");
+
+  SpriteLocs& X = gSpriteLocs;
+  X.viewProj = uloc(progSprite, "uViewProj");
+  X.camRight = uloc(progSprite, "uCamRight");
+  X.camUp = uloc(progSprite, "uCamUp");
+  X.camPos = uloc(progSprite, "uCamPos");
+  X.center = uloc(progSprite, "uCenter");
+  X.size = uloc(progSprite, "uSize");
+  X.roll = uloc(progSprite, "uRoll");
+  X.tint = uloc(progSprite, "uTint");
+  X.opacity = uloc(progSprite, "uOpacity");
+  X.fogDensity = uloc(progSprite, "uFogDensity");
+  X.exposure = uloc(progSprite, "uExposure");
+
+  /* Sampler -> texture-unit bindings (program state, set once). */
+  glUseProgram(progSolid);
+  glUniform1i(uloc(progSolid, "uMap"), 0);
+  glUniform1i(uloc(progSolid, "uNormalMap"), 1);
+  glUniform1i(uloc(progSolid, "uRoughMap"), 2);
+  glUniform1i(uloc(progSolid, "uShadowMap"), 3);
+  glUniform1i(uloc(progSolid, "uSnowMask"), 4);
+  /* Shadow target: prefer 2048, fall back to 1024, else shadows off
+     (uShadowEnabled=0 -> fully lit). Never fatal. */
+  shadowReady = false;
+  if(progDepth){
+    if(makeShadowTarget(shadowTex, shadowFBO, 2048)){ shadowSize = 2048; shadowReady = true; }
+    else if(makeShadowTarget(shadowTex, shadowFBO, 1024)){ shadowSize = 1024; shadowReady = true; }
+  }
+  glUseProgram(progSprite);
+  glUniform1i(uloc(progSprite, "uTex"), 0);
+  if(progPost){
+    PostLocs& P = gPostLocs;
+    P.scene = uloc(progPost, "uScene");
+    P.res = uloc(progPost, "uRes");
+    P.time = uloc(progPost, "uTime");
+    P.vignette = uloc(progPost, "uVignette");
+    P.grain = uloc(progPost, "uGrain");
+    P.bloom = uloc(progPost, "uBloom");
+    glUseProgram(progPost);
+    glUniform1i(P.scene, 0);
+    glGenVertexArrays(1, &postVao);
+    if(postVao){ glBindVertexArray(postVao); glBindVertexArray(0); }
+  }
+  glUseProgram(0);
+  return true;
+}
+
+void Renderer::shutdown(){
+  if(progSolid) glDeleteProgram(progSolid);
+  if(progFlat) glDeleteProgram(progFlat);
+  if(progSprite) glDeleteProgram(progSprite);
+  if(progDepth) glDeleteProgram(progDepth);
+  if(progPost) glDeleteProgram(progPost);
+  progSolid = progFlat = progSprite = progDepth = progPost = 0;
+  if(postTex){ glDeleteTextures(1, &postTex); postTex = 0; }
+  postTexW = postTexH = 0;
+  if(postVao){ glDeleteVertexArrays(1, &postVao); postVao = 0; }
+  destroyFallbackTextures();
+  destroyShadowTarget(shadowTex, shadowFBO);
+  shadowSize = 0;
+  shadowReady = false;
+  shadowActive = false;
+  maskTex = 0;
+  maskOriginX = maskOriginZ = 0.f;
+  maskCoverage = 14.f;
+  maskValid = false;
+  frustumValid = false;
+  for(int i=0;i<24;i++) frustumPlanes[i] = 0.f;
+  shadowVP = Mat4::identity();
+  frameViewProj = Mat4::identity();
+  gSolidLocs = SolidLocs{};
+  gFlatLocs = FlatLocs{};
+  gSpriteLocs = SpriteLocs{};
+  gDepthLocs = DepthLocs{};
+  gPostLocs = PostLocs{};
+}
+
+void Renderer::setSnowMask(unsigned tex, float originX, float originZ, float coverage){
+  maskTex = tex;
+  maskOriginX = originX;
+  maskOriginZ = originZ;
+  maskCoverage = coverage;
+  maskValid = (tex != 0 && coverage > 0.f);
+}
+
+void Renderer::setViewport(int w, int h){
+  if(w <= 0 || h <= 0) return;
+  vpW = w; vpH = h;
+  glViewport(0, 0, w, h);
+}
+
+void Renderer::clear(const Vec3& color, float exposure) const{
+  /* Match fogged geometry: ACES + exposure then sRGB-encode the linear
+     fog color, so empty sky/void == fully-fogged silhouettes. */
+  auto aces = [=](float x){ x*=exposure; return clampf((x*(2.51f*x+0.03f))/(x*(2.43f*x+0.59f)+0.14f), 0.f, 1.f); };
+  glClearColor(srgbEncodef(aces(color.x)), srgbEncodef(aces(color.y)), srgbEncodef(aces(color.z)), 1.0f);
+  glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+}
+
+void Renderer::beginFrame(const Mat4& viewProj, const Lights& lights){
+  frameViewProj = viewProj;
+  frustumValid = extractFrustumPlanes(viewProj, frustumPlanes);
+  /* Camera basis/position from inverse viewProj. Columns 0/1 of inv(VP)
+     are proportional to camera right/up (perspective/ortho diagonal maps
+     them by positive scale), column 3 is the camera world position. */
+  float inv[16];
+  Vec3 camPos{0,0,0}, camRight{1,0,0}, camUp{0,1,0};
+  if(invertMat4(viewProj.m, inv)){
+    /* Column 3 of inv(VP) is homogeneous camera pos: divide by w
+       (perspective inv scales it by ~far/near-ish factor). */
+    float w = inv[15];
+    if(std::fabs(w) > 1e-9f) camPos = Vec3{inv[12]/w, inv[13]/w, inv[14]/w};
+    camRight = Vec3{inv[0], inv[1], inv[2]}.normalized();
+    camUp = Vec3{inv[4], inv[5], inv[6]}.normalized();
+  }
+
+  int pc = lights.pointCount;
+  if(pc < 0) pc = 0;
+  if(pc > 4) pc = 4;
+  float ptPos[12] = {0};
+  float ptCol[12] = {0};
+  float ptInt[4] = {0,0,0,0};
+  float ptRange[4] = {1,1,1,1};
+  for(int i=0;i<pc;i++){
+    const Lights::Point& p = lights.points[i];
+    ptPos[i*3+0] = p.pos.x; ptPos[i*3+1] = p.pos.y; ptPos[i*3+2] = p.pos.z;
+    ptCol[i*3+0] = p.color.x; ptCol[i*3+1] = p.color.y; ptCol[i*3+2] = p.color.z;
+    ptInt[i] = p.intensity;
+    ptRange[i] = p.range > 0.f ? p.range : 1.f;
+  }
+
+  int sc = lights.spotCount;
+  if(sc < 0) sc = 0;
+  if(sc > 2) sc = 2;
+  float spPos[6] = {0};
+  float spDir[6] = {0,0,0, 0,0,0};
+  float spCol[6] = {0};
+  float spParam[8] = {0,0,0.88f,0.72f, 0,0,0.88f,0.72f};
+  for(int i=0;i<sc;i++){
+    const Lights::Spot& s = lights.spots[i];
+    spPos[i*3+0] = s.pos.x; spPos[i*3+1] = s.pos.y; spPos[i*3+2] = s.pos.z;
+    Vec3 d = s.dir.length() > 1e-9f ? s.dir.normalized() : Vec3{0,-0.3f,-1}.normalized();
+    spDir[i*3+0] = d.x; spDir[i*3+1] = d.y; spDir[i*3+2] = d.z;
+    spCol[i*3+0] = s.color.x; spCol[i*3+1] = s.color.y; spCol[i*3+2] = s.color.z;
+    spParam[i*4+0] = s.intensity;
+    spParam[i*4+1] = s.range > 0.f ? s.range : 1.f;
+    spParam[i*4+2] = s.cosInner;
+    spParam[i*4+3] = s.cosOuter;
+  }
+
+  if(progSolid){
+    const SolidLocs& S = gSolidLocs;
+    Vec3 moonDir = lights.moonDir.normalized();
+    glUseProgram(progSolid);
+    glUniformMatrix4fv(S.viewProj, 1, GL_FALSE, viewProj.m);
+    glUniform3f(S.camPos, camPos.x, camPos.y, camPos.z);
+    glUniform3f(S.moonDir, moonDir.x, moonDir.y, moonDir.z);
+    glUniform3f(S.moonColor, lights.moonColor.x, lights.moonColor.y, lights.moonColor.z);
+    glUniform1f(S.moonIntensity, lights.moonIntensity);
+    glUniform3f(S.skyAmbient, lights.skyAmbient.x, lights.skyAmbient.y, lights.skyAmbient.z);
+    glUniform3f(S.groundAmbient, lights.groundAmbient.x, lights.groundAmbient.y, lights.groundAmbient.z);
+    glUniform1f(S.ambientIntensity, lights.ambientIntensity);
+    glUniform3f(S.fogColor, lights.fogColor.x, lights.fogColor.y, lights.fogColor.z);
+    glUniform1f(S.fogDensity, lights.fogDensity);
+    glUniform1f(S.exposure, lights.exposure);
+    /* Shadow uniforms: active only when a valid map exists. */
+    glUniformMatrix4fv(S.shadowVP, 1, GL_FALSE, shadowVP.m);
+    glUniform1f(S.shadowEnabled, shadowReady ? 1.f : 0.f);
+    glUniform1f(S.shadowTexel, shadowSize > 0 ? 1.f/(float)shadowSize : 0.f);
+    glUniform1i(S.pointCount, pc);
+    glUniform3fv(S.pointPos, 4, ptPos);
+    glUniform3fv(S.pointColor, 4, ptCol);
+    glUniform1fv(S.pointIntensity, 4, ptInt);
+    glUniform1fv(S.pointRange, 4, ptRange);
+    glUniform1i(S.spotCount, sc);
+    glUniform3fv(S.spotPos, 2, spPos);
+    glUniform3fv(S.spotDir, 2, spDir);
+    glUniform3fv(S.spotColor, 2, spCol);
+    glUniform4fv(S.spotParam, 2, spParam);
+  }
+  if(progFlat){
+    const FlatLocs& F = gFlatLocs;
+    glUseProgram(progFlat);
+    glUniformMatrix4fv(F.viewProj, 1, GL_FALSE, viewProj.m);
+    glUniform3f(F.camPos, camPos.x, camPos.y, camPos.z);
+    glUniform3f(F.fogColor, lights.fogColor.x, lights.fogColor.y, lights.fogColor.z);
+    glUniform1f(F.fogDensity, lights.fogDensity);
+    glUniform1f(F.exposure, lights.exposure);
+  }
+  if(progSprite){
+    const SpriteLocs& X = gSpriteLocs;
+    glUseProgram(progSprite);
+    glUniformMatrix4fv(X.viewProj, 1, GL_FALSE, viewProj.m);
+    glUniform3f(X.camRight, camRight.x, camRight.y, camRight.z);
+    glUniform3f(X.camUp, camUp.x, camUp.y, camUp.z);
+    glUniform3f(X.camPos, camPos.x, camPos.y, camPos.z);
+    glUniform1f(X.fogDensity, lights.fogDensity);
+    glUniform1f(X.exposure, lights.exposure);
+  }
+  glUseProgram(0);
+}
+
+void Renderer::drawSolid(const GpuMesh& gm, const Mat4& model, const Material& mat){
+  if(!gm.valid() || !progSolid) return;
+  const SolidLocs& S = gSolidLocs;
+  glUseProgram(progSolid);
+  glUniformMatrix4fv(S.model, 1, GL_FALSE, model.m);
+  float nm[9];
+  normalMatrixFromModel(model, nm);
+  glUniformMatrix3fv(S.normalMat, 1, GL_FALSE, nm);
+  glUniform3f(S.tint, mat.albedoTint.x, mat.albedoTint.y, mat.albedoTint.z);
+  glUniform1f(S.roughness, mat.roughness);
+  glUniform1f(S.metallic, mat.metallic);
+  glUniform1f(S.normalScale, mat.normalScale);
+  glUniform1f(S.hasNormal, mat.hasNormal ? 1.f : 0.f);
+  glUniform1f(S.hasRough, mat.hasRough ? 1.f : 0.f);
+  glUniform1f(S.opacity, mat.opacity);
+  glUniform1f(S.snowSparkle, mat.snowSparkle);
+  glUniform1f(S.iceSheen, mat.iceSheen);
+  /* Snow mask: per-draw gate (material opt-in AND a valid mask published),
+     frame uniforms from the last setSnowMask call. Black fallback on
+     unit 4 when invalid so the (gated-off) sampler never sees white. */
+  glUniform1f(S.useSnowMask, (mat.useSnowMask && maskValid) ? 1.f : 0.f);
+  glUniform1f(S.maskOn, maskValid ? 1.f : 0.f);
+  glUniform2f(S.maskOrigin, maskOriginX, maskOriginZ);
+  glUniform1f(S.maskCoverage, maskCoverage);
+
+  glActiveTexture(GL_TEXTURE0);
+  glBindTexture(GL_TEXTURE_2D, (mat.hasMap && mat.map) ? mat.map : gWhiteTex);
+  glActiveTexture(GL_TEXTURE1);
+  glBindTexture(GL_TEXTURE_2D, (mat.hasNormal && mat.normal) ? mat.normal : gFlatNormalTex);
+  glActiveTexture(GL_TEXTURE2);
+  glBindTexture(GL_TEXTURE_2D, (mat.hasRough && mat.rough) ? mat.rough : gWhiteTex);
+  glActiveTexture(GL_TEXTURE3);
+  glBindTexture(GL_TEXTURE_2D, shadowReady ? shadowTex : gWhiteTex);
+  glActiveTexture(GL_TEXTURE4);
+  glBindTexture(GL_TEXTURE_2D, (maskValid && maskTex) ? (GLuint)maskTex : gBlackTex);
+  glActiveTexture(GL_TEXTURE0);
+
+  if(mat.additive){
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+    glDepthMask(GL_FALSE);
+  }else if(mat.opacity < 0.999f){
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glDepthMask(GL_FALSE);
+  }else{
+    glDisable(GL_BLEND);
+    glDepthMask(GL_TRUE);
+  }
+  if(mat.doubleSide) glDisable(GL_CULL_FACE);
+  else glEnable(GL_CULL_FACE);
+
+  drawMesh(gm);
+
+  glDepthMask(GL_TRUE);
+  glDisable(GL_BLEND);
+  glEnable(GL_CULL_FACE);
+}
+
+/* ------------------------------ shadow pass ------------------------------ */
+
+bool Renderer::beginShadowPass(const Mat4& shadowVP_){
+  if(!shadowReady || !progDepth || !shadowFBO) return false;
+  shadowVP = shadowVP_;
+  glGetIntegerv(GL_VIEWPORT, savedViewport);
+  glGetIntegerv(GL_FRAMEBUFFER_BINDING, &savedFramebuffer);
+  glBindFramebuffer(GL_FRAMEBUFFER, shadowFBO);
+  glViewport(0, 0, shadowSize, shadowSize);
+  glEnable(GL_DEPTH_TEST);
+  glDepthFunc(GL_LESS);
+  glDepthMask(GL_TRUE);
+  glDisable(GL_BLEND);
+  /* Winding (see kDepthVS note): the pipeline's right-handed
+     glFrontFace(GL_CCW) convention applies; culling is disabled
+     entirely, so the depth render is correct regardless of screen
+     winding and doubles as a back-face depth render (good for
+     shadow acne). */
+  glDisable(GL_CULL_FACE);
+  glClearDepthf(1.0f);
+  glClear(GL_DEPTH_BUFFER_BIT);
+  glUseProgram(progDepth);
+  if(gDepthLocs.shadowVP >= 0)
+    glUniformMatrix4fv(gDepthLocs.shadowVP, 1, GL_FALSE, shadowVP.m);
+  shadowActive = true;
+  return true;
+}
+
+void Renderer::endShadowPass(){
+  if(!shadowActive) return;
+  shadowActive = false;
+  glUseProgram(0);
+  glBindFramebuffer(GL_FRAMEBUFFER, savedFramebuffer);
+  glViewport(savedViewport[0], savedViewport[1], savedViewport[2], savedViewport[3]);
+  glDepthMask(GL_TRUE);
+  glEnable(GL_CULL_FACE);
+  glCullFace(GL_BACK);
+  glFrontFace(GL_CCW);
+  glDisable(GL_BLEND);
+}
+
+void Renderer::drawDepth(const GpuMesh& gm, const Mat4& model){
+  if(!shadowActive || !progDepth || !gm.valid()) return;
+  glUseProgram(progDepth);
+  if(gDepthLocs.model >= 0)
+    glUniformMatrix4fv(gDepthLocs.model, 1, GL_FALSE, model.m);
+  glDepthMask(GL_TRUE);
+  drawMesh(gm);
+}
+
+/* ------------------------------- culling --------------------------------- */
+
+bool Renderer::frustumVisible(const GpuMesh& gm, const Mat4& model) const{
+  if(!frustumValid) return true;
+  if(gm.boundRadius <= 0.f) return true;
+  Vec3 wc = model.transformPoint(gm.boundCenter);
+  /* Radius scale = largest basis-column length (max scale factor). */
+  Vec3 c0{model.m[0], model.m[1], model.m[2]};
+  Vec3 c1{model.m[4], model.m[5], model.m[6]};
+  Vec3 c2{model.m[8], model.m[9], model.m[10]};
+  float s = std::max(c0.length(), std::max(c1.length(), c2.length()));
+  float r = gm.boundRadius * s;
+  for(int p=0;p<6;p++){
+    float nx=frustumPlanes[p*4+0], ny=frustumPlanes[p*4+1];
+    float nz=frustumPlanes[p*4+2], d=frustumPlanes[p*4+3];
+    if(nx*wc.x + ny*wc.y + nz*wc.z + d < -r) return false;
+  }
+  return true;
+}
+
+void Renderer::drawFlat(const GpuMesh& gm, const Mat4& model, const Vec3& color){
+  if(!gm.valid() || !progFlat) return;
+  const FlatLocs& F = gFlatLocs;
+  glUseProgram(progFlat);
+  glUniformMatrix4fv(F.model, 1, GL_FALSE, model.m);
+  glUniform3f(F.color, color.x, color.y, color.z);
+  glDisable(GL_BLEND);
+  glDepthMask(GL_TRUE);
+  glEnable(GL_CULL_FACE);
+  drawMesh(gm);
+}
+
+void Renderer::drawPost(float time, float vignette, float grain, float bloom){
+  if(shadowActive) return; /* never copy the depth-only shadow FBO */
+  if(!progPost || !postVao) return;
+  int W = vpW, H = vpH;
+  if(W <= 0 || H <= 0) return;
+  if(!postTex || postTexW != W || postTexH != H){
+    if(postTex){ glDeleteTextures(1, &postTex); postTex = 0; }
+    GLuint tex = 0;
+    glGenTextures(1, &tex);
+    if(!tex) return;
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, W, H, 0, GL_RGBA,
+                 GL_UNSIGNED_BYTE, nullptr);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    postTex = tex; postTexW = W; postTexH = H;
+  }
+  /* Copy current framebuffer color into postTex (display values). Save
+     the bound FBO, split READ to it for the copy, restore DRAW to it. */
+  int savedFBO = 0;
+  glGetIntegerv(GL_FRAMEBUFFER_BINDING, &savedFBO);
+  glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)savedFBO);
+  glActiveTexture(GL_TEXTURE0);
+  glBindTexture(GL_TEXTURE_2D, postTex);
+  glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, W, H);
+  glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)savedFBO);
+  /* Fullscreen triangle: no depth/blend/cull issues, no depth writes. */
+  glDisable(GL_DEPTH_TEST);
+  glDisable(GL_BLEND);
+  glDisable(GL_CULL_FACE);
+  glDepthMask(GL_FALSE);
+  glUseProgram(progPost);
+  const PostLocs& P = gPostLocs;
+  glUniform1i(P.scene, 0);
+  glUniform2f(P.res, (float)W, (float)H);
+  glUniform1f(P.time, time);
+  glUniform1f(P.vignette, vignette);
+  glUniform1f(P.grain, grain);
+  glUniform1f(P.bloom, bloom);
+  glBindVertexArray(postVao);
+  glDrawArrays(GL_TRIANGLES, 0, 3);
+  glBindVertexArray(0);
+  /* Restore the pipeline's steady-state invariants (mirrors the restores
+     in drawSolid/drawSprite/endShadowPass). Viewport untouched. */
+  glUseProgram(0);
+  glDepthMask(GL_TRUE);
+  glEnable(GL_DEPTH_TEST);
+  glEnable(GL_CULL_FACE);
+  glCullFace(GL_BACK);
+  glFrontFace(GL_CCW);
+}
+
+void Renderer::drawSprite(const GpuMesh& quad, const Vec3& center, float sizeX, float sizeY,
+                          const Vec3& tint, float opacity, unsigned tex){
+  drawSpriteRoll(quad, center, sizeX, sizeY, tint, opacity, tex, 0.0f);
+}
+
+void Renderer::drawSpriteRoll(const GpuMesh& quad, const Vec3& center, float sizeX, float sizeY,
+                              const Vec3& tint, float opacity, unsigned tex, float rollRad){
+  if(!quad.valid() || !progSprite) return;
+  const SpriteLocs& X = gSpriteLocs;
+  glUseProgram(progSprite);
+  glUniform3f(X.center, center.x, center.y, center.z);
+  glUniform2f(X.size, sizeX, sizeY);
+  glUniform1f(X.roll, rollRad);
+  glUniform3f(X.tint, tint.x, tint.y, tint.z);
+  glUniform1f(X.opacity, opacity);
+  glActiveTexture(GL_TEXTURE0);
+  glBindTexture(GL_TEXTURE_2D, tex ? (GLuint)tex : gWhiteTex);
+
+  glEnable(GL_BLEND);
+  glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+  glDepthMask(GL_FALSE);
+  glDisable(GL_CULL_FACE);
+
+  drawMesh(quad);
+
+  glDepthMask(GL_TRUE);
+  glDisable(GL_BLEND);
+  glEnable(GL_CULL_FACE);
+}
+
+} // namespace aa
