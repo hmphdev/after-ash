@@ -8,6 +8,7 @@
 #include <jni.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <string>
 
@@ -16,11 +17,19 @@
 #define AA_LOGI(...) __android_log_print(ANDROID_LOG_INFO, "AfterAsh", __VA_ARGS__)
 #define AA_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "AfterAsh", __VA_ARGS__)
 
+/* Mobile quality tier: render the exact 16:9 lookdev pixel grid offscreen
+   (768x432 = 331k shaded px) and bilinearly blit to the full display.
+   On a 2340x1080 display this is 7.6x fewer shaded fragments than the
+   desktop-resolution path while preserving the chunky lookdev look. */
+constexpr int AA_FBO_W = 768;
+constexpr int AA_FBO_H = 432;
+
 namespace {
 
 aa::World* g_world = nullptr;
 uint64_t g_seed = 12345;
-int g_viewW = 768, g_viewH = 432;
+int g_viewW = 768, g_viewH = 432;   /* display / blit viewport */
+int g_fboW = AA_FBO_W, g_fboH = AA_FBO_H; /* offscreen World FBO */
 
 /* Fullscreen blit (engine FBO colorTex -> GLSurfaceView default framebuffer). */
 EGLContext g_blitContext = EGL_NO_CONTEXT;
@@ -128,7 +137,7 @@ bool initWorld(int w, int h, bool ridge) {
   }
   g_world = new aa::World();
   std::string err;
-  if (!g_world->init(g_viewW, g_viewH, g_seed, &err, ridge)) {
+  if (!g_world->init(g_fboW, g_fboH, g_seed, &err, ridge)) {
     AA_LOGE("World::init failed: %s", err.c_str());
     delete g_world;
     g_world = nullptr;
@@ -136,7 +145,8 @@ bool initWorld(int w, int h, bool ridge) {
     return false;
   }
   g_worldContext = cur;
-  AA_LOGI("World ready %dx%d seed=%llu ridge=%d", g_viewW, g_viewH,
+  AA_LOGI("World ready FBO %dx%d display %dx%d seed=%llu ridge=%d",
+          g_fboW, g_fboH, g_viewW, g_viewH,
           (unsigned long long)g_seed, ridge ? 1 : 0);
   return true;
 }
@@ -163,6 +173,28 @@ Java_com_hmphdev_afterash_NativeEngine_nativeStep(JNIEnv*, jclass,
   bool ridge = ridgeMode == JNI_TRUE;
   if (ridge != g_world->ridgeMode) {
     if (!initWorld(g_viewW, g_viewH, ridge)) return;
+  }
+
+  /* Wall-clock frame pacing: measured between nativeStep calls, so it
+     includes nativeRender and any vsync/UI wait. Ignore long pauses
+     (backgrounding / scene switch) so the rolling average reflects real
+     rendering speed. */
+  using Clock = std::chrono::steady_clock;
+  static Clock::time_point lastFrame = Clock::now();
+  static int frameCount = 0;
+  static double accMs = 0.0;
+  Clock::time_point now = Clock::now();
+  double dtMs = std::chrono::duration<double, std::milli>(now - lastFrame).count();
+  lastFrame = now;
+  if (dtMs > 0.0 && dtMs < 1000.0) {
+    accMs += dtMs;
+    ++frameCount;
+    if (frameCount >= 60) {
+      double avgMs = accMs / frameCount;
+      AA_LOGI("avg frame %.1f ms (%.1f fps)", avgMs, 1000.0 / avgMs);
+      frameCount = 0;
+      accMs = 0.0;
+    }
   }
 
   /* Camera-relative wish vector: moveZ > 0 walks away from the camera,
@@ -207,7 +239,9 @@ Java_com_hmphdev_afterash_NativeEngine_nativeResize(JNIEnv*, jclass,
                                                     jint w, jint h) {
   g_viewW = std::max(1, w);
   g_viewH = std::max(1, h);
-  if (g_world) g_world->gl.resize(g_viewW, g_viewH);
+  /* Never resize the World FBO to display size; keep the capped lookdev grid
+     (HeadlessGL::resize is a no-op when dimensions are unchanged). */
+  if (g_world) g_world->gl.resize(g_fboW, g_fboH);
 }
 
 JNIEXPORT void JNICALL

@@ -140,6 +140,11 @@ struct Renderer {
   bool godRaysReady = false;    /* programs+VAO valid (init); half-res FBOs lazily allocated in drawGodRays */
   bool godRaysDisabled = false; /* FBO/program unavailable: never retry */
   unsigned postTex = 0;
+#ifdef __ANDROID__
+  /* Texture-backed FBO used by drawPost to blit the scene copy on Adreno
+     (avoids glCopyTexSubImage2D from a tiled FBO attachment). */
+  unsigned postFbo = 0;
+#endif
   unsigned postVao = 0;
   int postTexW = 0, postTexH = 0;
   Mat4 shadowVP = Mat4::identity();

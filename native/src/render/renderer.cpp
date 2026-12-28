@@ -255,9 +255,18 @@ float snowFBM(vec2 p){
   float amp = 0.5;
   v += amp * snowValueNoise(p); p = p*2.03 + vec2(17.3, 9.1); amp *= 0.5;
   v += amp * snowValueNoise(p); p = p*2.03 + vec2(17.3, 9.1); amp *= 0.5;
-  v += amp * snowValueNoise(p);
+)GLSL"
+#ifdef __ANDROID__
+  /* Mobile tier: 2 FBM octaves instead of 3 (12 vs 18 sin-hashes per call,
+     evaluated 3x per snow/ground fragment); renormalise by 0.75. */
+  + R"GLSL(  return clamp(v/0.75, 0.0, 1.0);
+)GLSL"
+#else
+  + R"GLSL(  v += amp * snowValueNoise(p);
   return clamp(v/0.875, 0.0, 1.0);
-}
+)GLSL"
+#endif
+  + R"GLSL(}
 /* Screen-space derivative tangent basis (shared by v15 parallax and the
    normal-map perturb below). Returns false on degenerate UVs. */
 bool tangentBasis(vec3 N, out vec3 T, out vec3 B){
@@ -313,7 +322,23 @@ float shadowVisibility(vec3 worldPos, vec3 nrm){
   vec2 tx = vec2(uShadowTexel) * radius;
   float vis = 0.0;
   float wsum = 0.0;
-  for(int ix=-2; ix<=2; ix++){
+)GLSL"
+#ifdef __ANDROID__
+  /* Mobile tier: 3x3 tent PCF (9 taps, weights 2-|i|) instead of 5x5 (25);
+     combined with the 512^2 moon map this cuts shadow traffic ~7x. */
+  + R"GLSL(
+  for(int ix=-1; ix<=1; ix++){
+    float wx = 2.0 - abs(float(ix));
+    for(int iy=-1; iy<=1; iy++){
+      float w = wx * (2.0 - abs(float(iy)));
+      float d = texture(uShadowMap, clamp(uvz.xy + vec2(float(ix), float(iy))*tx, 0.0, 1.0)).x;
+      vis += w * ((z > d) ? 0.0 : 1.0);
+      wsum += w;
+    }
+  }
+)GLSL"
+#else
+  + R"GLSL(  for(int ix=-2; ix<=2; ix++){
     float wx = 3.0 - abs(float(ix));
     for(int iy=-2; iy<=2; iy++){
       float w = wx * (3.0 - abs(float(iy)));
@@ -322,7 +347,9 @@ float shadowVisibility(vec3 worldPos, vec3 nrm){
       wsum += w;
     }
   }
-  return vis / wsum;
+)GLSL"
+#endif
+  + R"GLSL(  return vis / wsum;
 }
 float fireVisibility(vec3 worldPos, vec3 nrm){
   /* v15 fire point-shadow: single wide-angle 2D perspective depth map
@@ -367,9 +394,18 @@ void main(){
   vec3 V = normalize(uCamPos - vWorldPos);
   vec3 T = vec3(1.0, 0.0, 0.0);
   vec3 B = vec3(0.0, 1.0, 0.0);
-  bool hasTB = (uParallaxScale > 0.0 || uHasNormal > 0.5)
+)GLSL"
+#ifdef __ANDROID__
+  + R"GLSL(
+  /* Android: parallax disabled, so tangentBasis only runs for normal maps. */
+  bool hasTB = (uHasNormal > 0.5) ? tangentBasis(N0, T, B) : false;
+)GLSL"
+#else
+  + R"GLSL(  bool hasTB = (uParallaxScale > 0.0 || uHasNormal > 0.5)
              ? tangentBasis(N0, T, B) : false;
-  /* v16 soft ground snow patches: screen-space hash dither cutout
+)GLSL"
+#endif
+  + R"GLSL(  /* v16 soft ground snow patches: screen-space hash dither cutout
      (alpha-to-coverage), depth-write ON, no transparency sorting. Gate is
      uniform per draw so uSoftEdge=0 materials skip the feather entirely. */
   if(uSoftEdge > 0.5){
@@ -378,7 +414,13 @@ void main(){
   }
   vec2 uv = vUv;
   float creviceAO = 1.0;
-  /* v15 cheap height-derived depth (stone/ground): 2-step parallax along
+)GLSL"
+#ifdef __ANDROID__
+  /* Mobile tier: skip the 2 uHeightMap parallax fetches and the v26 stone
+     cavity taps (stoneCav = 1.0 / creviceAO = 1.0), plus their tangent-
+     space derivative math. uParallaxScale is forced to 0 in drawSolid. */
+#else
+  + R"GLSL(  /* v15 cheap height-derived depth (stone/ground): 2-step parallax along
      the view tangent with only 2 uHeightMap taps, plus crevice AO from
      the parallax-corrected height. Gated off completely at scale=0. */
   if(uParallaxScale > 0.0){
@@ -390,7 +432,9 @@ void main(){
     uv = uv - vt * (h1 * uParallaxScale);
     creviceAO = mix(0.62, 1.0, smoothstep(0.15, 0.55, h1));
   }
-  vec4 albedoTex = texture(uMap, uv);
+)GLSL"
+#endif
+  + R"GLSL(  vec4 albedoTex = texture(uMap, uv);
   vec3 albedo = albedoTex.rgb * uTint;
   /* World snow mask (boot prints + scrape trails, materials that opt in
      via uUseSnowMask): muv maps world XZ into the mask coverage square
@@ -721,7 +765,7 @@ void main(){
 }
 )GLSL";
 
-const char* kPostFS = R"GLSL(#version 300 es
+const std::string kPostFS = std::string(R"GLSL(#version 300 es
 precision highp float;
 uniform sampler2D uScene;
 uniform vec2 uRes;
@@ -808,7 +852,19 @@ void main(){
   }
   if(uBloom > 0.0){
     vec2 texel = 1.0 / max(uRes, vec2(1.0));
-    /* Weighted bright-pass blur; weights sum to exactly 1.000. Inner 9
+)GLSL")
+#ifdef __ANDROID__
+  + R"GLSL(
+    /* Mobile tier: 5-tap bright-pass bloom (center .44 + 4 axis .14,
+       weights sum to 1.0) instead of 17 taps; keeps a soft fire/lamp halo. */
+    vec3 blur = brightOf(texture(uScene, vUv).rgb) * 0.44;
+    blur += brightOf(texture(uScene, vUv + vec2( 2.0, 0.0)*texel).rgb) * 0.14;
+    blur += brightOf(texture(uScene, vUv + vec2(-2.0, 0.0)*texel).rgb) * 0.14;
+    blur += brightOf(texture(uScene, vUv + vec2(0.0,  2.0)*texel).rgb) * 0.14;
+    blur += brightOf(texture(uScene, vUv + vec2(0.0, -2.0)*texel).rgb) * 0.14;
+)GLSL"
+#else
+  + R"GLSL(    /* Weighted bright-pass blur; weights sum to exactly 1.000. Inner 9
        taps scaled to 0.84 of v11 (center .248, edges .099, corners .049)
        plus a soft outer halo ring (axis +-6px .025 each, diagonal
        +-10px .015 each, total .16) so fire/headlamp get a gentle halo.
@@ -831,7 +887,9 @@ void main(){
     blur += brightOf(texture(uScene, vUv + vec2(-10.0, 10.0)*texel).rgb) * 0.015;
     blur += brightOf(texture(uScene, vUv + vec2(10.0,-10.0)*texel).rgb) * 0.015;
     blur += brightOf(texture(uScene, vUv + vec2(-10.0,-10.0)*texel).rgb) * 0.015;
-    col = col + uBloom*blur;
+)GLSL"
+#endif
+  + R"GLSL(    col = col + uBloom*blur;
   }
   /* v18 cheap god rays: additive half-res radial shafts with warm tint,
      gated to lum<0.45 so snow/fire/hero never clip. One bilinear tap only
@@ -971,7 +1029,7 @@ void main(){
    fraction along the ray to the source; occluders zero the samples behind
    them). Height-normalised coordinates keep the step isotropic on any
    aspect. Fully deterministic: no time jitter or frame-counter noise. */
-const char* kGodRayBlurFS = R"GLSL(#version 300 es
+const std::string kGodRayBlurFS = std::string(R"GLSL(#version 300 es
 precision highp float;
 uniform sampler2D uOcc;
 uniform vec2 uLightPos;
@@ -981,7 +1039,24 @@ out vec4 fragColor;
 void main(){
   vec2 p = vec2(vUv.x * uAspect, vUv.y);
   vec2 L = vec2(uLightPos.x * uAspect, uLightPos.y);
-  vec2 delta = (L - p) * (0.75 / 14.0);
+)GLSL")
+#ifdef __ANDROID__
+  /* Mobile tier: 7 radial taps (half the 14 desktop taps) over the same
+     0.75 ray length, decay 0.94^2 per step for a comparable falloff. */
+  + R"GLSL(
+  vec2 delta = (L - p) * (0.75 / 7.0);
+  vec2 s = p;
+  float decay = 1.0, sum = 0.0, wsum = 0.0;
+  for(int i = 0; i < 7; ++i){
+    s += delta;
+    if(s.x < 0.0 || s.x > uAspect || s.y < 0.0 || s.y > 1.0) break;
+    sum += texture(uOcc, vec2(s.x / uAspect, s.y)).r * decay;
+    wsum += decay;
+    decay *= 0.8836;
+  }
+)GLSL"
+#else
+  + R"GLSL(  vec2 delta = (L - p) * (0.75 / 14.0);
   vec2 s = p;
   float decay = 1.0, sum = 0.0, wsum = 0.0;
   for(int i = 0; i < 14; ++i){
@@ -991,7 +1066,9 @@ void main(){
     wsum += decay;
     decay *= 0.94;
   }
-  float shaft = sum / max(wsum, 1e-4);
+)GLSL"
+#endif
+  + R"GLSL(  float shaft = sum / max(wsum, 1e-4);
   fragColor = vec4(vec3(shaft), 1.0);
 }
 )GLSL";
@@ -1689,16 +1766,30 @@ bool Renderer::init(std::string* err){
      (uShadowEnabled=0 -> fully lit). Never fatal. */
   shadowReady = false;
   if(progDepth){
+#ifdef __ANDROID__
+    /* Mobile tier: 512^2 moon shadow (16x fewer depth texels than 2048^2),
+       fallback 256; paired with the 3x3 PCF loop above. */
+    if(makeShadowTarget(shadowTex, shadowFBO, 512)){ shadowSize = 512; shadowReady = true; }
+    else if(makeShadowTarget(shadowTex, shadowFBO, 256)){ shadowSize = 256; shadowReady = true; }
+#else
     if(makeShadowTarget(shadowTex, shadowFBO, 2048)){ shadowSize = 2048; shadowReady = true; }
     else if(makeShadowTarget(shadowTex, shadowFBO, 1024)){ shadowSize = 1024; shadowReady = true; }
+#endif
   }
-  /* Fire shadow target: 1024, fallback 512; incomplete FBO simply leaves
-     fire shadows off (uFireShadowEnabled=0). Never fatal. */
+  /* Fire shadow target: incomplete FBO simply leaves fire shadows off
+     (uFireShadowEnabled=0). Never fatal. */
   fireShadowReady = false;
   fireShadowCaptured = false;
   if(progDepth){
+#ifdef __ANDROID__
+    /* Mobile tier: 256^2 fire shadow (16x fewer depth texels than 1024^2),
+       fallback 128. */
+    if(makeShadowTarget(fireShadowTex, fireShadowFBO, 256)){ fireShadowSize = 256; fireShadowReady = true; }
+    else if(makeShadowTarget(fireShadowTex, fireShadowFBO, 128)){ fireShadowSize = 128; fireShadowReady = true; }
+#else
     if(makeShadowTarget(fireShadowTex, fireShadowFBO, 1024)){ fireShadowSize = 1024; fireShadowReady = true; }
     else if(makeShadowTarget(fireShadowTex, fireShadowFBO, 512)){ fireShadowSize = 512; fireShadowReady = true; }
+#endif
   }
   glUseProgram(progSprite);
   glUniform1i(uloc(progSprite, "uTex"), 0);
@@ -1762,6 +1853,9 @@ void Renderer::shutdown(){
   godW = godH = 0;
   godRaysReady = false;
   godRaysDisabled = false;
+#ifdef __ANDROID__
+  if(postFbo){ glDeleteFramebuffers(1, &postFbo); postFbo = 0; }
+#endif
   if(postTex){ glDeleteTextures(1, &postTex); postTex = 0; }
   postTexW = postTexH = 0;
   solidTime = 0.f;
@@ -2009,7 +2103,12 @@ void Renderer::drawSolid(const GpuMesh& gm, const Mat4& model, const Material& m
   /* Height parallax: per-material map overrides the shared default; scale
      is forced to 0 unless a usable height texture exists (default 0.0). */
   unsigned hTex = (mat.hasHeight && mat.height) ? (unsigned)mat.height : heightTex;
+#ifdef __ANDROID__
+  /* Mobile tier: height parallax compiled out of kSolidFS; force scale 0. */
+  glUniform1f(S.parallaxScale, 0.f);
+#else
   glUniform1f(S.parallaxScale, (mat.parallaxScale > 0.f && hTex) ? mat.parallaxScale : 0.f);
+#endif
 
   glActiveTexture(GL_TEXTURE0);
   glBindTexture(GL_TEXTURE_2D, (mat.hasMap && mat.map) ? mat.map : gWhiteTex);
@@ -2218,6 +2317,9 @@ void Renderer::drawPost(float time, float vignette, float grain, float bloom, fl
   if(W <= 0 || H <= 0) return;
   if(!postTex || postTexW != W || postTexH != H){
     if(postTex){ glDeleteTextures(1, &postTex); postTex = 0; }
+#ifdef __ANDROID__
+    if(postFbo){ glDeleteFramebuffers(1, &postFbo); postFbo = 0; }
+#endif
     GLuint tex = 0;
     glGenTextures(1, &tex);
     if(!tex) return;
@@ -2230,15 +2332,31 @@ void Renderer::drawPost(float time, float vignette, float grain, float bloom, fl
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glBindTexture(GL_TEXTURE_2D, 0);
     postTex = tex; postTexW = W; postTexH = H;
+#ifdef __ANDROID__
+    glGenFramebuffers(1, &postFbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, postFbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                           postTex, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+#endif
   }
   /* Copy current framebuffer color into postTex (display values). Save
      the bound FBO, split READ to it for the copy, restore DRAW to it. */
   int savedFBO = 0;
   glGetIntegerv(GL_FRAMEBUFFER_BINDING, &savedFBO);
   glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)savedFBO);
+#ifdef __ANDROID__
+  /* On tiled Adreno GPUs, glCopyTexSubImage2D from an FBO attachment forces
+     a GMEM resolve + texture re-upload; an FBO-to-FBO blit keeps the scene
+     copy entirely in GPU memory (same RGBA8 size/format -> BLIT_FRAMEBUFFER
+     never needs a format conversion). */
+  glBindFramebuffer(GL_DRAW_FRAMEBUFFER, postFbo);
+  glBlitFramebuffer(0, 0, W, H, 0, 0, W, H, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+#else
   glActiveTexture(GL_TEXTURE0);
   glBindTexture(GL_TEXTURE_2D, postTex);
   glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, W, H);
+#endif
   glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)savedFBO);
   /* v18: half-res god-ray passes read the postTex copy and restore our FBO
      and viewport before the main post triangle runs. Do NOT require

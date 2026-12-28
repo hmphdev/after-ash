@@ -4,7 +4,10 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.opengl.GLSurfaceView
+import android.os.Handler
+import android.os.HandlerThread
 import android.view.MotionEvent
+import android.view.SurfaceHolder
 import android.view.View
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
@@ -112,6 +115,39 @@ class AfterAshView(
     private val onStatus: (String) -> Unit
 ) : GLSurfaceView(context) {
 
+    /* 60 Hz frame pacing: request exactly one render per ~16.6 ms vsync
+       interval instead of letting RENDERMODE_CONTINUOUSLY spin redundant
+       frames within a single refresh. No artificial FPS cap below 60 —
+       when a frame is slower than 16.6 ms the next one is requested at once. */
+    companion object {
+        private const val FRAME_INTERVAL_NANOS = 16_600_000L
+    }
+
+    @Volatile private var pumpRunning = false
+    @Volatile private var pumpHandler: Handler? = null
+    private var pumpThread: HandlerThread? = null
+    private val pump = Runnable {
+        if (pumpRunning) requestRender()
+    }
+
+    private fun startPump() {
+        if (pumpRunning && pumpHandler != null) return
+        stopPump()
+        pumpRunning = true
+        val thread = HandlerThread("AfterAshFramePump").apply { start() }
+        pumpThread = thread
+        pumpHandler = Handler(thread.looper)
+        pumpHandler?.post(pump)
+    }
+
+    private fun stopPump() {
+        pumpRunning = false
+        pumpHandler?.removeCallbacksAndMessages(null)
+        pumpHandler = null
+        pumpThread?.quitSafely()
+        pumpThread = null
+    }
+
     private inner class EngineRenderer : GLSurfaceView.Renderer {
         private var ready = false
         private var lastNanos = System.nanoTime()
@@ -125,6 +161,7 @@ class AfterAshView(
             lastNanos = System.nanoTime()
             frames = 0
             accNanos = 0L
+            startPump()
         }
 
         override fun onSurfaceChanged(gl: GL10?, w: Int, h: Int) {
@@ -132,7 +169,8 @@ class AfterAshView(
         }
 
         override fun onDrawFrame(gl: GL10?) {
-            val now = System.nanoTime()
+            val frameStart = System.nanoTime()
+            val now = frameStart
             val elapsed = now - lastNanos
             lastNanos = now
             val dt = min(elapsed / 1_000_000_000f, 0.05f)
@@ -151,6 +189,11 @@ class AfterAshView(
                 frames = 0
                 accNanos = 0L
             }
+            /* Schedule the next vsync: subtract this frame's work so pacing
+               stays at 60 Hz without queuing duplicate renders. */
+            val frameNanos = System.nanoTime() - frameStart
+            val waitMs = ((FRAME_INTERVAL_NANOS - frameNanos) / 1_000_000L).coerceAtLeast(0L)
+            pumpHandler?.postDelayed(pump, waitMs)
         }
     }
 
@@ -158,7 +201,30 @@ class AfterAshView(
         setEGLContextClientVersion(3)
         setEGLConfigChooser(8, 8, 8, 8, 24, 8)
         setRenderer(EngineRenderer())
-        renderMode = RENDERMODE_CONTINUOUSLY
+        renderMode = RENDERMODE_WHEN_DIRTY
         keepScreenOn = true
+    }
+
+    override fun onPause() {
+        stopPump()
+        super.onPause()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        startPump()
+    }
+
+    override fun surfaceDestroyed(holder: SurfaceHolder?) {
+        stopPump()
+        /* nativeShutdown must run on the GL thread while its EGL context is
+           still current; queueEvent delivers it there before teardown. */
+        queueEvent { NativeEngine.nativeShutdown() }
+        super.surfaceDestroyed(holder)
+    }
+
+    override fun onDetachedFromWindow() {
+        stopPump()
+        super.onDetachedFromWindow()
     }
 }
