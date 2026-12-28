@@ -211,8 +211,9 @@ struct Renderer {
      added with weight bloom (0 = off). Grade: softened shadow-floor toe
      + neutral shadow pedestal + blue-cast neutralization + split-tone warm
      highlights (with strictly gated warm highlight boost) / navy shadows.
-      When auroraStrength>0 (setAurora), adds a subtle procedural green/teal
-      sky curtain with violet upper fringe gated to lum<0.18 pixels first.
+      When auroraStrength>0 (setAurora), adds a subtle procedural cold
+      blue-violet sky wisp gated to the uppermost dark sky
+      (lum<0.20..0.30, vUv.y>0.78..0.88) first.
       When godRayStrength>0 (setGodRays) and both half-res ray programs and
       FBOs are complete, two cheap fullscreen passes build occlusion and
       14-tap radial shafts from godRayScreenU/V and drawPost adds them with
