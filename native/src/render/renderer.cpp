@@ -657,6 +657,10 @@ uniform float uBloom;
 uniform float uStipple;
 /* v17 opt-in procedural aurora borealis: 0 = off (bit-identical to v16). */
 uniform float uAurora;
+/* v18 opt-in half-res radial god-ray shafts: 0 = off (bit-identical to v17). */
+uniform sampler2D uGodRayTex;
+uniform vec3 uGodRayTint;
+uniform float uGodRay;
 in vec2 vUv;
 out vec4 fragColor;
 float hash12(vec2 p){
@@ -738,6 +742,17 @@ void main(){
     blur += brightOf(texture(uScene, vUv + vec2(-10.0,-10.0)*texel).rgb) * 0.015;
     col = col + uBloom*blur;
   }
+  /* v18 cheap god rays: additive half-res radial shafts with warm tint,
+     gated to lum<0.45 so snow/fire/hero never clip. One bilinear tap only
+     for dark pixels; the grade/vignette/grain below treat it like the sky. */
+  if(uGodRay > 0.001){
+    float grLum = dot(col, vec3(0.2126, 0.7152, 0.0722));
+    float grGate = 1.0 - smoothstep(0.36, 0.45, grLum);
+    if(grGate > 0.001){
+      float shaft = texture(uGodRayTex, vUv).r;
+      col += uGodRayTint * (shaft * (uGodRay * 0.18 * grGate));
+    }
+  }
   /* Painterly grade (display-referred, after bloom, before vignette/grain):
      1) Softened shadow-floor toe (.77 vs .74) + gentle S-curve + neutral
         shadow pedestal keeps p10 ~14-15 and %<12 ~5 without crushing the
@@ -809,6 +824,67 @@ void main(){
   col.g += (grainChannel(px, frame, 1.0)-0.5)*uGrain;
   col.b += (grainChannel(px, frame, 2.0)-0.5)*uGrain;
   fragColor = vec4(clamp(col, 0.0, 1.0), c.a);
+}
+)GLSL";
+
+/* v18 cheap god rays — pass 1 (half-res occlusion source). Reads the
+   full-res display-space scene copy (postTex), extracts bright warm/light
+   pixels around the projected light source and adds a soft core glow there.
+   Dark sky and arch silhouettes stay exactly 0 so geometry naturally cuts
+   the shafts in pass 2. Pixels outside the radial gate early-out before
+   sampling, so typical cost is well under one tap per half-res pixel. */
+const char* kGodRayOccFS = R"GLSL(#version 300 es
+precision highp float;
+uniform sampler2D uScene;
+uniform vec2 uLightPos;
+uniform float uAspect;
+in vec2 vUv;
+out vec4 fragColor;
+void main(){
+  vec2 d = (vUv - uLightPos) * vec2(uAspect, 1.0);
+  float dist = length(d);
+  /* Gate radius in screen-height units; core glow is negligible past it. */
+  if(dist > 0.62){ fragColor = vec4(0.0, 0.0, 0.0, 1.0); return; }
+  vec3 c = texture(uScene, vUv).rgb;
+  float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
+  float bright = smoothstep(0.42, 0.72, lum);
+  /* Warm firelit pixels weigh full; cold blue snow only 0.45. */
+  float warm = mix(0.45, 1.0, smoothstep(0.95, 1.18, c.r / max(c.b, 1e-3)));
+  float gate = 1.0 - smoothstep(0.16, 0.62, dist);
+  float core = exp(-dist * dist * 85.0) * 0.85;
+  float occ = clamp(bright * warm * gate + core, 0.0, 1.0);
+  fragColor = vec4(vec3(occ), 1.0);
+}
+)GLSL";
+
+/* v18 cheap god rays — pass 2 (half-res 14-tap radial blur). March from each
+   pixel toward uLightPos over 0.75 of the remaining distance with decay
+   0.94^i, normalised by accumulated weight (so a shaft is the visible-light
+   fraction along the ray to the source; occluders zero the samples behind
+   them). Height-normalised coordinates keep the step isotropic on any
+   aspect. Fully deterministic: no time jitter or frame-counter noise. */
+const char* kGodRayBlurFS = R"GLSL(#version 300 es
+precision highp float;
+uniform sampler2D uOcc;
+uniform vec2 uLightPos;
+uniform float uAspect;
+in vec2 vUv;
+out vec4 fragColor;
+void main(){
+  vec2 p = vec2(vUv.x * uAspect, vUv.y);
+  vec2 L = vec2(uLightPos.x * uAspect, uLightPos.y);
+  vec2 delta = (L - p) * (0.75 / 14.0);
+  vec2 s = p;
+  float decay = 1.0, sum = 0.0, wsum = 0.0;
+  for(int i = 0; i < 14; ++i){
+    s += delta;
+    if(s.x < 0.0 || s.x > uAspect || s.y < 0.0 || s.y > 1.0) break;
+    sum += texture(uOcc, vec2(s.x / uAspect, s.y)).r * decay;
+    wsum += decay;
+    decay *= 0.94;
+  }
+  float shaft = sum / max(wsum, 1e-4);
+  fragColor = vec4(vec3(shaft), 1.0);
 }
 )GLSL";
 
@@ -978,12 +1054,17 @@ struct SpriteLocs {
 };
 struct PostLocs {
   GLint scene=-1, res=-1, time=-1, vignette=-1, grain=-1, bloom=-1, stipple=-1, aurora=-1;
+  GLint godRayTex=-1, godRayTint=-1, godRay=-1;
+};
+struct GodRayLocs {
+  GLint scene=-1, occ=-1, lightPos=-1, aspect=-1;
 };
 SolidLocs gSolidLocs;
 FlatLocs gFlatLocs;
 SpriteLocs gSpriteLocs;
 DepthLocs gDepthLocs;
 PostLocs gPostLocs;
+GodRayLocs gGodOccLocs, gGodBlurLocs;
 
 /* 1x1 fallbacks (bound when Material has no map of that kind). */
 GLuint gWhiteTex = 0;      /* (255,255,255,255) linear */
@@ -1146,6 +1227,43 @@ bool makeShadowTarget(unsigned& texOut, unsigned& fboOut, int size){
 void destroyShadowTarget(unsigned& tex, unsigned& fbo){
   if(tex){ glDeleteTextures(1, &tex); tex = 0; }
   if(fbo){ glDeleteFramebuffers(1, &fbo); fbo = 0; }
+}
+
+/* Half-resolution RGBA8 render target for the v18 god-ray ping-pong.
+   LINEAR filtering lets the post pass upsample the shafts with one tap.
+   Caller disables god rays gracefully if the FBO is incomplete. */
+bool makeColorTarget(unsigned& texOut, unsigned& fboOut, int w, int h){
+  texOut = 0; fboOut = 0;
+  /* Preserve the caller's FBO + active-unit texture bindings: this helper
+     can be called lazily from inside drawPost while the caller's FBO is
+     bound as both READ and DRAW. */
+  GLint savedFBO = 0, savedTex = 0;
+  glGetIntegerv(GL_FRAMEBUFFER_BINDING, &savedFBO);
+  glGetIntegerv(GL_TEXTURE_BINDING_2D, &savedTex);
+  GLuint tex = 0, fbo = 0;
+  glGenTextures(1, &tex);
+  if(!tex) return false;
+  glBindTexture(GL_TEXTURE_2D, tex);
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA,
+               GL_UNSIGNED_BYTE, nullptr);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+  glGenFramebuffers(1, &fbo);
+  if(!fbo){
+    glDeleteTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, (GLuint)savedTex);
+    return false;
+  }
+  glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+  bool ok = (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+  glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)savedFBO);
+  glBindTexture(GL_TEXTURE_2D, (GLuint)savedTex);
+  if(!ok){ glDeleteTextures(1, &tex); glDeleteFramebuffers(1, &fbo); return false; }
+  texOut = tex; fboOut = fbo;
+  return true;
 }
 
 /* Shared depth-only pass setup (moon and fire shadow targets). Suspends
@@ -1344,6 +1462,13 @@ bool Renderer::init(std::string* err){
   /* Post pass is likewise optional: drawPost() no-ops without it. */
   if(progSolid && progFlat && progSprite)
     progPost = compileProgram(kPostVS, kPostFS, log, "progPost");
+  /* v18 cheap god rays: two tiny optional programs sharing kPostVS.
+     Failure simply disables shafts; never fatal to init(). */
+  godRaysDisabled = false;
+  if(progPost){
+    progGodOcc  = compileProgram(kPostVS, kGodRayOccFS,  log, "progGodOcc");
+    progGodBlur = compileProgram(kPostVS, kGodRayBlurFS, log, "progGodBlur");
+  }
   if(!progSolid || !progFlat || !progSprite){
     if(err) *err = log;
     shutdown();
@@ -1476,11 +1601,37 @@ bool Renderer::init(std::string* err){
     P.bloom = uloc(progPost, "uBloom");
     P.stipple = uloc(progPost, "uStipple");
     P.aurora = uloc(progPost, "uAurora");
+    P.godRayTex = uloc(progPost, "uGodRayTex");
+    P.godRayTint = uloc(progPost, "uGodRayTint");
+    P.godRay = uloc(progPost, "uGodRay");
     glUseProgram(progPost);
     glUniform1i(P.scene, 0);
+    glUniform1i(P.godRayTex, 1);
+  }
+  if(progGodOcc){
+    gGodOccLocs.scene = uloc(progGodOcc, "uScene");
+    gGodOccLocs.lightPos = uloc(progGodOcc, "uLightPos");
+    gGodOccLocs.aspect = uloc(progGodOcc, "uAspect");
+    glUseProgram(progGodOcc);
+    glUniform1i(gGodOccLocs.scene, 0);
+  }
+  if(progGodBlur){
+    gGodBlurLocs.occ = uloc(progGodBlur, "uOcc");
+    gGodBlurLocs.lightPos = uloc(progGodBlur, "uLightPos");
+    gGodBlurLocs.aspect = uloc(progGodBlur, "uAspect");
+    glUseProgram(progGodBlur);
+    glUniform1i(gGodBlurLocs.occ, 0);
+  }
+  if(progPost || progGodOcc || progGodBlur){
     glGenVertexArrays(1, &postVao);
     if(postVao){ glBindVertexArray(postVao); glBindVertexArray(0); }
   }
+  /* v18: programs + fullscreen VAO are valid here, so god rays are ready;
+     the two half-res FBOs are allocated lazily on first drawGodRays() call.
+     Any missing program/VAO or incomplete FBO clears godRaysReady below /
+     in drawGodRays() and latches godRaysDisabled for a clean fallback. */
+  godRaysReady = (progGodOcc != 0 && progGodBlur != 0 && postVao != 0);
+  godRaysDisabled = !godRaysReady;
   glUseProgram(0);
   return true;
 }
@@ -1491,7 +1642,15 @@ void Renderer::shutdown(){
   if(progSprite) glDeleteProgram(progSprite);
   if(progDepth) glDeleteProgram(progDepth);
   if(progPost) glDeleteProgram(progPost);
+  if(progGodOcc) glDeleteProgram(progGodOcc);
+  if(progGodBlur) glDeleteProgram(progGodBlur);
   progSolid = progFlat = progSprite = progDepth = progPost = 0;
+  progGodOcc = progGodBlur = 0;
+  destroyShadowTarget(godOccTex, godOccFBO);
+  destroyShadowTarget(godBlurTex, godBlurFBO);
+  godW = godH = 0;
+  godRaysReady = false;
+  godRaysDisabled = false;
   if(postTex){ glDeleteTextures(1, &postTex); postTex = 0; }
   postTexW = postTexH = 0;
   solidTime = 0.f;
@@ -1521,6 +1680,8 @@ void Renderer::shutdown(){
   gSpriteLocs = SpriteLocs{};
   gDepthLocs = DepthLocs{};
   gPostLocs = PostLocs{};
+  gGodOccLocs = GodRayLocs{};
+  gGodBlurLocs = GodRayLocs{};
 }
 
 void Renderer::setSnowMask(unsigned tex, float originX, float originZ, float coverage){
@@ -1538,6 +1699,20 @@ void Renderer::setHeightMap(unsigned tex){
 void Renderer::setAurora(float strength){
   /* No GL calls: drawPost uploads uAurora from auroraStrength. */
   auroraStrength = strength > 0.f ? strength : 0.f;
+}
+
+void Renderer::setGodRays(float strength){
+  /* No GL calls: drawPost uploads uGodRay from godRayStrength. */
+  godRayStrength = strength > 0.f ? strength : 0.f;
+}
+
+void Renderer::setGodRayScreenPos(float u, float v){
+  godRayScreenU = u;
+  godRayScreenV = v;
+}
+
+void Renderer::setGodRayTint(const Vec3& tint){
+  godRayTint = tint;
 }
 
 void Renderer::setViewport(int w, int h){
@@ -1842,6 +2017,66 @@ void Renderer::drawFlat(const GpuMesh& gm, const Mat4& model, const Vec3& color)
   drawMesh(gm);
 }
 
+void Renderer::drawGodRays(int W, int H){
+  if(godRayStrength <= 0.f || godRaysDisabled || !progGodOcc || !progGodBlur || !postVao || !postTex) return;
+  int savedFBO = 0, savedVP[4] = {0,0,0,0};
+  glGetIntegerv(GL_FRAMEBUFFER_BINDING, &savedFBO);
+  glGetIntegerv(GL_VIEWPORT, savedVP);
+  int gw = W / 2, gh = H / 2;
+  if(gw < 1) gw = 1;
+  if(gh < 1) gh = 1;
+  /* Lazily size the half-res RGBA8 occlusion/blur ping-pong pair. */
+  if(!godRaysReady || godW != gw || godH != gh){
+    destroyShadowTarget(godOccTex, godOccFBO);
+    destroyShadowTarget(godBlurTex, godBlurFBO);
+    godRaysReady = false;
+    if(!makeColorTarget(godOccTex, godOccFBO, gw, gh) ||
+       !makeColorTarget(godBlurTex, godBlurFBO, gw, gh)){
+      destroyShadowTarget(godOccTex, godOccFBO);
+      destroyShadowTarget(godBlurTex, godBlurFBO);
+      godW = godH = 0;
+      godRaysDisabled = true; /* graceful permanent fallback */
+      glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)savedFBO);
+      return;
+    }
+    godW = gw; godH = gh; godRaysReady = true;
+  }
+  glDisable(GL_DEPTH_TEST);
+  glDisable(GL_BLEND);
+  glDisable(GL_CULL_FACE);
+  glDepthMask(GL_FALSE);
+  glBindVertexArray(postVao);
+  float aspect = (float)W / (float)H;
+  /* Pass 1: half-res bright/warm occlusion from the full-res scene copy. */
+  glUseProgram(progGodOcc);
+  glUniform2f(gGodOccLocs.lightPos, godRayScreenU, godRayScreenV);
+  glUniform1f(gGodOccLocs.aspect, aspect);
+  glActiveTexture(GL_TEXTURE0);
+  glBindTexture(GL_TEXTURE_2D, postTex);
+  glBindFramebuffer(GL_FRAMEBUFFER, godOccFBO);
+  glViewport(0, 0, gw, gh);
+  glDrawArrays(GL_TRIANGLES, 0, 3);
+  /* Pass 2: 14-tap radial blur toward the light source into godBlurTex. */
+  glUseProgram(progGodBlur);
+  glUniform2f(gGodBlurLocs.lightPos, godRayScreenU, godRayScreenV);
+  glUniform1f(gGodBlurLocs.aspect, aspect);
+  glBindTexture(GL_TEXTURE_2D, godOccTex);
+  glBindFramebuffer(GL_FRAMEBUFFER, godBlurFBO);
+  glDrawArrays(GL_TRIANGLES, 0, 3);
+  /* Restore the caller's FBO, viewport and steady-state pipeline invariants. */
+  glBindVertexArray(0);
+  glUseProgram(0);
+  glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)savedFBO);
+  glViewport(savedVP[0], savedVP[1], savedVP[2], savedVP[3]);
+  glActiveTexture(GL_TEXTURE0);
+  glBindTexture(GL_TEXTURE_2D, 0);
+  glDepthMask(GL_TRUE);
+  glEnable(GL_DEPTH_TEST);
+  glEnable(GL_CULL_FACE);
+  glCullFace(GL_BACK);
+  glFrontFace(GL_CCW);
+}
+
 void Renderer::drawPost(float time, float vignette, float grain, float bloom, float stipple){
   if(shadowActive || fireShadowActive) return; /* never copy a depth-only shadow FBO */
   if(!progPost || !postVao) return;
@@ -1871,6 +2106,17 @@ void Renderer::drawPost(float time, float vignette, float grain, float bloom, fl
   glBindTexture(GL_TEXTURE_2D, postTex);
   glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, W, H);
   glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)savedFBO);
+  /* v18: half-res god-ray passes read the postTex copy and restore our FBO
+     and viewport before the main post triangle runs. Do NOT require
+     godRaysReady before calling drawGodRays: on the first frame (including
+     single-frame shot mode) that helper lazily creates the half-res FBOs and
+     sets godRaysReady, so shafts composite on frame 1, not frame 2. */
+  bool godOn = godRayStrength > 0.f && !godRaysDisabled
+            && progGodOcc && progGodBlur && postVao && postTex;
+  if(godOn){
+    drawGodRays(W, H);
+    godOn = godRaysReady; /* false if the half-res FBOs were incomplete */
+  }
   /* Fullscreen triangle: no depth/blend/cull issues, no depth writes. */
   glDisable(GL_DEPTH_TEST);
   glDisable(GL_BLEND);
@@ -1886,6 +2132,12 @@ void Renderer::drawPost(float time, float vignette, float grain, float bloom, fl
   glUniform1f(P.bloom, bloom);
   glUniform1f(P.stipple, stipple);
   glUniform1f(P.aurora, auroraStrength);
+  glUniform1f(P.godRay, godOn ? godRayStrength : 0.f);
+  glUniform3f(P.godRayTint, godRayTint.x, godRayTint.y, godRayTint.z);
+  glActiveTexture(GL_TEXTURE1);
+  glBindTexture(GL_TEXTURE_2D, godOn ? godBlurTex : postTex);
+  glActiveTexture(GL_TEXTURE0);
+  glBindTexture(GL_TEXTURE_2D, postTex);
   glBindVertexArray(postVao);
   glDrawArrays(GL_TRIANGLES, 0, 3);
   glBindVertexArray(0);
