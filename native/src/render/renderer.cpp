@@ -42,11 +42,13 @@ uniform mat3 uNormalMat;
 out vec3 vWorldPos;
 out vec3 vNormal;
 out vec2 vUv;
+out vec3 vLocalPos;
 void main(){
   vec4 wp = uModel * vec4(aPos, 1.0);
   vWorldPos = wp.xyz;
   vNormal = normalize(uNormalMat * aNrm);
   vUv = aUv;
+  vLocalPos = aPos;
   gl_Position = uViewProj * wp;
 }
 )GLSL";
@@ -93,6 +95,12 @@ uniform float uFireShadowTexel;
 /* v15 cheap height-derived depth (stone/ground; uParallaxScale=0 -> unused). */
 uniform sampler2D uHeightMap;
 uniform float uParallaxScale;
+/* v16 opt-in soft ground snow-patch path (uSoftEdge>0.5 only, per draw). */
+uniform float uSoftEdge;
+uniform float uColdMix;
+uniform float uSoftFeather;
+uniform float uSoftPlanar;
+uniform float uTime;
 uniform vec3 uPointPos[4];
 uniform vec3 uPointColor[4];
 uniform float uPointIntensity[4];
@@ -105,6 +113,7 @@ uniform vec4 uSpotParam[2]; /* (intensity, range, cosInner, cosOuter) */
 in vec3 vWorldPos;
 in vec3 vNormal;
 in vec2 vUv;
+in vec3 vLocalPos;
 out vec4 fragColor;
 )GLSL") + kTonemapChunk + R"GLSL(
 float ggxD(float ndh, float roughness){
@@ -130,6 +139,45 @@ const vec3 SNOW_SHADOW_LIN = vec3(0.01774451, 0.04329769, 0.11899368);
 const vec3 SNOW_PEAK_LIN   = vec3(0.54675140, 0.61206560, 0.68141930);
 const float SNOW_PEAK_LUM  = dot(SNOW_PEAK_LIN, vec3(0.2126, 0.7152, 0.0722));
 bool isSnowMaterial(){ return uSnowSparkle > 0.001; }
+/* v16 cold ambient grounding tint: derived from the active sky+ground
+   hemisphere with a small midnight floor so it stays stable across modes,
+   normalized so the blue channel caps at 0.86. At the lookdev ambients
+   (0.050,0.075,0.115)+(0.010,0.012,0.018) this lands ~(0.36,0.55,0.86);
+   mixed at coldMix=0.75 -> ~(0.52,0.66,0.90), darkening and blue-shifting
+   bright snow albedo into moonlit blue-grey without a hardcoded constant. */
+vec3 coldAmbientTint(){
+  vec3 amb = uSkyAmbient + uGroundAmbient + vec3(0.008, 0.012, 0.022);
+  return amb * (0.86 / max(amb.b, 1e-4));
+}
+/* Sin-free 3D hash (Dave Hoskins style) for screen-space ordered dither:
+   stable across GPUs, avoids sin() precision drift on large gl_FragCoord. */
+float hash12(vec3 p3){
+  p3 = fract(p3 * 0.1031);
+  p3 += dot(p3, p3.zyx + 31.32);
+  return fract((p3.x + p3.y) * p3.z);
+}
+/* v16 soft patch coverage in 0..1 (0 at perimeter, 1 at dusted core).
+   Scale-invariant geometric proxies, no per-patch radius uniform needed:
+   - makeRock UVs encode latitude as v = (0.5 + asin(dir.y)/PI)*2, so v=1 is
+     the equator/perimeter and v=2 the pole. Inverting that gives horizontal
+     radius = cos((v-1)*PI/2); 1 - radius is distance inward in radius units.
+   - planar 0..1 UVs (uSoftPlanar>0.5) use 1 - 2*length(uv-0.5).
+   - local height fades the low skirt before the crest.
+   A feather of 0.30 keeps the outer ~30% of the patch stippled and leaves
+   a small opaque dusted core. */
+float softPatchAlpha(){
+  float feather = clamp(uSoftFeather, 0.10, 0.60);
+  float core;
+  if(uSoftPlanar > 0.5){
+    core = 1.0 - clamp(length((vUv - vec2(0.5)) * 2.0), 0.0, 1.0);
+  }else{
+    float lat = clamp(vUv.y - 1.0, 0.0, 1.0) * 1.5707963;
+    core = 1.0 - cos(lat);
+  }
+  float hCore = smoothstep(-0.015, 0.085, vLocalPos.y);
+  core *= mix(0.70, 1.0, hCore);
+  return smoothstep(0.0, feather, core);
+}
 vec3 directLight(vec3 L, vec3 radiance, vec3 N, vec3 V,
                  vec3 albedo, float roughness, float metallic, vec3 F0){
   float ndl = dot(N, L);
@@ -161,6 +209,9 @@ vec3 directLight(vec3 L, vec3 radiance, vec3 N, vec3 V,
        (diffuse cancels via /PI), so divide by PI here: 0.18 is relative
        to the unscaled light color, keeping the rim subtle. */
     vec3 rim = pow(clamp(1.0-ndv, 0.0, 1.0), 3.0) * wrapNdl * 0.18 * (radiance/PI);
+    /* v16: albedo-independent rim also gets the cold night tint on soft patches. */
+    if(uSoftEdge > 0.5)
+      rim *= mix(vec3(1.0), coldAmbientTint(), clamp(uColdMix, 0.0, 1.0));
     return diffuse + spec*radiance*ndlSpec + rim;
   }
   return (kd*albedo/PI + spec) * radiance * ndl;
@@ -309,6 +360,13 @@ void main(){
   vec3 B = vec3(0.0, 1.0, 0.0);
   bool hasTB = (uParallaxScale > 0.0 || uHasNormal > 0.5)
              ? tangentBasis(N0, T, B) : false;
+  /* v16 soft ground snow patches: screen-space hash dither cutout
+     (alpha-to-coverage), depth-write ON, no transparency sorting. Gate is
+     uniform per draw so uSoftEdge=0 materials skip the feather entirely. */
+  if(uSoftEdge > 0.5){
+    float edgeAlpha = softPatchAlpha();
+    if(edgeAlpha < hash12(vec3(gl_FragCoord.xy, mod(uTime, 64.0)))) discard;
+  }
   vec2 uv = vUv;
   float creviceAO = 1.0;
   /* v15 cheap height-derived depth (stone/ground): 2-step parallax along
@@ -389,6 +447,12 @@ void main(){
   /* Crevice AO from height: darkens albedo in mortar seams (affecting both
      direct and ambient) and is multiplied into hemi below. */
   albedo *= mix(0.82, 1.0, creviceAO);
+  /* v16 cold ambient grounding (soft ground snow patches only): multiply
+     albedo by the cold night tint so moon-unlit drifts/caps read as blue-grey
+     snow instead of glowing white against the rock bases. Affects hemi,
+     direct diffuse, snow scatter and F0-consistent shading together. */
+  if(uSoftEdge > 0.5)
+    albedo *= mix(vec3(1.0), coldAmbientTint(), clamp(uColdMix, 0.0, 1.0));
   vec3 F0 = mix(vec3(0.04), albedo, metallic);
   /* Fake AO (supplements moon PCF shadow map): down-facing + low = darker ambient. */
   float aoN = 0.80 + 0.20*(N.y*0.5+0.5);
@@ -466,6 +530,11 @@ void main(){
      per draw and the driver skips the hashes entirely. World-space cells
      keep glints glued to the surface as the camera moves. */
   if(uSnowSparkle > 0.0){
+    /* v16: cool/dim glints on soft ground patches so no bright white
+       pinpoints survive the cold ambient grounding. */
+    vec3 softGlintTint = (uSoftEdge > 0.5)
+      ? mix(vec3(1.0), vec3(0.55, 0.70, 0.95), clamp(uColdMix, 0.0, 1.0))
+      : vec3(1.0);
     /* v15: finer cells (14 -> 16/m) and denser gate (.996..1 -> .993..1,
        0.4% -> 0.7% of cells) for a powdery sparkle without star-dots. */
     vec3 cell = floor(vWorldPos * 16.0);
@@ -489,7 +558,7 @@ void main(){
         /* v12: ~25% dimmer than v11's (2.5*g + 0.15) / cap 1.2 so snow
            reads as fine glints instead of star-like white dots around the
            hero in court shots. */
-        vec3 glint = uSnowSparkle * gate * moonVisDot * moonRad * (1.9 * g + 0.11) * glintTint;
+        vec3 glint = uSnowSparkle * gate * moonVisDot * moonRad * (1.9 * g + 0.11) * glintTint * softGlintTint;
         col += min(glint, vec3(0.95));
       }
       /* v15: fire-lit snow glints (point slot 0), respecting the fire
@@ -506,7 +575,7 @@ void main(){
           float gf = pow(max(dot(reflect(-V, nSpark), Lfn), 0.0), 8.0);
           vec3 fireGlint = uSnowSparkle * gate * max(dot(N, Lfn), 0.0) * visf
                          * uPointColor[0] * attf * (1.9 * gf + 0.11)
-                         * vec3(1.0, 0.86, 0.66);
+                         * vec3(1.0, 0.86, 0.66) * softGlintTint;
           col += min(fireGlint, vec3(0.95));
         }
       }
@@ -586,6 +655,8 @@ uniform float uVignette;
 uniform float uGrain;
 uniform float uBloom;
 uniform float uStipple;
+/* v17 opt-in procedural aurora borealis: 0 = off (bit-identical to v16). */
+uniform float uAurora;
 in vec2 vUv;
 out vec4 fragColor;
 float hash12(vec2 p){
@@ -602,9 +673,44 @@ vec3 brightOf(vec3 rgb){
      (~2.4-3.6 before tonemap) and warm lamp pools still bloom. */
   return rgb * smoothstep(0.42, 0.85, lum);
 }
+/* v17 procedural aurora borealis — analytic screen-space night sky, no
+   geometry/textures. Three cheap sine layers form slow-drifting vertical
+   curtain folds in vec2(uv.x*k + t*drift, uv.y*k); a soft ribbon envelope
+   peaked around uv.y ~0.72..0.90 with tapered wispy vertical striations and
+   a faint violet upper fringe keeps it atmospheric rather than neon. t is
+   stepped to 24fps to match the stipple/grain cadence. */
+vec3 auroraCurtain(vec2 uv, float t){
+  float x = uv.x;
+  float fold = sin(x * 7.3 + t * 0.15) * 0.050
+             + sin(x * 14.7 - t * 0.10 + 1.9) * 0.022
+             + sin(x * 26.1 + t * 0.06 + 0.7) * 0.009;
+  /* Signed vertical distance to the ribbon centre (~0.805 + fold); d>0 is
+     the upper sky edge where the faint violet fringe lives. */
+  float d = uv.y - (0.805 + fold);
+  float ribbon = 1.0 - smoothstep(0.015, 0.215, abs(d));
+  float sway = sin(x * 9.0 + t * 0.12) * 1.6;
+  float rayA = 0.55 + 0.45 * sin(x * 39.0 + sway + t * 0.18);
+  float rayB = 0.62 + 0.38 * sin(x * 83.0 - sway * 0.7 - t * 0.14 + 2.3);
+  float stria = mix(0.28, 1.0, rayA * rayB);
+  float band = smoothstep(0.56, 0.74, uv.y)
+             * (1.0 - smoothstep(0.93, 1.00, uv.y));
+  float mask = ribbon * stria * band;
+  float fringe = smoothstep(0.01, 0.10, d)
+               * (1.0 - smoothstep(0.10, 0.27, d)) * band * (0.45 + 0.55*rayA);
+  return vec3(0.08, 0.55, 0.42) * (0.235 * mask)
+       + vec3(0.18, 0.12, 0.45) * (0.070 * fringe);
+}
 void main(){
   vec4 c = texture(uScene, vUv);
   vec3 col = c.rgb;
+  /* v17: additive display-space aurora on dark sky only. skyGate hits 0 at
+     lum >= 0.18, so bright snow, fire, headlamp beam and hero are untouched. */
+  if(uAurora > 0.001){
+    float skyLum = dot(col, vec3(0.2126, 0.7152, 0.0722));
+    float skyGate = 1.0 - smoothstep(0.135, 0.18, skyLum);
+    float aurTime = floor(uTime*24.0)/24.0;
+    col += auroraCurtain(vUv, aurTime) * (clamp(uAurora, 0.0, 1.25) * skyGate);
+  }
   if(uBloom > 0.0){
     vec2 texel = 1.0 / max(uRes, vec2(1.0));
     /* Weighted bright-pass blur; weights sum to exactly 1.000. Inner 9
@@ -857,6 +963,7 @@ struct SolidLocs {
   GLint fireShadowVP=-1, fireShadowEnabled=-1, fireShadowTexel=-1;
   GLint parallaxScale=-1;
   GLint snowMask=-1, maskOrigin=-1, maskCoverage=-1, maskOn=-1, useSnowMask=-1, iceSheen=-1;
+  GLint softEdge=-1, coldMix=-1, softFeather=-1, softPlanar=-1, time=-1;
 };
 struct DepthLocs {
   GLint shadowVP=-1, model=-1;
@@ -870,7 +977,7 @@ struct SpriteLocs {
   GLint center=-1, size=-1, roll=-1, tint=-1, opacity=-1, fogDensity=-1, exposure=-1;
 };
 struct PostLocs {
-  GLint scene=-1, res=-1, time=-1, vignette=-1, grain=-1, bloom=-1, stipple=-1;
+  GLint scene=-1, res=-1, time=-1, vignette=-1, grain=-1, bloom=-1, stipple=-1, aurora=-1;
 };
 SolidLocs gSolidLocs;
 FlatLocs gFlatLocs;
@@ -1300,6 +1407,11 @@ bool Renderer::init(std::string* err){
   S.maskOn = uloc(progSolid, "uMaskOn");
   S.useSnowMask = uloc(progSolid, "uUseSnowMask");
   S.iceSheen = uloc(progSolid, "uIceSheen");
+  S.softEdge = uloc(progSolid, "uSoftEdge");
+  S.coldMix = uloc(progSolid, "uColdMix");
+  S.softFeather = uloc(progSolid, "uSoftFeather");
+  S.softPlanar = uloc(progSolid, "uSoftPlanar");
+  S.time = uloc(progSolid, "uTime");
 
   if(progDepth){
     gDepthLocs.shadowVP = uloc(progDepth, "uShadowVP");
@@ -1363,6 +1475,7 @@ bool Renderer::init(std::string* err){
     P.grain = uloc(progPost, "uGrain");
     P.bloom = uloc(progPost, "uBloom");
     P.stipple = uloc(progPost, "uStipple");
+    P.aurora = uloc(progPost, "uAurora");
     glUseProgram(progPost);
     glUniform1i(P.scene, 0);
     glGenVertexArrays(1, &postVao);
@@ -1381,6 +1494,7 @@ void Renderer::shutdown(){
   progSolid = progFlat = progSprite = progDepth = progPost = 0;
   if(postTex){ glDeleteTextures(1, &postTex); postTex = 0; }
   postTexW = postTexH = 0;
+  solidTime = 0.f;
   if(postVao){ glDeleteVertexArrays(1, &postVao); postVao = 0; }
   destroyFallbackTextures();
   destroyShadowTarget(shadowTex, shadowFBO);
@@ -1419,6 +1533,11 @@ void Renderer::setSnowMask(unsigned tex, float originX, float originZ, float cov
 
 void Renderer::setHeightMap(unsigned tex){
   heightTex = tex;
+}
+
+void Renderer::setAurora(float strength){
+  /* No GL calls: drawPost uploads uAurora from auroraStrength. */
+  auroraStrength = strength > 0.f ? strength : 0.f;
 }
 
 void Renderer::setViewport(int w, int h){
@@ -1522,6 +1641,9 @@ void Renderer::beginFrame(const Mat4& viewProj, const Lights& lights){
     glUniform3fv(S.spotDir, 2, spDir);
     glUniform3fv(S.spotColor, 2, spCol);
     glUniform4fv(S.spotParam, 2, spParam);
+    /* Wrapped dither phase; material-specific soft uniforms are per-draw only. */
+    solidTime = std::fmod(solidTime + 0.0416667f, 64.f);
+    glUniform1f(S.time, solidTime);
   }
   if(progFlat){
     const FlatLocs& F = gFlatLocs;
@@ -1562,6 +1684,12 @@ void Renderer::drawSolid(const GpuMesh& gm, const Mat4& model, const Material& m
   glUniform1f(S.opacity, mat.opacity);
   glUniform1f(S.snowSparkle, mat.snowSparkle);
   glUniform1f(S.iceSheen, mat.iceSheen);
+  /* v16 soft ground snow patches: uploaded per draw only; all default
+     materials get uSoftEdge=0 and skip the dither + cold tint branches. */
+  glUniform1f(S.softEdge, mat.softEdge ? 1.f : 0.f);
+  glUniform1f(S.coldMix, mat.coldMix);
+  glUniform1f(S.softFeather, mat.softFeather);
+  glUniform1f(S.softPlanar, mat.softPlanar ? 1.f : 0.f);
   /* Snow mask: per-draw gate (material opt-in AND a valid mask published),
      frame uniforms from the last setSnowMask call. Black fallback on
      unit 4 when invalid so the (gated-off) sampler never sees white. */
@@ -1757,6 +1885,7 @@ void Renderer::drawPost(float time, float vignette, float grain, float bloom, fl
   glUniform1f(P.grain, grain);
   glUniform1f(P.bloom, bloom);
   glUniform1f(P.stipple, stipple);
+  glUniform1f(P.aurora, auroraStrength);
   glBindVertexArray(postVao);
   glDrawArrays(GL_TRIANGLES, 0, 3);
   glBindVertexArray(0);
