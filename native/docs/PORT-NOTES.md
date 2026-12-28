@@ -1,7 +1,7 @@
 # Port notes — what carried over from the Three.js prototype, what didn't
 
 Stable decisions only. Version-specific tuning lives in git history /
-LOOKDEV.md.
+LOOKDEV.md and the frozen constants in LOOKDEV-v11.md.
 
 ## Carried over (the actual look)
 - Camera rig values (azimuth/elevation/distance/FOV) and hero-follows rule.
@@ -24,9 +24,10 @@ LOOKDEV.md.
   stone/ground/rock) plus a view-dependent shader sparkle gated
   per material by `Material.snowSparkle` — off unless a material
   opts in.
-- Footprints: alternating boot prints as world-space quads with a
-  displaced-snow texture, generated CPU-side by `FootprintTrail`;
-  `World` owns the texture/mesh GPU upload (see ARCHITECTURE.md).
+- Footprints: alternating boot prints on a `0.55 m` cadence generated
+  CPU-side by `FootprintTrail` (still owns cadence/seed/cull), but v11
+  shades prints through the `SnowMask` RGBA8 density grid on materials
+  0/4 rather than drawing the quad decal mesh (see `LOOKDEV-v11.md`).
 
 ## Deliberately not ported 1:1
 - JS/canvas texture *code* — generators rewritten in C++, values may drift
@@ -36,8 +37,8 @@ LOOKDEV.md.
   title/narration/HUD still land with the windowed build.
 - Touch joystick DOM — replaced by scripted stdin (SCRIPT.md).
 - Per-frame geometry rebuilds (rope tube, banner ripple via CPU normals)
-  — replaced with cheaper equivalents (ribbon segments, static cloth)
-  until the windowed build justifies the cost.
+  — replaced with cheaper equivalents (20 solid box rope segments,
+  static cloth) until the windowed build justifies the cost.
 
 ## When to revisit
 - Softer/multi-light shadows, instanced particles, tube rope, cloth

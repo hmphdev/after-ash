@@ -2,7 +2,8 @@
 
 Reference: IG refs (Ref 1 ruins/campfire, Refs 2–3 Deathzone climb).
 Verified against headless PNGs in `../shots-out/` history (web shots 1–8
-in `/tmp/opencode/shots/` during development).
+in `/tmp/opencode/shots/` during development). For the frozen v11 numeric
+constants see `LOOKDEV-v11.md`; this file stays the mood/gap summary.
 
 ## Camera
 - Low frontal isometric, azimuth ≈ south (+Z) with slight offset,
@@ -32,9 +33,10 @@ in `/tmp/opencode/shots/` during development).
   multi-light shadows are not yet in.
 - Snow/embers drawn as capped billboard subsets (llvmpipe-friendly);
   full instancing later.
-- Rope = flat ribbon segments; tube rope after first PNG review.
+- Rope = 20 solid box segments (not yet a tube); tube rope after first PNG review.
 - Banner cloth is static (no ripple) — banners exist as drawn items,
   but cloth animation has not landed.
-- Snow sparkle and footprints currently read on the ridge/courtyard
-  snow surfaces; deeper snow deformation (real displaced terrain
-  dents under prints) is still future work.
+- Snow sparkle and footprints read on the ridge/courtyard snow surfaces
+  via the world snow mask (the footprint quad decal is no longer drawn);
+  deeper snow deformation (real displaced terrain dents under prints)
+  is still future work.

@@ -2,8 +2,9 @@
 
 This doc records *interfaces and decision rationale* — things that won't
 change when tuning values. Look values themselves live in code
-(`src/game/world.cpp`, `src/render/renderer.hpp` Lights) and in
-`docs/LOOKDEV.md` as ranges tied to screenshots, so they can move.
+(`src/game/world.cpp`, `src/render/renderer.hpp` Lights), in `docs/LOOKDEV.md`
+as ranges tied to screenshots, and frozen per-version in `docs/LOOKDEV-v11.md`,
+so they can move.
 
 ## Modules (dependencies point down)
 
@@ -13,7 +14,7 @@ platform/  headless_gl.hpp/.cpp                  (EGL surfaceless, GLES3)
 assets/    procedural_textures.hpp/.cpp          (core only)
 render/    geometry.hpp/.cpp · renderer.hpp/.cpp (core, assets for upload)
 scene/     environment.hpp/.cpp · figure.hpp/.cpp · ridge.hpp/.cpp ·
-           footprints.hpp/.cpp           (render/geometry)
+           footprints.hpp/.cpp · snowmask.hpp/.cpp  (core, render/geometry)
 game/      world.hpp/.cpp                        (everything below)
 main.cpp   shot runner + stdin script interpreter
 ```
@@ -42,7 +43,10 @@ Rules:
 - `FootprintTrail` (`scene/footprints.hpp`) is geometry-only: it
   generates its texture and world-space quad mesh CPU-side with no GL
   calls, and `World` owns uploading the texture once and re-uploading
-  the mesh whenever the trail dirties.
+  the mesh whenever the trail dirties (the decal mesh is kept but not
+  drawn in v11 — prints shade through `SnowMask`); `SnowMask`
+  (`scene/snowmask.hpp`) is likewise CPU-only, with `World` publishing
+  its RGBA8 density grid to the renderer's snow-mask unit 4.
 
 ## Why surfaceless EGL
 
@@ -60,10 +64,12 @@ and portable to the real engine as-is.
 
 ## Coordinate / facing conventions (do not change casually)
 
-- World: Y-up, meters. Figure front = −Z at yaw 0 (backpack +Z).
-  Yaw 0 faces −Z; movement facing uses `atan2(dx, dz)` (matches
-  Three.js `rotation.y`). Positive X joint rotation swings limbs
-  forward (−Z). These were symptoms of shot-by-shot fixes in the web
+- World: Y-up, meters. Figure front = −Z at yaw 0 (backpack +Z);
+  front = `(−sin yaw, −cos yaw)` and right = `(cos yaw, −sin yaw)`.
+  Yaw 0 faces −Z; movement facing uses `atan2(−dx, −dz)` (matches
+  `figure.cpp`/`footprints.hpp`, not the old Three.js `atan2(dx, dz)`).
+  Positive X joint rotation swings limbs forward (−Z) and knee flexion
+  is negative. These were symptoms of shot-by-shot fixes in the web
   prototype; flipping them re-creates backwards-walk/headlamp bugs.
 - Camera rig: azimuth from +Z (south), elevation, distance, FOV in
   `CameraRig` — these numbers *are* the "IG camera" and are treated

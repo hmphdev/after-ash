@@ -15,7 +15,9 @@ and `script` modes (including `seed`-command rebuilds). Unset — or
 any other value — keeps the default courtyard scene. Positional CLI
 arguments are unchanged.
 
-Commands (one per line, `#` comments):
+Commands (one per line, `#` comments; frozen v11 shot recipes and constants
+live in `LOOKDEV-v11.md`; `walkrel` appears in `main.cpp`'s header comment
+but is not implemented in the dispatcher):
 
 | command | effect |
 |---|---|
