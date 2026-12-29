@@ -1,7 +1,8 @@
 /* JNI bridge for com.hmphdev.afterash.NativeEngine.
    All calls happen on GLSurfaceView's render thread, where an EGL GLES3 context
-   is already current. World renders into HeadlessGL's offscreen FBO; nativeRender
-   blits that exact texture to the default framebuffer. */
+   is already current. World renders into HeadlessGL's offscreen FBO at the same
+   grid size as the fixed-size EGL surface; nativeRender blits that texture to
+   the default framebuffer and SurfaceFlinger scales it to the display. */
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
 #include <android/log.h>
@@ -12,27 +13,35 @@
 #include <cmath>
 #include <cstdlib>
 #include <string>
+#if __has_include(<sys/system_properties.h>)
 #include <sys/system_properties.h>
+#else
+/* Host-side syntax-check stubs may omit the NDK property header. */
+extern "C" int __system_property_get(const char*, char*);
+#endif
 
 #include "game/world.hpp"
 
 #define AA_LOGI(...) __android_log_print(ANDROID_LOG_INFO, "AfterAsh", __VA_ARGS__)
 #define AA_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "AfterAsh", __VA_ARGS__)
 
-/* Mobile quality tier: render a 16:9 offscreen grid and bilinearly blit to
-   the full display. Default 640x360 (230k shaded px, 44% fewer fragments than
-   768x432); override width at runtime via
+/* Mobile quality tier: render a 16:9 offscreen grid that matches the EGL
+   surface size (AfterAshView.kt calls SurfaceHolder.setFixedSize with the same
+   dimensions), so SurfaceFlinger upscales to the 2340x1080 display in hardware
+   for free and the final blit writes only 187k pixels instead of 2.53M.
+   Default 576x324; override width at runtime via
    `adb shell setprop debug.afterash.fbo_w 512` (clamp 320..1024,
-   height = w*9/16) with no rebuild or app restart. */
-constexpr int AA_FBO_W = 640;
-constexpr int AA_FBO_H = 360;
+   height = w*9/16). AfterAshView polls the same prop and re-fixed-sizes the
+   surface on the UI thread, so live changes stay 1:1 with the FBO. */
+constexpr int AA_FBO_W = 576;
+constexpr int AA_FBO_H = 324;
 
 namespace {
 
 aa::World* g_world = nullptr;
 uint64_t g_seed = 12345;
-int g_viewW = 768, g_viewH = 432;   /* display / blit viewport */
-int g_fboW = AA_FBO_W, g_fboH = AA_FBO_H; /* offscreen World FBO */
+int g_viewW = AA_FBO_W, g_viewH = AA_FBO_H; /* actual EGL surface / blit viewport */
+int g_fboW = AA_FBO_W, g_fboH = AA_FBO_H;   /* offscreen World FBO */
 
 int fboWidthFromProp() {
   char buf[128] = {0};
@@ -43,6 +52,15 @@ int fboWidthFromProp() {
       return (int)w;
   }
   return AA_FBO_W;
+}
+
+/* GPU-synchronising glFinish() is diagnostic only; gate it behind
+   `adb shell setprop debug.afterash.profile 1` so production frames let the
+   CPU and GPU overlap. */
+bool profilingEnabled() {
+  char buf[16] = {0};
+  return __system_property_get("debug.afterash.profile", buf) > 0 &&
+         buf[0] == '1' && buf[1] == '\0';
 }
 
 /* Re-read the property and apply a live FBO resize when it changed. */
@@ -176,7 +194,7 @@ bool initWorld(int w, int h, bool ridge) {
     return false;
   }
   g_worldContext = cur;
-  AA_LOGI("World ready FBO %dx%d display %dx%d seed=%llu ridge=%d",
+  AA_LOGI("World ready FBO %dx%d surface %dx%d seed=%llu ridge=%d",
           g_fboW, g_fboH, g_viewW, g_viewH,
           (unsigned long long)g_seed, ridge ? 1 : 0);
   return true;
@@ -244,25 +262,27 @@ Java_com_hmphdev_afterash_NativeEngine_nativeStep(JNIEnv*, jclass,
   s.lampOn = lampOn == JNI_TRUE;
   s.warm = 0.f;
 #ifdef __ANDROID__
-  /* Diagnostic profiling: glFinish() gives honest GPU completion time, so
-     aggregate ~30 frames before printing (never stall/print every frame). */
-  using Clock = std::chrono::steady_clock;
-  static Clock::time_point stepStart;
+  /* Optional profiling: glFinish() gives honest GPU completion time but
+     serialises CPU and GPU, so aggregate ~30 frames only when requested. */
+  const bool profile = profilingEnabled();
+  Clock::time_point stepStart;
+  if (profile) stepStart = Clock::now();
   static double stepSumMs = 0.0;
   static int stepCount = 0;
-  stepStart = Clock::now();
 #endif
   /* applyScript sets pose/movement/lamp; stepAndDraw substeps advance()
      internally, so do not call advance() separately. */
   g_world->applyScript(s, dt);
   g_world->stepAndDraw(dt);
 #ifdef __ANDROID__
-  glFinish();
-  stepSumMs += std::chrono::duration<double, std::milli>(Clock::now() - stepStart).count();
-  if (++stepCount >= 30) {
-    AA_LOGI("step total %.1f ms", stepSumMs / stepCount);
-    stepCount = 0;
-    stepSumMs = 0.0;
+  if (profile) {
+    glFinish();
+    stepSumMs += std::chrono::duration<double, std::milli>(Clock::now() - stepStart).count();
+    if (++stepCount >= 30) {
+      AA_LOGI("step total %.1f ms", stepSumMs / stepCount);
+      stepCount = 0;
+      stepSumMs = 0.0;
+    }
   }
 #endif
 }
@@ -272,10 +292,24 @@ Java_com_hmphdev_afterash_NativeEngine_nativeRender(JNIEnv*, jclass) {
   if (!g_world || !g_world->gl.fbo || !ensureBlit()) return;
 #ifdef __ANDROID__
   using Clock = std::chrono::steady_clock;
+  const bool profile = profilingEnabled();
+  Clock::time_point blitStart;
+  if (profile) blitStart = Clock::now();
   static double blitSumMs = 0.0;
   static int blitCount = 0;
-  Clock::time_point blitStart = Clock::now();
 #endif
+  /* Always blit into the actual default framebuffer: with
+     SurfaceHolder.setFixedSize it is the ~576x324 EGL surface, not the
+     2340x1080 display, so SurfaceFlinger does the upscale for free. */
+  EGLDisplay dpy = eglGetCurrentDisplay();
+  EGLSurface surf = eglGetCurrentSurface(EGL_DRAW);
+  EGLint sw = 0, sh = 0;
+  if (dpy != EGL_NO_DISPLAY && surf != EGL_NO_SURFACE &&
+      eglQuerySurface(dpy, surf, EGL_WIDTH, &sw) &&
+      eglQuerySurface(dpy, surf, EGL_HEIGHT, &sh) && sw > 0 && sh > 0) {
+    g_viewW = sw;
+    g_viewH = sh;
+  }
   glBindFramebuffer(GL_FRAMEBUFFER, 0);
   glViewport(0, 0, g_viewW, g_viewH);
   glDisable(GL_DEPTH_TEST);
@@ -289,12 +323,14 @@ Java_com_hmphdev_afterash_NativeEngine_nativeRender(JNIEnv*, jclass) {
   glDrawArrays(GL_TRIANGLES, 0, 3);
   glBindVertexArray(0);
 #ifdef __ANDROID__
-  glFinish();
-  blitSumMs += std::chrono::duration<double, std::milli>(Clock::now() - blitStart).count();
-  if (++blitCount >= 30) {
-    AA_LOGI("blit %.1f ms", blitSumMs / blitCount);
-    blitCount = 0;
-    blitSumMs = 0.0;
+  if (profile) {
+    glFinish();
+    blitSumMs += std::chrono::duration<double, std::milli>(Clock::now() - blitStart).count();
+    if (++blitCount >= 30) {
+      AA_LOGI("blit %.1f ms", blitSumMs / blitCount);
+      blitCount = 0;
+      blitSumMs = 0.0;
+    }
   }
 #endif
 }
@@ -305,8 +341,9 @@ Java_com_hmphdev_afterash_NativeEngine_nativeResize(JNIEnv*, jclass,
   g_viewW = std::max(1, w);
   g_viewH = std::max(1, h);
   refreshFboSize();
-  /* Never resize the World FBO to display size; keep the capped lookdev grid
-     (HeadlessGL::resize is a no-op when dimensions are unchanged). */
+  /* Never resize the World FBO to display size; keep the lookdev grid that
+     matches the fixed-size EGL surface (HeadlessGL::resize is a no-op when
+     dimensions are unchanged). */
   if (g_world) g_world->gl.resize(g_fboW, g_fboH);
 }
 
