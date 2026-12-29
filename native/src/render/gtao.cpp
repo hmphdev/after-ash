@@ -117,9 +117,12 @@ float aaGtaoFactor(highp vec2 fragCoord, highp vec3 cameraPos,
 #endif
   vec2 aoUv = fragCoord * uAoInvSize;
   float ao = texture(uAo, aoUv).r;
+  /* w16-shading: deepen tight crevice occlusion without darkening open
+     surfaces (ao~1 stays ~1); 2 mads, zero extra fetches. */
+  float crevice = mix(ao, ao * ao, 0.45);
   float dist = length(worldPos - cameraPos);
   float k = clamp(strength, 0.0, 1.0) * (1.0 - smoothstep(45.0, 60.0, dist));
-  return mix(1.0, ao, k);
+  return mix(1.0, crevice, k);
 }
 )GLSL";
 

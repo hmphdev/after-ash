@@ -252,7 +252,7 @@ vec3 directLight(vec3 L, vec3 radiance, vec3 N, vec3 V,
     float G = ggxG1(ndv, roughness)*ggxG1(ndlSpec, roughness);
     F = F0 + (vec3(1.0)-F0)*pow(1.0-vdh, 5.0);
     spec = (D*G)*F / max(4.0*ndv*ndlSpec, 1e-4);
-    spec = min(spec, vec3(1.5)) * specMul; /* fire-light GGX spikes on smooth cloth read as white blobs */
+    spec = min(spec, vec3(1.20)) * specMul; /* w16-shading: restrained GGX peak (no blown highlights on ice/metal) */
   }
   vec3 kd = (vec3(1.0)-F)*(1.0-metallic);
   if(snow){
@@ -344,7 +344,7 @@ vec3 snowScatter(vec3 L, vec3 radiance, vec3 N, vec3 albedo){
   float wrap = clamp((ndl + 0.35)/1.35, 0.0, 1.0);
   float terminator = wrap * (1.0 - clamp(ndl, 0.0, 1.0));
   vec3 subTint = mix(vec3(0.55, 0.72, 1.05), vec3(1.0), 0.35);
-  return albedo * (radiance/PI) * terminator * 0.25 * subTint;
+  return albedo * (radiance/PI) * terminator * 0.28 * subTint;
 }
 float shadowVisibility(vec3 worldPos, vec3 nrm){
   /* v15 moon PCF: 5x5 separable tent (weights 1,2,3,2,1 in each axis),
@@ -486,7 +486,7 @@ void main(){
     vec2 uv1 = uv - vt * (h0 * uParallaxScale);
     float h1 = texture(uHeightMap, uv1).r;
     uv = uv - vt * (h1 * uParallaxScale);
-    creviceAO = mix(0.62, 1.0, smoothstep(0.15, 0.55, h1));
+    creviceAO = mix(0.36, 1.0, smoothstep(0.10, 0.62, h1));
   }
 )GLSL"
 #endif
@@ -518,11 +518,47 @@ void main(){
   float roughness = clamp(mix(uRoughness, texture(uRoughMap, uv).g, uHasRough),
                           0.04, 1.0);
   float metallic = clamp(uMetallic, 0.0, 1.0);
+  /* w16-shading: world-space macro breakup (biome-neutral dirt/dust drift on
+     tiled PBR surfaces). Gated to textured PBR (normal+rough maps) so
+     untextured cloth/figures, skin and iron are untouched. Two low-frequency
+     value-noise octaves (~4 m / ~1.8 m) break tile repetition in albedo and
+     roughness without any new texture unit or uniform. */
+  float macroVar = 1.0;
+  float microGrain = 1.0;
+  if(uHasRough > 0.5){
+    vec2 mp = vWorldPos.xz * 0.24 + vec2(vWorldPos.y * 0.17, -vWorldPos.y * 0.13);
+    float m0 = snowValueNoise(mp);
+    float m1 = snowValueNoise(mp * 2.3 + vec2(9.7, 4.1));
+    float m = m0 * 0.65 + m1 * 0.35;
+    macroVar = 0.86 + 0.28 * m;
+    roughness = clamp(roughness + (m - 0.5) * 0.16, 0.04, 1.0);
+  }
   vec3 N = N0;
   if(uHasNormal > 0.5){
-    vec3 nmap = texture(uNormalMap, uv).rgb*2.0 - 1.0;
-    nmap.xy *= uNormalScale;
-    if(hasTB) N = perturbNormal(N, nmap, T, B);
+    vec3 nBase = texture(uNormalMap, uv).rgb * 2.0 - 1.0;
+    vec3 nmap = nBase;
+    if(uHasRough > 0.5){
+      /* w16-shading: second high-frequency detail-normal tile reusing the
+         material normal map at 6x UV (1 extra fetch on the already-bound
+         unit 1; zero new samplers/uniforms). RNM/whiteout blend preserves
+         the base macro relief while adding crack/grain micro-facets that
+         survive low-res downscaling. Scaled by uNormalScale so banner .15
+         stays subtle. nDetail.z also supplies zero-cost micro-grain contrast. */
+      vec3 nDetail = texture(uNormalMap, uv * 6.0).rgb * 2.0 - 1.0;
+      nmap.xy = nBase.xy * (uNormalScale * 1.45)
+              + nDetail.xy * (uNormalScale * 1.05);
+      nmap.z = max(nBase.z * nDetail.z, 0.12);
+      nmap = normalize(nmap);
+      microGrain = clamp(nDetail.z, 0.40, 1.0);
+    }else{
+      /* Untextured cloth with weave normal (figures): fold/roughness response
+         from weave slope + grazing fold angle; no detail tile, no extra fetch. */
+      roughness = clamp(roughness + 0.08 * length(nBase.xy)
+                        - 0.06 * (1.0 - clamp(dot(N0, V), 0.0, 1.0)),
+                        0.25, 1.0);
+      nmap.xy *= uNormalScale;
+    }
+    if(hasTB) N = perturbNormal(N0, nmap, T, B);
   }
 )GLSL"
 #ifdef __ANDROID__
@@ -571,7 +607,7 @@ void main(){
 #endif
   + R"GLSL(  /* Crevice AO from height: darkens albedo in mortar seams (affecting both
      direct and ambient) and is multiplied into hemi below. */
-  albedo *= mix(0.82, 1.0, creviceAO);
+  albedo *= macroVar * mix(0.52, 1.0, creviceAO) * mix(0.78, 1.04, microGrain);
   /* v16 cold ambient grounding (soft ground snow patches only): multiply
      albedo by the cold night tint so moon-unlit drifts/caps read as blue-grey
      snow instead of glowing white against the rock bases. Affects hemi,
@@ -585,8 +621,9 @@ void main(){
   float ao = aoN*aoH*creviceAO;
   /* w14-wire: half-res GTAO modulates ONLY the hemispheric ambient term. */
   float gtao = aaGtaoFactor(gl_FragCoord.xy, uCamPos, vWorldPos, uAoStrength);
+  /* w16-shading: slightly richer cool sky fill (no new uniform). */
   vec3 hemi = mix(uGroundAmbient, uSkyAmbient, N.y*0.5+0.5)
-            * uAmbientIntensity * ao * gtao;
+            * uAmbientIntensity * ao * gtao * vec3(0.96, 1.00, 1.10);
   /* Snow only: bluer hemisphere keeps moon-unlit troughs blue. */
   if(isSnowMaterial()) hemi *= vec3(0.55, 0.72, 1.05);
   vec3 diffuseCol = albedo*(1.0-metallic);
@@ -635,6 +672,8 @@ void main(){
     if(d >= rng) continue;
     float window = 1.0 - d/rng;
     window *= window;
+    /* w16-shading: soft range penumbra (no hard cutoff shell). */
+    window *= mix(1.0, 1.0 - smoothstep(0.78, 1.0, d/rng), 0.7);
     float att = inten * window / (1.0 + d2*(3.0/(rng*rng)));
     /* v15: point slot 0 (fire) is shadowed by the single wide-angle
        perspective fire map; all other points stay unshadowed. */
@@ -706,9 +745,13 @@ void main(){
     if(d >= rng) continue;
     float window = 1.0 - d/rng;
     window *= window;
+    /* w16-shading: soft range penumbra (no hard cutoff shell). */
+    window *= mix(1.0, 1.0 - smoothstep(0.78, 1.0, d/rng), 0.7);
     float att = inten * window / (1.0 + d2*(3.0/(rng*rng)));
     float cosT = dot(-Lp/d, normalize(uSpotDir[i]));
     float cone = smoothstep(sp.w, sp.z, cosT);
+    /* w16-shading: wider soft cone penumbra for headlamp falloff. */
+    cone = mix(cone, sqrt(cone), 0.45);
     if(cone <= 0.0) continue;
     col += directLight(Lp/d, uSpotColor[i]*att*cone*PI,
                        N, V, albedo, roughness, metallic, F0, 1.0);
@@ -774,11 +817,18 @@ void main(){
      Added in linear HDR space, after all direct/point/spot lighting and
      snow sparkle, before fog and tonemap. */
   if(uIceSheen > 0.5){
-    float fres = pow(1.0 - clamp(dot(N, V), 0.0, 1.0), 2.0);
-    /* Cyan-teal linear sheen (G/B = 0.92, Fresnel-boosted) so ice facets
-       satisfy strict-cyan G>1.25R && B>1.4R && G>0.85B after ACES +
-       split-tone grade, instead of reading blue-dominant. */
-    col += vec3(0.014, 0.078, 0.090) * (0.50 + 0.70*fres);
+    /* w16-shading: depth gradient + rim translucency instead of flat teal.
+       Deep/low pockets get a dark saturated blue-teal body, raised strata
+       and grazing silhouettes get a brighter cold cyan rim, modulated by
+       crevice AO and the detail-perturbed N (no new uniforms or fetches). */
+    float fres = pow(1.0 - clamp(dot(N, V), 0.0, 1.0), 3.0);
+    float depth = clamp(0.5 - 0.5*N.y, 0.0, 1.0);
+    float strata = 0.5 + 0.5 * sin(vWorldPos.y * 2.7 + vWorldPos.x * 0.9
+                                 + dot(N.xz, vec2(2.0, 1.4)));
+    float body = mix(0.42, 1.0, 0.55*depth + 0.45*strata) * creviceAO;
+    vec3 deepIce = vec3(0.010, 0.046, 0.058);
+    vec3 rimIce  = vec3(0.032, 0.135, 0.145);
+    col += mix(deepIce, rimIce, fres) * (0.42 + 0.95*fres) * body;
   }
   /* v20 charcoal moon rim: in the fire courtyard only (point slot 0 active,
      so ridge is bit-identical), dark upright cloth/skin gets a restrained
@@ -889,7 +939,11 @@ vec4 aaComputeFogMobile(highp vec3 worldPos, highp float camDist) {
   highp float slope = clamp(1.0 + uFogHeightFalloff * view.y * 0.5, 0.35, 1.65);
   float optical = uFogDensCam * max(camDist - uFogStart, 0.0) * slope * 1.4427;
   float opacity = min(uFogMaxOpacity, 1.0 - exp2(-optical)) * uFogStrength;
-  vec3 fogRgb = uFogColor * 0.87 + uFogMoonColor * (0.18 * opacity);
+  /* w16-shading: layered blue-grey distance haze (2 mads, no exp/pow, no new
+     uniform); distant arches/abyss recede into cold air instead of black. */
+  float veil = 0.45 + 0.55 * clamp(1.0 - abs(view.y) * 0.09, 0.0, 1.0);
+  vec3 fogRgb = uFogColor * 0.87
+              + uFogMoonColor * ((0.18 + 0.16 * veil) * opacity);
   /* Warm fire in-scatter: 1/(1+d^2) from the fragment to the fire, no
      ray projection divide, no exp/pow. */
   highp vec3 fd = worldPos - uFogFirePos;
@@ -1050,15 +1104,19 @@ void main(){
     uv = vec2(0.01, 0.25) + st * vec2(0.22, 0.72);
   }
   float creviceAO = 1.0;
+  vec2 reliefTilt = vec2(0.0);
   if(nearRelief){
     float h0 = texture(uHeightMap, uv).r;
     vec2 vt = vec2(dot(V, T), dot(V, B)) / max(dot(V, N0), 0.35);
     vt = clamp(vt, vec2(-1.5), vec2(1.5));
     uv = uv - vt * (h0 * uParallaxScale);
-    creviceAO = mix(0.55, 1.0, smoothstep(0.15, 0.55, h0));
+    creviceAO = mix(0.38, 1.0, smoothstep(0.10, 0.62, h0));
+    /* w16-shading: screen-space height gradient adds micro-relief with zero
+       extra texture fetches (1 dFdx/1 dFdy + 1 mad); readable at 400x225. */
+    reliefTilt = clamp(vec2(dFdx(h0), dFdy(h0)) * 1.6, vec2(-0.40), vec2(0.40));
   }
   vec4 tex = texture(uMap, uv);
-  vec3 albedo = tex.rgb * uTint * creviceAO;
+  vec3 albedo = tex.rgb * uTint * mix(0.68, 1.02, creviceAO);
   if(uBannerUv.x > 0.5)
     albedo = mix(albedo, vec3(0.30, 0.27, 0.22) * uTint, uBannerUv.w);
   if(uUseSnowMask > 0.5){
@@ -1072,25 +1130,47 @@ void main(){
   bool snow = uSnowSparkle > 0.001;
   if(max(step(0.001, uSnowSparkle), uUseSnowMask) > 0.5)
     albedo *= 0.965 + 0.07 * dither12(floor(vWorldPos.xz * 3.1));
+  /* w16-shading: world-space macro breakup (biome-neutral, textured PBR only,
+     0 fetches). Smooth 2x2 bilinear gradient noise at ~4 m scale breaks tile
+     repetition without hard cell edges or any new uniform. */
+  if(uHasRough > 0.5){
+    /* Fold highp world coords before the mediump hash so macro breakup stays
+       anchored (no swimming) even metres/centuries into an infinite world. */
+    highp vec2 wp = mod(vWorldPos.xz, 256.0);
+    highp float wy = mod(vWorldPos.y, 128.0);
+    mediump vec2 mp = wp * 0.24 + vec2(wy * 0.17, -wy * 0.13);
+    mediump vec2 mi = floor(mp), mf = fract(mp);
+    mf = mf * mf * (3.0 - 2.0 * mf);
+    mediump float m = mix(mix(dither12(mi), dither12(mi + vec2(1.0, 0.0)), mf.x),
+                          mix(dither12(mi + vec2(0.0, 1.0)), dither12(mi + vec2(1.0, 1.0)), mf.x),
+                          mf.y);
+    albedo *= 0.88 + 0.24 * m;
+  }
   if(uSoftEdge > 0.5){
     vec3 amb = uSkyAmbient + uGroundAmbient + vec3(0.008, 0.012, 0.022);
     albedo *= mix(vec3(1.0), amb * (0.86 / max(amb.b, 1e-4)), clamp(uColdMix, 0.0, 1.0));
   }
   vec3 N = N0;
   if(uHasNormal > 0.5){
-    /* 1 normal tap; three.js r180 MIT normal_fragment_maps.glsl.js tbn*mapN */
+    /* 1 normal tap; three.js r180 MIT normal_fragment_maps.glsl.js tbn*mapN.
+       w16-shading: 1.45x normal contrast + height-gradient tilt (1-2 mads,
+       zero extra fetches) keeps micro-relief legible at 400x225. */
     vec2 nxy = texture(uNormalMap, uv).xy * 2.0 - 1.0;
-    nxy *= uNormalScale;
-    float nz = sqrt(max(1.0 - dot(nxy, nxy), 0.0));
+    nxy *= uNormalScale * 1.45;
+    nxy += reliefTilt;
+    nxy = clamp(nxy, vec2(-0.85), vec2(0.85));
+    float nz = sqrt(max(1.0 - dot(nxy, nxy), 0.05));
     N = normalize(T * nxy.x + B * nxy.y + N0 * nz);
   }
   float rough = uRoughness;
   if(uHasRough > 0.5) rough = clamp(texture(uRoughMap, uv).g, 0.04, 1.0);
   float kdScale = 1.0 - uMetallic;
   float ny = N.y*0.5 + 0.5;
-  float ao = (0.80 + 0.20*ny) * clamp(0.78 + vWorldPos.y*0.045, 0.62, 1.0);
+  float ao = (0.80 + 0.20*ny) * clamp(0.78 + vWorldPos.y*0.045, 0.62, 1.0)
+           * mix(1.0, creviceAO, 0.55);
   float gtao = aaGtaoFactor(gl_FragCoord.xy, uCamPos, vWorldPos, uAoStrength);
-  vec3 hemi = mix(uGroundAmbient, uSkyAmbient, ny) * uAmbientIntensity * ao * gtao;
+  vec3 hemi = mix(uGroundAmbient, uSkyAmbient, ny) * uAmbientIntensity * ao * gtao
+            * vec3(0.96, 1.00, 1.10);
   if(snow) hemi *= vec3(0.55, 0.72, 1.05);
   vec3 F0 = mix(vec3(0.04), albedo, uMetallic);
   vec3 diffuseCol = albedo * kdScale;
@@ -1125,6 +1205,7 @@ void main(){
     if(d2 < rng*rng && d2 > 1e-6){
       highp float d = sqrt(d2);
       float w = 1.0 - d/rng; w *= w;
+      w *= mix(1.0, 1.0 - smoothstep(0.78, 1.0, d/rng), 0.7);
       float att = uFireIntensity * w / (1.0 + d2*(3.0/(rng*rng)));
       float ndl = max(dot(N, Lp/d), 0.0);
       float fvis = fireVis(vWorldPos, N);
@@ -1141,6 +1222,7 @@ void main(){
     if(d2 < rng*rng && d2 > 1e-6){
       highp float d = sqrt(d2);
       float w = 1.0 - d/rng; w *= w;
+      w *= mix(1.0, 1.0 - smoothstep(0.78, 1.0, d/rng), 0.7);
       float att = uSpotParam.x * w / (1.0 + d2*(3.0/(rng*rng)));
       float cone = smoothstep(uSpotParam.w, uSpotParam.z,
                               dot(-Lp/d, normalize(uSpotDir)));
@@ -1148,8 +1230,12 @@ void main(){
     }
   }
   if(uIceSheen > 0.5){
-    float f = 1.0 - clamp(dot(N, V), 0.0, 1.0); f *= f;
-    col += vec3(0.014, 0.078, 0.090) * (0.50 + 0.70*f);
+    /* w16-shading: compact depth gradient + rim translucency (0 fetches). */
+    float f = 1.0 - clamp(dot(N, V), 0.0, 1.0); f *= f * f;
+    float body = mix(0.42, 1.0, 0.55 * clamp(0.5 - 0.5*N.y, 0.0, 1.0)
+                              + 0.45 * (0.5 + 0.5 * sin(vWorldPos.y * 2.7)));
+    col += mix(vec3(0.010, 0.046, 0.058), vec3(0.032, 0.135, 0.145), f)
+         * (0.42 + 0.95*f) * body;
   }
   /* Compact cool moon rim on the charcoal coat (replaces the v20/v23 stacks). */
   col += uSkyAmbient * uAmbientIntensity * 0.9
@@ -2968,7 +3054,7 @@ void Renderer::beginFrame(const Mat4& viewProj, const Lights& lights){
       glUniform1f(W.fogHeightFalloff, fogFalloff);
       glUniform1f(W.fogHeight, 0.0f);
       glUniform1f(W.fogStart, 0.0f);
-      glUniform1f(W.fogMaxOpacity, 0.92f);
+      glUniform1f(W.fogMaxOpacity, 0.95f);
       glUniform1f(W.fogStrength, fogStrength);
       if(W.fogDensCam >= 0)
         glUniform1f(W.fogDensCam,
