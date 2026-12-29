@@ -1,6 +1,7 @@
 #pragma once
 #include "core/math.hpp"
 #include "core/rng.hpp"
+#include <initializer_list>
 #include <vector>
 #include <cstdint>
 
@@ -41,6 +42,30 @@ Mesh makeTatteredBanner(float w, float h, Rng& rng);
    icosahedron cut by random cleavage planes + flat underside. */
 Mesh makeShardRock(Rng& rng, float r, float flattenY=0.68f);
 Mesh makeShardRock(float r, Rng& rng, float flattenY=0.68f);
+/* Weathered chipped ashlar block: a box cut by deterministic corner/bevel
+   fracture planes while keeping broad flat top/bottom bearing faces, with
+   world-planar UVs matching makeBox. Convex, closed, CCW outward, flat shaded.
+   All randomness comes from the local `rng` (caller's stream only if passed). */
+Mesh makeChippedAshlar(Rng& rng, float w, float h, float d, int chips=10);
+Mesh makeChippedAshlar(float w, float h, float d, Rng& rng, int chips=10);
+/* Deterministic watertight facet chipping of an existing triangle mesh with
+   ZERO Rng draws (so a caller's main Rng stream stays bit-identical). Splits
+   every shared edge at a position-hash-jittered midpoint and nudges that
+   midpoint along the adjacent face normals; shared edges get identical
+   midpoints, so the solid never tears. `amount` is a fraction of edge length. */
+Mesh chipFacets(const Mesh& src, uint64_t seed, float amount=0.055f);
+/* Tapered cloth ribbon for flowing scarf tails / drapes: stations describe
+   (x, y, z, halfWidth, halfThickness) along the drape in XY with a Z wave.
+   Smooth accumulated normals, UV u across width, v along the strip. */
+struct ClothStation { float x, y, z, hw, thick; };
+Mesh makeClothStrip(std::initializer_list<ClothStation> st);
+/* Reusable snow-cornice / icicle detail for ledges and cliff lips (local Rng
+   only, no main-stream draws):
+   `makeIcicleCluster` builds `count` tapered irregular icicles hanging down
+   from y=0 across [-width/2,+width/2] (tips down to -drop), CCW watertight.
+   `makeCorniceSlab` builds a thin chipped snow overhang, w x d x h, centred. */
+Mesh makeIcicleCluster(Rng& rng, float width, float drop, int count);
+Mesh makeCorniceSlab(Rng& rng, float w, float d, float h);
 /* Weathered snow-laden conifer: two matching closed-solid meshes at origin,
    base at y=0, +Y up, CCW outward flat/faceted normals, UVs 0..1.
    `bark` -> mat5/mat6 (wood grain); `snow` -> mat4 (full snow PBR).

@@ -64,14 +64,9 @@ class MainActivity : Activity() {
         }
         sceneButton.setOnClickListener {
             input.ridgeMode = !input.ridgeMode
-            /* 4:5 portrait ridge matches the Instagram game look; courtyard
-               stays 16:9 landscape. Resize the fixed-size GLES surface so the
-               FBO and display aspect stay 1:1. */
-            requestedOrientation = if (input.ridgeMode)
-                ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-            else ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+            /* Both scenes stay 16:9 landscape (the Reels portrait crop was
+               Instagram's frame, not the game's aspect). */
             if (input.ridgeMode) input.lampOn = true
-            glView.applyFixedSize()
             sceneButton.text = if (input.ridgeMode) "SCENE: RIDGE" else "SCENE: COURTYARD"
             lampButton.text = if (input.lampOn) "LAMP: ON" else "LAMP: OFF"
             status.text = if (input.ridgeMode) "RIDGE" else "COURTYARD"

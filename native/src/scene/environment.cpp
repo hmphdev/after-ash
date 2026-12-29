@@ -10,6 +10,7 @@ namespace aa {
 namespace {
 
 constexpr float kPi = 3.14159265f;
+const Vec3 kOne{1.f, 1.f, 1.f};
 
 /* Material ids (order fixed by environment.hpp / World::init). */
 constexpr int kMatGround = 0;
@@ -58,6 +59,36 @@ void pushPart(std::vector<Mesh>& parts, const Mesh& src, const Vec3& pos,
   parts.push_back(transformed(src, jpos, jeul, jscl));
 }
 
+/* w16 weathered masonry helpers: LOCAL Rng only (zero main-stream draws),
+   so replacing plain boxes/cylinders with chipped ashlar cannot shift any
+   downstream collider, item or banner placement. */
+uint64_t stoneSeed(float a, float b, float c, int k) {
+  const uint32_t ia = (uint32_t)std::lround(a * 1000.f + 100000.f);
+  const uint32_t ib = (uint32_t)std::lround(b * 1000.f + 100000.f);
+  const uint32_t ic = (uint32_t)std::lround(c * 1000.f + 100000.f);
+  uint64_t h = 0xACED3000ull ^ ((uint64_t)ia * 374761393u)
+             ^ ((uint64_t)ib * 668265263u) ^ ((uint64_t)ic * 2246822519u)
+             ^ ((uint64_t)(uint32_t)k * 3266489917u);
+  h = (h ^ (h >> 13)) * 1274126177ull;
+  return h ^ (h >> 16);
+}
+Mesh chippedBlock(float w, float h, float d, float a, float b, float c,
+                  int k, int chips = 9) {
+  Rng lr(stoneSeed(a, b, c, k));
+  return makeChippedAshlar(lr, w, h, d, chips);
+}
+Mesh chippedDrum(float rT, float rB, float h, int seg, float a, float b,
+                 float c, int k) {
+  Mesh base = makeCylinder(rT, rB, h, seg);
+  return chipFacets(base, stoneSeed(a, b, c, k), .055f);
+}
+/* Runs makeRock on the caller's Rng (identical draw count/order) and adds
+   deterministic chipped cleavage facets with zero extra Rng draws. */
+Mesh chippedRock(float r, Rng& rng, float x, float z, int k,
+                 float flattenY = .68f, float amount = .045f) {
+  return chipFacets(makeRock(r, rng, flattenY), stoneSeed(x, z, r, k), amount);
+}
+
 /* Ashlar column appended to `parts` in arch-local space: base block,
    stacked faceted drums, then a capital block (intact) or a jagged
    broken top with a tilted fragment (broken). Column floor is y=0.
@@ -77,7 +108,7 @@ float appendAshlarColumn(std::vector<Mesh>& parts, float colX, float h,
   const float floorY = .42f; /* top of base block */
   const float capH = .34f;
 
-  pushPart(parts, makeBox(1.72f, .56f, 1.58f),
+  pushPart(parts, chippedBlock(1.72f, .56f, 1.58f, colX, h, 0.f, 1, 10),
            {colX, .28f, 0}, {0, 0, 0}, {1, 1, 1}, rng, .02f, .04f, .06f);
 
   float topTarget = broken ? (h - breakDrop) : h;
@@ -99,19 +130,21 @@ float appendAshlarColumn(std::vector<Mesh>& parts, float colX, float h,
       eul.x += rng.range(-.12f, .12f) * k;
       eul.z += rng.range(-.15f, .15f) * k;
     }
-    pushPart(parts, makeCylinder(rT, rB, drumH * 1.30f, 10), pos, eul,
-             {1, 1, 1}, rng, .015f, .03f, .05f);
+    pushPart(parts, chippedDrum(rT, rB, drumH * 1.30f, 10,
+                                colX, h, (float)i, 2 + i),
+             pos, eul, {1, 1, 1}, rng, .015f, .03f, .05f);
   }
 
   float topY;
   if (!broken) {
-    pushPart(parts, makeBox(1.66f, .46f, 1.52f),
+    pushPart(parts, chippedBlock(1.66f, .46f, 1.52f, colX, h, 1.f, 20, 10),
              {colX, actualTop + capH * .5f, 0}, {0, 0, 0}, {1, 1, 1},
              rng, .02f, .04f, .06f);
     topY = actualTop + .40f;
   } else {
     float fragW = rng.range(.80f, 1.10f);
-    pushPart(parts, makeBox(fragW, .46f, fragW * .9f),
+    pushPart(parts, chippedBlock(fragW, .46f, fragW * .9f,
+                                 colX, h, fragW, 21, 11),
              {colX + rng.range(-.10f, .18f), actualTop + .19f,
               rng.range(-.10f, .10f)},
              {rng.range(-.15f, .15f), rng.range(0.f, kPi), rng.range(-.22f, .22f)},
@@ -147,7 +180,8 @@ Mesh makeBannerCloth(float w, float h, int cols, int rows) {
       float side = 1.f - (.10f + .05f * std::sin(v * 17.f)) * droop * droop;
       float x = (u - .5f) * w * side;
       float y = (v - .5f) * h + hem * droop;
-      float z = .012f * std::sin(u * 9.f + v * 5.f) * droop;
+      float z = (.055f * std::sin(u * 9.f + v * 5.f)
+               + .022f * std::sin(u * 17.f - v * 3.f)) * droop;
       m.pos.push_back({x, y, z});
       m.nrm.push_back({0, 0, 1});
       m.uv.push_back({u, v});
@@ -166,28 +200,64 @@ Mesh makeBannerCloth(float w, float h, int cols, int rows) {
   return m;
 }
 
-/* Dry-grass tuft: 5 crossed, tapered 3-sided blades (closed cones flattened
-   in one axis and tilted outward) so the silhouette reads as sparse, brittle
-   winter stalks rather than flat boards or smooth cones. Local Rng only. */
+/* w16 dry-grass tuft: finer, sparser winter stalks — 9 slender curved blades
+   (2-segment tapered triangular prisms with a drooping wind bend) instead of
+   v20's 6 thick spider-like brown cone spikes. Root radius ~4-6mm tapering to
+   a point, varying heights .55-1.15x h and outward tilt .22-.70 rad, with the
+   blade tips bent downwind (+X/-Z). Local Rng only. */
 Mesh makeGrassTuft(Rng& rng, float h, float spread) {
   std::vector<Mesh> blades;
-  blades.reserve(6);
+  blades.reserve(9);
   const float az0 = rng.range(0.f, 2.f * kPi);
-  for (int i = 0; i < 6; ++i) {
-    const float a = az0 + (float)i / 6.f * 2.f * kPi + rng.range(-.35f, .35f);
-    const float bh = h * 1.15f * rng.range(.62f, 1.18f);
-    const float tilt = rng.range(.20f, .62f);
-    const float rad = .012f * rng.range(.8f, 1.3f);
+  for (int i = 0; i < 9; ++i) {
+    const float a = az0 + (float)i / 9.f * 2.f * kPi + rng.range(-.28f, .28f);
+    const float bh = h * rng.range(.52f, 1.12f);
+    const float tilt = rng.range(.22f, .68f);
+    const float rad = .0055f * rng.range(.75f, 1.30f);
     const Vec3 dir{std::cos(a) * std::sin(tilt), std::cos(tilt),
                    std::sin(a) * std::sin(tilt)};
     const Vec3 eul{std::asin(clampf(dir.z, -1.f, 1.f)), a,
                    -std::atan2(dir.x, dir.y)};
-    const float off = spread * rng.range(.05f, .35f);
-    blades.push_back(transformed(makeCone(rad, bh, 3),
-                                 {std::cos(a) * off - dir.x * bh * .5f,
-                                  bh * .5f - .022f,
-                                  std::sin(a) * off - dir.z * bh * .5f},
-                                 eul, {1.f, 1.f, .38f}));
+    const float off = spread * rng.range(.03f, .30f);
+    const Vec3 foot{std::cos(a) * off, -.015f, std::sin(a) * off};
+    /* Two tapered segments per blade with a slight downwind lean at the tip. */
+    const Vec3 mid = foot + dir * (bh * .55f);
+    const Vec3 tip = mid + (dir + Vec3{.18f, -.22f, -.08f}).normalized() * (bh * .48f);
+    auto seg = [&](const Vec3& p0, const Vec3& p1, float r0, float r1) {
+      const Vec3 d = p1 - p0;
+      const float len = d.length();
+      const Vec3 dn = d / len;
+      const Vec3 right = Vec3{-dn.z, 0.f, dn.x};
+      const Vec3 rr = (right.length() > 1e-4f) ? right.normalized() : Vec3{1.f, 0.f, 0.f};
+      const Vec3 fwd = rr.cross(dn).normalized();
+      Mesh m;
+      constexpr int S = 3;
+      Vec3 q0[S], q1[S];
+      for (int k = 0; k < S; ++k) {
+        const float th = 2.f * kPi * (float)k / (float)S;
+        const Vec3 radv = rr * (std::cos(th) * r0) + fwd * (std::sin(th) * r0 * .55f);
+        const Vec3 rad1 = rr * (std::cos(th) * r1) + fwd * (std::sin(th) * r1 * .55f);
+        q0[k] = p0 + radv; q1[k] = p1 + rad1;
+      }
+      auto tri = [&](const Vec3& va, const Vec3& vb, const Vec3& vc) {
+        const Vec3 n = (vb - va).cross(vc - va);
+        if (n.length() < 1e-9f) return;
+        const Vec3 nn = n.normalized();
+        const uint32_t b = (uint32_t)m.pos.size();
+        for (const Vec3& v : {va, vb, vc}) {
+          m.pos.push_back(v); m.nrm.push_back(nn); m.uv.push_back({0.f, 0.f});
+        }
+        m.idx.push_back(b); m.idx.push_back(b + 1); m.idx.push_back(b + 2);
+      };
+      for (int k = 0; k < S; ++k) {
+        const int j = (k + 1) % S;
+        tri(q0[k], q0[j], q1[k]);
+        tri(q0[j], q1[j], q1[k]);
+      }
+      return m;
+    };
+    blades.push_back(seg(foot, mid, rad, rad * .62f));
+    blades.push_back(seg(mid, tip, rad * .62f, .0004f));
   }
   return merged(blades);
 }
@@ -209,14 +279,14 @@ Mesh makeGrassTuft(Rng& rng, float h, float spread) {
 Mesh makeSoftTatteredBanner(Rng& rng, float w, float h) {
   constexpr int kCols = 24, kRows = 16;
   struct Tear { float c, hw, d, pow; };
-  Tear tears[5];
+  Tear tears[7];
   for (int i = 0; i < 3; ++i) {
-    tears[i] = {rng.range(.12f, .88f), rng.range(.075f, .155f),
-                rng.range(.065f, .150f), rng.range(1.25f, 1.9f)};
+    tears[i] = {rng.range(.12f, .88f), rng.range(.060f, .125f),
+                rng.range(.095f, .185f), rng.range(1.10f, 1.65f)};
   }
-  for (int i = 3; i < 5; ++i) {
-    tears[i] = {rng.range(.14f, .86f), rng.range(.032f, .058f),
-                rng.range(.055f, .105f), rng.range(1.40f, 2.0f)};
+  for (int i = 3; i < 7; ++i) {
+    tears[i] = {rng.range(.10f, .90f), rng.range(.018f, .040f),
+                rng.range(.075f, .155f), rng.range(1.50f, 2.40f)};
   }
   const float pA = rng.range(0.f, kPi * 2.f);
   const float pB = rng.range(0.f, kPi * 2.f);
@@ -247,12 +317,15 @@ Mesh makeSoftTatteredBanner(Rng& rng, float w, float h) {
   /* Deep vertical drape: ~2.3-3.6 pleats across the width, with warped
      u-phase and smoothed per-column noise/amplitude so neither fold
      spacing nor fold depth is mechanically periodic. */
-  const float folds = rng.range(2.35f, 3.55f);
+  const float folds = rng.range(1.55f, 2.25f);
   const float fPhase = rng.range(0.f, kPi * 2.f);
   const float fPhase2 = rng.range(0.f, kPi * 2.f);
   const float wPhase = rng.range(0.f, kPi * 2.f);
   const float warpA = rng.range(.030f, .060f);
-  const float foldAmp = w * rng.range(.072f, .094f);
+  /* w16: deep irregular vertical drape folds (~1.6x v25) so firelight breaks
+     the cream cloth into pronounced light/shadow pleats instead of a flat
+     striped sheet. */
+  const float foldAmp = w * rng.range(.062f, .085f);
   float colNoise[kCols + 1], smoothNoise[kCols + 1];
   float colAmp[kCols + 1], smoothAmp[kCols + 1];
   for (int ix = 0; ix <= kCols; ++ix) {
@@ -277,7 +350,7 @@ Mesh makeSoftTatteredBanner(Rng& rng, float w, float h) {
         lift += t.d * shoulder;
       }
     }
-    return std::min(lift, .225f) * h;
+    return std::min(lift, .265f) * h;
   };
 
   Mesh m;
@@ -297,12 +370,13 @@ Mesh makeSoftTatteredBanner(Rng& rng, float w, float h) {
       float ang = uw * folds * kPi * 2.f + fPhase
                 + .35f * std::sin(v * 3.2f + fPhase2);
       float pleat = std::sin(ang)
-                  + .28f * std::sin(2.f * ang + fPhase2 - v * 2.1f)
-                  + .40f * smoothNoise[ix];
+                  + .24f * std::sin(2.f * ang + fPhase2 - v * 2.1f)
+                  - .10f * std::fabs(std::sin(ang * .5f + fPhase2))
+                  + .32f * smoothNoise[ix];
       float amp = foldAmp * smoothAmp[ix]
                 * (.88f + .12f * std::sin(u * 5.1f + fPhase));
-      float x = (u - .5f) * w * (1.f - .055f * std::cos(ang))
-              + .022f * w * hang * hang * std::sin(v * 5.0f + fPhase2);
+      float x = (u - .5f) * w * (1.f - .075f * std::cos(ang))
+              + .045f * w * hang * hang * std::sin(v * 5.0f + fPhase2);
       float y = (v - .5f) * h + hemAt(u) * std::pow(hang, 1.6f)
               - topDropAt(u) * std::pow(v, 5.f);
       float z = amp * pleatEnv * pleat;
@@ -465,7 +539,7 @@ Environment buildEnvironment(Rng& rng) {
     };
     for (const Rock& rk : rocks) {
       float yaw = rng.range(0.f, 2.f * kPi);
-      addItem(env, makeRock(rk.r, rng),
+      addItem(env, chippedRock(rk.r, rng, rk.x, rk.z, 1, .68f, .055f),
               {rk.x, rk.r * .28f + groundHeight(rk.x, rk.z), rk.z},
               {0, yaw, 0}, {1, 1, 1}, kMatRock);
       env.colliders.push_back({rk.x, rk.z, rk.r * 1.05f});
@@ -499,7 +573,8 @@ Environment buildEnvironment(Rng& rng) {
              rk.z + std::sin(ang) * off};
       Rng capRng(0xACED0101ull + (uint64_t)c * 977ull +
                  (uint64_t)std::lround(cr * 10000.f));
-      Mesh cap = makeRock(cr, capRng);
+      Mesh cap = chipFacets(makeRock(cr, capRng),
+                            stoneSeed(rk.x, rk.z, cr, 2), .025f);
       /* v16: cold, feathered snow-patch material + .015m deeper seat so
          these dusted rock-top caps blend into the night-lit stone. */
       addItem(env, cap, w, {0, rng.range(0.f, kPi), 0}, {1, .14f, 1},
@@ -538,7 +613,8 @@ Environment buildEnvironment(Rng& rng) {
       /* v16: flatten .22 -> .16 and sink .015m so the drifts read as
          dusted snow patches rather than thick bright mounds, now on the
          cold soft-edged mat-24 slot. */
-      addItem(env, makeRock(rr, patchRng),
+      addItem(env, chipFacets(makeRock(rr, patchRng),
+                              stoneSeed(d.x, d.z, rr, 3), .025f),
               {d.x + dx, .005f + groundHeight(d.x + dx, d.z + dz), d.z + dz},
               {0, 0, 0}, {1.25f, .16f, 1.f}, kMatSnowPatch, false);
     }
@@ -616,13 +692,15 @@ Environment buildEnvironment(Rng& rng) {
           theta = eul.z;
         }
         vous[i] = {bw, bh, bd, pos, theta};
-        pushPart(parts, makeBox(bw, bh, bd), pos, eul, {1, 1, 1}, rng,
-                 .035f, .035f, .08f);
+        /* w16 chipped ashlar voussoir with mortar-bevel edges (local Rng:
+           zero extra main-stream draws, exact pushPart jitter preserved). */
+        pushPart(parts, chippedBlock(bw, bh, bd, a.x, (float)i, bw, 30 + i, 10),
+                 pos, eul, {1, 1, 1}, rng, .035f, .035f, .08f);
       }
       /* fallen apex chunk near the gap (stoneDark) */
       if (a.gapRight) {
         float ang = kPi * (1.f - .72f);
-        pushPart(darkParts, makeBox(1.55f, .78f, 1.35f),
+        pushPart(darkParts, chippedBlock(1.55f, .78f, 1.35f, a.x, 1.f, ang, 40, 11),
                  {std::cos(ang) * R + .25f,
                   springY + std::sin(ang) * rise - .15f, .25f},
                  {0, 0, ang - kPi / 2.f}, {1, 1, 1}, rng, .05f, .05f, .07f);
@@ -631,10 +709,10 @@ Environment buildEnvironment(Rng& rng) {
       /* stoneDark stub + fallen chunk at the foot of the broken column */
       {
         float stubX = (float)a.brokenSide * colX;
-        pushPart(darkParts, makeCylinder(.62f, .70f, .86f, 10),
+        pushPart(darkParts, chippedDrum(.62f, .70f, .86f, 10, a.x, stubX, .62f, 41),
                  {stubX, .43f, .62f}, {0, rng.range(0.f, kPi), 0},
                  {1, 1, 1}, rng, .04f, .05f, .05f);
-        pushPart(darkParts, makeBox(1.75f, .74f, 1.28f),
+        pushPart(darkParts, chippedBlock(1.75f, .74f, 1.28f, a.x, stubX, 1.10f, 42, 11),
                  {stubX + rng.range(-.3f, .5f), .37f, 1.10f},
                  {rng.range(-.12f, .12f), rng.range(-.5f, .5f),
                   rng.range(-.12f, .12f)},
@@ -655,9 +733,10 @@ Environment buildEnvironment(Rng& rng) {
           float bx = -spanW * .5f + (k + .5f) * (spanW / 8.f);
           float bh2 = lintRng.range(.62f, 1.10f);
           float by = springY + rise - .10f + bh2 * .5f;
+          const float bw2 = spanW / 8.f * lintRng.range(.72f, 1.02f);
+          const float bd2 = lintRng.range(.95f, 1.25f);
           darkParts.push_back(transformed(
-              makeBox(spanW / 8.f * lintRng.range(.72f, 1.02f), bh2,
-                      lintRng.range(.95f, 1.25f)),
+              chippedBlock(bw2, bh2, bd2, a.x, bx, by, 50 + ki, 10),
               {bx + lintRng.range(-.10f, .10f), by, -.32f},
               {0, lintRng.range(-.08f, .08f), lintRng.range(-.13f, .13f)},
               {1, 1, 1}));
@@ -666,8 +745,10 @@ Environment buildEnvironment(Rng& rng) {
         for (float sx : {-1.f, 1.f}) {
           float bx = sx * (colX * .80f);
           float by = springY + rise * .45f;
+          const float bw3 = lintRng.range(.85f, 1.10f);
+          const float bh3 = lintRng.range(.60f, .85f);
           darkParts.push_back(transformed(
-              makeBox(lintRng.range(.85f, 1.10f), lintRng.range(.60f, .85f), 1.10f),
+              chippedBlock(bw3, bh3, 1.10f, a.x, bx, by, 60 + (int)sx, 9),
               {bx, by, -.28f},
               {0, lintRng.range(-.08f, .08f), sx * lintRng.range(.04f, .14f)},
               {1, 1, 1}));
@@ -765,7 +846,10 @@ Environment buildEnvironment(Rng& rng) {
             float cs0 = std::cos(v.theta), sn0 = std::sin(v.theta);
             sp.top = {v.pos.x + along * cs0 - sn0 * v.bh * .5f,
                       v.pos.y + along * sn0 + cs0 * v.bh * .5f, 0};
-            capMesh = makeBox(v.bw * .28f * kSize, .05f, v.bd * .42f * kSize);
+            /* w16 chipped snow overhang instead of a flat box slab */
+            Rng capRng(stoneSeed(a.x, v.bw, cr, 71));
+            capMesh = makeCorniceSlab(capRng, v.bw * .28f * kSize,
+                                      v.bd * .42f * kSize, .052f);
             /* centre sunk .016 into the block top: slab top stands
                .05*.5-.016 = .009 above the nominal top face;
                measured proud vs the jittered host lands ~.01-.03
@@ -777,7 +861,9 @@ Environment buildEnvironment(Rng& rng) {
                capital block (1.2 wide) and the broken fragment
                (.55-.8 wide) without overhang */
             float rr = .29f * (cr / .475f);
-            capMesh = makeCylinder(rr, rr, .05f, 10);
+            /* w16 irregular chipped snow settling on the capital ledge */
+            Rng capRng(stoneSeed(a.x, sp.top.x, cr, 72));
+            capMesh = makeCorniceSlab(capRng, rr * 2.0f, rr * 1.85f, .052f);
             /* centre sunk .018 into the drum top: disc top stands
                .05*.5-.018 = .007 above the nominal top; measured
                proud vs the jittered host lands ~.01-.03 */
@@ -829,8 +915,8 @@ Environment buildEnvironment(Rng& rng) {
           Vec3 lw{cx + rng.range(-.8f, .8f), rr * .3f, rng.range(.6f, 1.3f)};
           Vec3 w = localToWorld({a.x, ay, a.z}, a.yaw, a.scale, lw);
           w.y += groundHeight(w.x, w.z) - groundHeight(a.x, a.z);
-          addItem(env, makeRock(rr, rng), w, {0, rng.range(0.f, 2.f * kPi), 0},
-                  {1, 1, 1}, kMatRock);
+          addItem(env, chippedRock(rr, rng, w.x, w.z, 4, .68f, .045f), w,
+                  {0, rng.range(0.f, 2.f * kPi), 0}, {1, 1, 1}, kMatRock);
         }
       }
 
@@ -846,12 +932,12 @@ Environment buildEnvironment(Rng& rng) {
     std::vector<Mesh> parts;
     parts.reserve(9);
     for (int i = 0; i < 5; ++i) {
-      parts.push_back(transformed(makeBox(1.05f, .62f, .7f),
+      parts.push_back(transformed(chippedBlock(1.05f, .62f, .7f, -5.9f, (float)i, 0.f, 80 + i, 9),
                                   {i * 1.05f - 2.1f, .31f + (i == 4 ? .35f : 0.f), 0},
                                   {0, rng.range(-.06f, .06f), 0}, {1, 1, 1}));
     }
     for (int i = 0; i < 4; ++i) {
-      parts.push_back(transformed(makeBox(1.0f, .6f, .68f),
+      parts.push_back(transformed(chippedBlock(1.0f, .6f, .68f, -5.9f, (float)i, 1.f, 90 + i, 9),
                                   {i * 1.02f - 1.6f, .92f, 0},
                                   {0, rng.range(-.08f, .08f), 0}, {1, 1, 1}));
     }
@@ -967,7 +1053,7 @@ Environment buildEnvironment(Rng& rng) {
     for (int i = 0; i < n; ++i) {
       const Scatter& s = stones[i];
       float yaw = rng.range(0.f, 2.f * kPi);
-      addItem(env, makeRock(s.r, rng),
+      addItem(env, chippedRock(s.r, rng, s.x, s.z, 5, .68f, .038f),
               {s.x, s.r * .3f + groundHeight(s.x, s.z), s.z}, {0, yaw, 0},
               {1, 1, 1}, kMatRock);
       if (hasCol[i]) env.colliders.push_back({s.x, s.z, s.r * 1.3f});
@@ -1013,67 +1099,154 @@ Environment buildEnvironment(Rng& rng) {
       float yaw = rng.range(0.f, 2.f * kPi);
       float rx = fire.x + std::cos(a) * .64f * kBrazierScale;
       float rz = fire.z + std::sin(a) * .64f * kBrazierScale;
-      addItem(env, makeRock(r, rng),
+      addItem(env, chippedRock(r, rng, rx, rz, 6, .68f, .035f),
               {rx, .13f * kBrazierScale + groundHeight(rx, rz), rz},
               {0, yaw, 0},
               {kBrazierScale, kBrazierScale, kBrazierScale}, kMatRock);
     }
-    /* logs (merged, dark wood) */
+    /* charred firewood resting on the open iron grate (merged, dark wood).
+       Same 4 main-stream rng draws as v11 (a, x, z, tilt); w16 lifts the logs
+       onto the grate at y .36 so they are visible between the open ribs. */
     {
       std::vector<Mesh> logs;
-      logs.reserve(4);
+      logs.reserve(7);
       for (int i = 0; i < 4; ++i) {
         float a = rng.range(0.f, 6.3f);
-        logs.push_back(transformed(makeCylinder(.055f, .068f, .60f, 6),
-                                   {rng.range(-.10f, .10f), .12f, rng.range(-.10f, .10f)},
-                                   {kPi / 2.f + rng.range(-.3f, .3f), a, 0},
+        float lx = rng.range(-.10f, .10f), lz = rng.range(-.10f, .10f);
+        float tilt = rng.range(-.3f, .3f);
+        logs.push_back(transformed(makeCylinder(.050f, .064f, .56f, 6),
+                                   {lx, .38f + (float)i * .018f, lz},
+                                   {kPi / 2.f + tilt, a, 0}, {1, 1, 1}));
+        /* splintered charred end + bark knot (local Rng, no main draws) */
+        Rng lr(0xACED5001ull + (uint64_t)i * 977ull);
+        const Vec3 dir{std::cos(a) * std::sin(kPi / 2.f + tilt),
+                       std::cos(kPi / 2.f + tilt),
+                       std::sin(a) * std::sin(kPi / 2.f + tilt)};
+        logs.push_back(transformed(makeShardRock(lr, .055f, .65f),
+                                   {lx + dir.x * .28f, .38f + (float)i * .018f + dir.y * .28f,
+                                    lz + dir.z * .28f}, {0, lr.range(0.f, kPi), 0},
                                    {1, 1, 1}));
+      }
+      /* w16 three charred split log ends protruding on the camera-facing (+Z)
+         rim: silhouette dark against the flame sprites so the basket reads as
+         a real open wood fire rather than an illuminated yellow box. */
+      for (int i = 0; i < 3; ++i) {
+        Rng lr(0xACED5009ull + (uint64_t)i * 977ull);
+        const float a = -.55f + .55f * (float)i;
+        logs.push_back(transformed(makeCylinder(.034f, .048f, .32f, 6),
+                                   {std::sin(a) * .19f, .44f + .04f * (float)i, .20f},
+                                   {1.15f + lr.range(-.12f, .12f), a,
+                                    lr.range(-.15f, .15f)}, kOne));
       }
       addItem(env, merged(logs), {fire.x, groundHeight(fire.x, fire.z), fire.z},
               {0, 0, 0},
               {kBrazierScale, kBrazierScale, kBrazierScale}, kMatWoodDark);
     }
-    /* iron brazier (v14: Ref-1 solid dark iron basket, flame-dominant):
-       same 3-leg tripod and hub, now firmer legs (.018/.024), plus a SOLID
-       faceted iron bowl (8-segment frustum, y .34-.56) closing the lower
-       basket under the world's flame sprites (y .54-.76) so the brazier
-       reads as a dark mass instead of a bright wireframe cage. Hoops and
-       6 flared ribs are ~1.5-2x thicker; the upper hoop is lowered
-       1.00 -> .90 (belly .74 -> .70) so the flame bursts clearly above
-       the basket rather than behind a high ring of thin cage lines. */
+    /* w16 OPEN iron brazier: replaces v14's opaque frustum bowl (which caught
+       the fire point light as a flat glowing yellow box) with a dark open
+       bottom grate, 8 curved flared ribs and 3 slim hoops, so the charred
+       logs, coal bed and layered flame sprites all read through the cage and
+       the ribs still cast the long radial fire-shadow fan. Same 3-leg tripod
+       and .65x scale around firePos; local Rng only for rib irregularity. */
     {
       std::vector<Mesh> iron;
-      iron.reserve(16);
+      iron.reserve(28);
       for (int i = 0; i < 3; ++i) {
         float a = (float)i / 3.f * 2.f * kPi + .4f;
-        iron.push_back(transformed(makeCylinder(.018f, .024f, 1.12f, 5),
-                                   {std::cos(a) * .48f, .58f, std::sin(a) * .48f},
+        iron.push_back(transformed(makeCylinder(.016f, .022f, 1.08f, 5),
+                                   {std::cos(a) * .48f, .56f, std::sin(a) * .48f},
                                    {-std::sin(a) * .48f, 0, std::cos(a) * .48f},
                                    {1, 1, 1}));
+        iron.push_back(transformed(makeBox(.075f, .018f, .055f),
+                                   {std::cos(a) * .50f, .025f, std::sin(a) * .50f},
+                                   {0, a, 0}, {1, 1, 1}));
       }
-      iron.push_back(transformed(makeSphere(.036f, 8, 6), {0, 1.18f, 0},
+      iron.push_back(transformed(makeSphere(.032f, 8, 6), {0, 1.12f, 0},
                                  {0, 0, 0}, {1, 1, 1}));
-      /* solid dark iron basket bowl (closed frustum, faceted 8 sides) */
-      iron.push_back(transformed(makeCylinder(.30f, .17f, .22f, 8, false),
-                                 {0, .45f, 0}, {0, 0, 0}, {1, 1, 1}));
-      /* basket hoops (lower / belly / upper, thickened, upper lowered) */
-      iron.push_back(transformed(makeTorus(.23f, .038f, 6, 10),
-                                 {0, .40f, 0}, {0, 0, 0}, {1, 1, 1}));
-      iron.push_back(transformed(makeTorus(.33f, .048f, 6, 12),
-                                 {0, .70f, 0}, {0, 0, 0}, {1, 1, 1}));
-      iron.push_back(transformed(makeTorus(.29f, .036f, 6, 10),
-                                 {0, .90f, 0}, {0, 0, 0}, {1, 1, 1}));
-      /* 6 heavier flared vertical ribs */
-      for (int i = 0; i < 6; ++i) {
-        float a = (float)i / 6.f * 2.f * kPi + .25f;
-        iron.push_back(transformed(makeCylinder(.024f, .030f, .62f, 5),
-                                   {std::cos(a) * .29f, .68f, std::sin(a) * .29f},
-                                   {-std::sin(a) * .13f, 0, std::cos(a) * .13f},
+      /* open bottom grate: outer ring + 4 crossing bars (y .31) */
+      iron.push_back(transformed(makeTorus(.21f, .018f, 6, 10),
+                                 {0, .31f, 0}, {0, 0, 0}, {1, 1, 1}));
+      for (int i = 0; i < 4; ++i) {
+        iron.push_back(transformed(makeBox(.42f, .016f, .020f),
+                                   {0, .31f, 0}, {0, (float)i * kPi / 4.f, 0},
                                    {1, 1, 1}));
+      }
+      /* 4 slim hoops: lower / grate / belly / upper rim */
+      iron.push_back(transformed(makeTorus(.225f, .022f, 6, 10),
+                                 {0, .36f, 0}, {0, 0, 0}, {1, 1, 1}));
+      iron.push_back(transformed(makeTorus(.258f, .018f, 6, 10),
+                                 {0, .49f, 0}, {0, 0, 0}, {1, 1, 1}));
+      iron.push_back(transformed(makeTorus(.290f, .025f, 6, 12),
+                                 {0, .62f, 0}, {0, 0, 0}, {1, 1, 1}));
+      iron.push_back(transformed(makeTorus(.330f, .022f, 6, 12),
+                                 {0, .86f, 0}, {0, 0, 0}, {1, 1, 1}));
+      /* 10 two-stage flared curved ribs with rivets and curled finials;
+         the denser front lattice breaks the additive flame core into layered
+         tongues while casting sharp radial fire shadows. */
+      for (int i = 0; i < 10; ++i) {
+        float a = (float)i / 10.f * 2.f * kPi + .18f;
+        float c = std::cos(a), s = std::sin(a);
+        const Vec3 p0{c * .215f, .32f, s * .215f};
+        const Vec3 p1{c * .290f, .62f, s * .290f};
+        const Vec3 p2{c * .330f, .86f, s * .330f};
+        auto strut = [&](const Vec3& q0, const Vec3& q1, float r0, float r1) {
+          const Vec3 d = q1 - q0;
+          const float len = d.length();
+          const Vec3 dn = d / len;
+          iron.push_back(transformed(makeCylinder(r0, r1, len, 5),
+                                     (q0 + q1) * .5f,
+                                     {std::asin(clampf(dn.z, -1.f, 1.f)), 0,
+                                      -std::atan2(dn.x, dn.y)}, {1, 1, 1}));
+        };
+        strut(p0, p1, .020f, .022f);
+        strut(p1, p2, .022f, .016f);
+        iron.push_back(transformed(makeSphere(.020f, 6, 5), p2 + Vec3{0, .025f, 0},
+                                   {0, 0, 0}, {1, 1.15f, 1}));
+        iron.push_back(transformed(makeSphere(.013f, 6, 5), p1, {0, 0, 0}, kOne));
+      }
+      /* w16 diagonal cross-lattice on the camera-facing (+Z) basket half:
+         breaks the saturated additive flame core into dark-framed cells so
+         the brazier reads as an open iron cage over coals/logs, not a flat
+         glowing yellow box, while keeping all ribs shadow-casting. */
+      for (int i = 0; i < 4; ++i) {
+        const float xl = -.24f + (float)i * .16f;
+        const float a0 = std::asin(clampf(xl / .31f, -1.f, 1.f));
+        const Vec3 q0{std::sin(a0) * .245f, .36f, std::cos(a0) * .245f};
+        const Vec3 q1{std::sin(a0 + .38f) * .315f, .82f,
+                      std::cos(a0 + .38f) * .315f};
+        const Vec3 d = (q1 - q0).normalized();
+        iron.push_back(transformed(makeCylinder(.010f, .012f, (q1 - q0).length(), 5),
+                                   (q0 + q1) * .5f,
+                                   {std::asin(clampf(d.z, -1.f, 1.f)), 0,
+                                    -std::atan2(d.x, d.y)}, kOne));
       }
       addItem(env, merged(iron), {fire.x, groundHeight(fire.x, fire.z), fire.z},
               {0, 0, 0},
               {kBrazierScale, kBrazierScale, kBrazierScale}, kMatIron);
+    }
+    /* w16 ember / coal bed: faceted ember nuggets (mat19 warm metallic,
+       catching the fire point light) across the open grate, biased toward
+       the camera-facing front so glowing coals read below and between the
+       layered additive flame tongues drawn by World::drawFlames. */
+    {
+      std::vector<Mesh> coals;
+      coals.reserve(22);
+      Rng cr(0xACED5201ull);
+      for (int i = 0; i < 20; ++i) {
+        /* half the embers sit on the camera-facing (+Z) front of the grate
+           so they stay visible in front of the additive flame billboards */
+        const float a = (i < 10) ? cr.range(.25f, kPi - .25f)
+                                 : cr.range(0.f, 2.f * kPi);
+        const float d = cr.range(.04f, .21f);
+        const float r = cr.range(.020f, .046f);
+        coals.push_back(transformed(makeShardRock(cr, r, .55f),
+                                    {std::cos(a) * d, .34f + cr.range(0.f, .11f),
+                                     std::sin(a) * d},
+                                    {0, cr.range(0.f, kPi), 0}, {1, 1, 1}));
+      }
+      addItem(env, merged(coals), {fire.x, groundHeight(fire.x, fire.z), fire.z},
+              {0, 0, 0},
+              {kBrazierScale, kBrazierScale, kBrazierScale}, 19, false);
     }
     env.colliders.push_back({fire.x, fire.z, 1.05f});
   }
@@ -1255,7 +1428,7 @@ Environment buildEnvironment(Rng& rng) {
       }
       float x = fgSign[i] * ax;
       float yaw = rng.range(0.f, 2.f * kPi);
-      addItem(env, makeRock(r, rng),
+      addItem(env, chippedRock(r, rng, x, z, 7, .68f, .055f),
               {x, r * .28f + groundHeight(x, z), z}, {0, yaw, 0},
               {1, 1, 1}, kMatRock);
       env.colliders.push_back({x, z, r * 1.05f});
@@ -1339,7 +1512,7 @@ Environment buildEnvironment(Rng& rng) {
                                         : Vec3{1.f, 1.f, 1.f};
         float y = groundHeight(ch.x, ch.z) +
                   ((cl.mat == kMatSnow) ? -.005f : ch.r * .20f);
-        parts.push_back(transformed(makeRock(ch.r, scatterRng),
+        parts.push_back(transformed(chippedRock(ch.r, scatterRng, ch.x, ch.z, 8),
                                     {ch.x, y, ch.z}, {0, yaw, 0}, scl));
       }
       addItem(env, merged(parts), {0, 0, 0}, {0, 0, 0}, {1, 1, 1},
@@ -1369,13 +1542,13 @@ Environment buildEnvironment(Rng& rng) {
       for (int i = 0; i < 6; ++i) {
         float by = .35f + i * .68f;
         float bw = pr.range(.88f, 1.04f), bd = pr.range(.88f, 1.04f);
-        parts.push_back(transformed(makeBox(bw, .72f, bd),
+        parts.push_back(transformed(chippedBlock(bw, .72f, bd, -3.5f, by, bw, 100 + i, 9),
                                     {pr.range(-.06f, .06f), by, pr.range(-.06f, .06f)},
                                     {0, pr.range(-.05f, .05f), pr.range(-.04f, .04f)},
                                     {1, 1, 1}));
       }
       /* jagged broken cap */
-      parts.push_back(transformed(makeBox(.85f, .55f, .85f),
+      parts.push_back(transformed(chippedBlock(.85f, .55f, .85f, -3.5f, 4.42f, 0.f, 110, 11),
                                   {pr.range(-.25f, .15f), 4.42f, 0},
                                   {pr.range(-.10f, .10f), pr.range(0.f, kPi),
                                    pr.range(-.16f, .16f)}, {1, 1, 1}));
@@ -1389,13 +1562,13 @@ Environment buildEnvironment(Rng& rng) {
       std::vector<Mesh> parts;
       float h0 = groundHeight(1.9f, -5.2f) - .06f;
       for (int i = 0; i < 5; ++i) {
-        parts.push_back(transformed(makeBox(pr.range(.86f, 1.02f), .72f,
-                                            pr.range(.86f, 1.02f)),
+        const float bw = pr.range(.86f, 1.02f), bd = pr.range(.86f, 1.02f);
+        parts.push_back(transformed(chippedBlock(bw, .72f, bd, 1.9f, (float)i, bw, 120 + i, 9),
                                     {pr.range(-.06f, .06f), .35f + i * .68f, 0},
                                     {0, pr.range(-.06f, .06f), pr.range(-.05f, .05f)},
                                     {1, 1, 1}));
       }
-      parts.push_back(transformed(makeBox(.78f, .60f, .82f),
+      parts.push_back(transformed(chippedBlock(.78f, .60f, .82f, 1.9f, 3.82f, 0.f, 130, 11),
                                   {pr.range(-.15f, .25f), 3.82f, 0},
                                   {pr.range(-.12f, .12f), pr.range(0.f, kPi),
                                    pr.range(-.18f, .18f)}, {1, 1, 1}));
@@ -1454,7 +1627,7 @@ Environment buildEnvironment(Rng& rng) {
         float gy = groundHeight(px, pz);
         float rr = s.r * rubbleRng.range(.45f, 1.f);
         if (s.mat == kMatRock) {
-          parts.push_back(transformed(makeRock(rr, rubbleRng),
+          parts.push_back(transformed(makeShardRock(rubbleRng, rr),
                                       {px, gy + rr * .22f, pz},
                                       {0, rubbleRng.range(0.f, kPi), 0},
                                       {1, 1, 1}));
@@ -1465,7 +1638,7 @@ Environment buildEnvironment(Rng& rng) {
              -sr*.06 so the shard base is ~-.05m and proud <=.11m
              (old flat box: up to .56m wide, proud ~.20m). */
           float sr = rr * .65f;
-          parts.push_back(transformed(makeRock(sr, rubbleRng),
+          parts.push_back(transformed(makeShardRock(rubbleRng, sr),
                                       {px, gy - sr * .06f, pz},
                                       {0, rubbleRng.range(0.f, kPi), 0},
                                       {1.15f, .85f, .90f}));
@@ -1505,7 +1678,7 @@ Environment buildEnvironment(Rng& rng) {
         float oy = groundHeight(s.x + ox, s.z + oz) - gy;
         float rr = s.r * .65f * tuftRng.range(.55f, 1.f);
         /* local offsets (item pos carries the spot origin) */
-        shards.push_back(transformed(makeRock(rr, tuftRng),
+        shards.push_back(transformed(makeShardRock(tuftRng, rr),
                                      {ox, oy - rr * .06f, oz},
                                      {0, tuftRng.range(0.f, kPi), 0},
                                      {1.05f, .85f, .90f}));
@@ -1611,10 +1784,13 @@ Environment buildEnvironment(Rng& rng) {
      and holds the left arch mist visible above/behind the left banner. */
   {
     struct Pole { float x, z, topY, w, h, yaw; };
+    /* w16: narrow tall pennants spaced apart with staggered heights so the
+       three cloths never merge into a single beige wall (p2_fire_banners),
+       while the cloth folds/frayed hems stay clearly readable. */
     const Pole poles[3] = {
-        {-1.42f, -0.85f, 2.58f, .826f, 1.48f,  .20f},
-        {-0.70f, -1.20f, 2.74f, .861f, 1.56f,  .13f},
-        {-0.22f, -1.65f, 2.58f, .814f, 1.44f,  .07f},
+        {-1.68f, -0.85f, 2.62f, .660f, 1.50f,  .22f},
+        {-0.86f, -1.25f, 2.86f, .710f, 1.68f,  .14f},
+        {-0.04f, -1.72f, 2.48f, .620f, 1.38f,  .08f},
     };
     Rng poleRng(0xACED0D01ull);
     std::vector<Mesh> wood;
@@ -1673,18 +1849,23 @@ Environment buildEnvironment(Rng& rng) {
        against the brazier/flame bbox. Local Rng only, no colliders. */
     Rng logRng(0xACED0D51ull);
     struct LogSpec { float fx, fz, hx, hz, hy; };
-    const LogSpec logs[4] = {
+    /* w16: 3 crossed X pairs per side (6 shafts) with slight bow, varied
+       thickness and sharpened heads — closer to p2_fire_banners' dense
+       leaning timber lattice while keeping the brazier/flame column clear. */
+    const LogSpec logs[6] = {
         {1.42f,  .58f, .88f, -.22f, .64f}, /* front foot -> back inward head */
         {1.38f, -.52f, .90f,  .42f, .70f}, /* back foot -> front inward head (X) */
         {1.62f,  .06f, .94f, -.36f, .80f}, /* outer foot -> tall inward head */
         {1.28f,  .80f, .86f,  .12f, .56f}, /* near foot -> low inward head */
+        {1.54f,  .34f, .92f,  .02f, .74f}, /* mid pair, forward lean */
+        {1.48f, -.18f, .90f, -.06f, .60f}, /* mid pair, crossing brace */
     };
     for (int side = 0; side < 2; ++side) {
       const float sgn = side == 0 ? -1.f : 1.f;
       const float extra = (side == 1) ? .06f : 0.f; /* keep hero boot clear */
       std::vector<Mesh> braces;
-      braces.reserve(10);
-      for (int li = 0; li < 4; ++li) {
+      braces.reserve(28);
+      for (int li = 0; li < 6; ++li) {
         const LogSpec& p = logs[li];
         Vec3 foot{fire.x + sgn * (p.fx + extra),
                   groundHeight(fire.x + sgn * p.fx, fire.z + p.fz) - .03f,
@@ -1693,24 +1874,39 @@ Environment buildEnvironment(Rng& rng) {
                   p.hy + logRng.range(-.04f, .05f),
                   fire.z + p.hz + logRng.range(-.04f, .04f)};
         Vec3 d = (head - foot).normalized();
-        float len = (head - foot).length();
         Vec3 eul{std::asin(clampf(d.z, -1.f, 1.f)), 0, -std::atan2(d.x, d.y)};
-        float r0 = logRng.range(.038f, .048f);
-        braces.push_back(transformed(
-            makeCylinder(.76f * r0, r0, len, 6), (foot + head) * .5f,
-            eul, {1, 1, 1}));
-        braces.push_back(transformed(
-            makeCone(.76f * r0, .16f, 6), head + d * .06f, eul, {1, 1, 1}));
+        float r0 = logRng.range(.036f, .049f);
+        /* two tapered segments with a slight bow at mid-height */
+        const Vec3 bow{logRng.range(-.025f, .025f),
+                       logRng.range(-.02f, .02f),
+                       logRng.range(-.025f, .025f)};
+        const Vec3 mid = foot + (head - foot) * .52f + bow;
+        auto seg = [&](const Vec3& q0, const Vec3& q1, float ra, float rb) {
+          const Vec3 dd = (q1 - q0).normalized();
+          const Vec3 ee{std::asin(clampf(dd.z, -1.f, 1.f)), 0,
+                        -std::atan2(dd.x, dd.y)};
+          return transformed(makeCylinder(ra, rb, (q1 - q0).length(), 6),
+                             (q0 + q1) * .5f, ee, kOne);
+        };
+        braces.push_back(seg(foot, mid, r0, r0 * .92f));
+        braces.push_back(seg(mid, head, r0 * .92f, .70f * r0));
+        braces.push_back(transformed(makeCone(.70f * r0, .18f, 6),
+                                     head + d * .07f, eul, kOne));
+        /* chipped bark knot / split stub halfway up the shaft */
+        Rng kr(0xACED5301ull + (uint64_t)(side * 16 + li) * 977ull);
+        braces.push_back(transformed(makeShardRock(kr, r0 * .85f, .55f),
+                                     mid, {0, kr.range(0.f, kPi), 0},
+                                     {1.15f, 1.35f, 1.05f}));
       }
-      /* one short lash bar through the actual crossing of the first X pair
-         (p2_fire_banners); seated at the log intersection so it reads as a
-         binding rather than a detached plank. */
-      braces.push_back(transformed(
-          makeCylinder(.022f, .026f, .46f, 5),
-          {fire.x + sgn * (1.15f + extra), .35f, fire.z + .06f},
-          {kPi / 2.f + logRng.range(-.06f, .06f),
-           logRng.range(-.10f, .10f), 0},
-          {1, 1, 1}));
+      /* two short lash bars binding the X crossings (p2_fire_banners) */
+      for (int b = 0; b < 2; ++b) {
+        braces.push_back(transformed(
+            makeCylinder(.020f, .024f, .44f, 5),
+            {fire.x + sgn * (1.15f + extra), .35f + b * .10f,
+             fire.z + .06f - b * .24f},
+            {kPi / 2.f + logRng.range(-.06f, .06f),
+             logRng.range(-.10f, .10f), 0}, kOne));
+      }
       addItem(env, merged(braces), {0, 0, 0}, {0, 0, 0}, {1, 1, 1},
               kMatWoodDark, true);
     }
@@ -2017,6 +2213,34 @@ Environment buildEnvironment(Rng& rng) {
         pushFoliageInstance(weed ? env.weedInstances : env.grassInstances, fi);
       }
     }
+  }
+
+  /* ---- w16 snow settled on fractured rock caps (appended last: zero item
+     index / collider / main-stream Rng changes; local Rng only, mat24 cold
+     soft-edged snow). Four chipped overhang caps sit on prominent courtyard
+     boulders, breaking their dark faceted tops with settled snow ledges. ---- */
+  {
+    const float capRocks[4][3] = {
+        {-6.4f, -4.2f, 1.35f}, {6.1f, -4.4f, 1.20f},
+        {-6.2f, -1.2f, 1.30f}, {7.8f, -1.6f, 1.55f},
+    };
+    std::vector<Mesh> caps;
+    caps.reserve(4);
+    for (int i = 0; i < 4; ++i) {
+      const float rx = capRocks[i][0], rz = capRocks[i][1], rr = capRocks[i][2];
+      Rng sr(0xACED6001ull + (uint64_t)i * 977ull);
+      const float a = sr.range(0.f, 2.f * kPi);
+      const float off = rr * sr.range(.12f, .28f);
+      const float cr = rr * sr.range(.34f, .46f);
+      Vec3 w{rx + std::cos(a) * off,
+             rr * .86f - .10f * cr + groundHeight(rx, rz),
+             rz + std::sin(a) * off};
+      Mesh cap = makeCorniceSlab(sr, cr * 1.45f, cr * 1.25f, .075f);
+      caps.push_back(transformed(cap, w, {0, sr.range(0.f, kPi), 0},
+                                 {1, 1, 1}));
+    }
+    addItem(env, merged(caps), {0, 0, 0}, {0, 0, 0}, {1, 1, 1},
+            kMatSnowPatch, false);
   }
 
   return env;

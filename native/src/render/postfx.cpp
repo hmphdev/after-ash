@@ -297,6 +297,14 @@ vec4 aaComputeFog(highp vec3 worldPos) {
   fogRgb += aaNightSkyGlow(dir, uFogMoonDir, uFogMoonColor) * (1.0 - transmittance);
   fogRgb += uFogMoonColor * pow(max(dot(dir, normalize(uFogMoonDir)), 0.0), 8.0)
                          * (1.0 - transmittance) * 0.28;
+  /* w16-shading: layered blue-grey distance haze. A ground-hugging stratum
+     plus a broad mid-air veil keeps arches, far ridges and the abyss receding
+     into luminous cold air instead of flattening to black; gated by the same
+     (1 - transmittance) and uFogStrength so all fog knobs stay authoritative. */
+  float stratum = exp(-abs(view.y) * 0.16) * (0.72 + 0.28 * cos(view.y * 0.42));
+  float veil = 0.35 + 0.65 * stratum;
+  fogRgb += (uFogMoonColor * 0.16 + uFogColor * 0.28) * veil
+                         * (1.0 - transmittance);
 
   // Warm fire in-scatter, localized around the fire position along the view ray.
   highp vec3 toFire = uFogFirePos - uFogCamPos;

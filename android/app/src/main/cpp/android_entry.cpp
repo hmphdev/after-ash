@@ -30,15 +30,13 @@ extern "C" int __system_property_get(const char*, char*);
 #define AA_LOGI(...) __android_log_print(ANDROID_LOG_INFO, "AfterAsh", __VA_ARGS__)
 #define AA_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "AfterAsh", __VA_ARGS__)
 
-/* Mobile quality tier: render an offscreen grid that matches the EGL surface
-   size (AfterAshView.kt calls SurfaceHolder.setFixedSize with the same
-   dimensions), so SurfaceFlinger upscales to the display in hardware for free.
-   Default 400x225 courtyard (w15-perf: ~60 fps @Adreno 610 with fog+IBL+GTAO);
-   the Instagram-look ridge uses 4:5 portrait 400x500 (height = w*5/4).
-   Override width at runtime via `adb shell setprop debug.afterash.fbo_w 576`
-   (clamp 320..1024). AfterAshView polls the same prop + ridgeMode and
-   re-fixed-sizes the surface on the UI thread, so live changes stay 1:1
-   with the FBO. */
+/* Mobile quality tier: render a 16:9 landscape offscreen grid that matches
+   the EGL surface size (AfterAshView.kt calls SurfaceHolder.setFixedSize with
+   the same dimensions), so SurfaceFlinger upscales to the 2340x1080 display
+   in hardware for free. Default 400x225 (~60 fps @Adreno 610 with fog+IBL+
+   GTAO); override width via `adb shell setprop debug.afterash.fbo_w 576`
+   (clamp 320..1024, height = w*9/16). The game is always landscape — the
+   Instagram Reels portrait crop was a platform frame, not the game aspect. */
 constexpr int AA_FBO_W = 400;
 constexpr int AA_FBO_H = 225;
 
@@ -84,9 +82,10 @@ bool profilingEnabled() {
          buf[0] == '1' && buf[1] == '\0';
 }
 
-/* Ridge aspect (4:5 portrait) vs courtyard (16:9 landscape). */
+/* Landscape 16:9 in both scenes (game aspect, independent of Reels crops). */
 int fboHeightFor(int w, bool ridge) {
-  return ridge ? w * 5 / 4 : w * 9 / 16;
+  (void)ridge;
+  return w * 9 / 16;
 }
 
 /* Re-read the property and apply a live FBO resize when it or ridge mode changed. */
