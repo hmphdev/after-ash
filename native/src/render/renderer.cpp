@@ -850,7 +850,30 @@ void main(){
 }
 )GLSL";
 
+/* w15-perf: compact height fog for Adreno 610 — one exp2, no pow, rational
+   fire in-scatter; same uniform contract as aaComputeFog so the fog knobs
+   remain live. uFogDensCam is the camera-height density folded on CPU. */
+const char* kFogChunkMobile = R"GLSL(
+vec4 aaComputeFogMobile(highp vec3 worldPos, highp float camDist) {
+  if (uFogStrength <= 0.0 || camDist < uFogStart) return vec4(0.0);
+  highp vec3 view = worldPos - uFogCamPos;
+  highp float slope = clamp(1.0 + uFogHeightFalloff * view.y * 0.5, 0.35, 1.65);
+  float optical = uFogDensCam * max(camDist - uFogStart, 0.0) * slope * 1.4427;
+  float opacity = min(uFogMaxOpacity, 1.0 - exp2(-optical)) * uFogStrength;
+  float horizon = 1.0 - abs(view.y) / max(camDist, 1e-4);
+  vec3 fogRgb = uFogColor * (0.74 + 0.26 * horizon)
+              + uFogMoonColor * (0.18 * opacity);
+  /* Warm fire in-scatter with 1/(1+d^2), no exp/pow. */
+  highp vec3 toFire = uFogFirePos - uFogCamPos;
+  float along = clamp(dot(toFire, view) / max(dot(view, view), 1e-4), 0.0, 1.0);
+  highp vec3 fd = uFogCamPos + view * along - uFogFirePos;
+  fogRgb += uFogFireColor * (0.42 / (1.0 + dot(fd, fd) * 0.018));
+  return vec4(fogRgb * opacity, opacity);
+}
+)GLSL";
+
 const std::string kSolidFSMobile = std::string(R"GLSL(#version 300 es
+#define AA_MOBILE 1
 precision mediump float;
 uniform mediump sampler2D uMap;      /* unit 0 */
 uniform mediump sampler2D uSnowMask; /* unit 1 */
@@ -895,6 +918,7 @@ uniform highp float uFogHeight;
 uniform float uFogStart;
 uniform float uFogMaxOpacity;
 uniform float uFogStrength;
+uniform highp float uFogDensCam; /* w15-perf: camera-height fog density (CPU) */
 uniform highp vec3 uFogMoonDir;
 uniform vec3 uFogMoonColor;
 uniform highp vec3 uFogFirePos;
@@ -923,7 +947,7 @@ in mediump vec3 vNormal;
 in mediump vec2 vUv;
 in mediump vec3 vLocalPos;
 out vec4 fragColor;
-)GLSL") + aa::PostFx::fogChunk() + aa::IblEnv::glslChunk()
+)GLSL") + kFogChunkMobile + aa::IblEnv::glslChunk()
  + aa::GtaoPass::glslChunk() + R"GLSL(
 
 float dither12(vec2 p){
@@ -1041,12 +1065,12 @@ void main(){
   vec3 F0 = mix(vec3(0.04), albedo, uMetallic);
   vec3 diffuseCol = albedo * kdScale;
   vec3 col = hemi * (diffuseCol + F0*(0.25 + 0.75*uMetallic));
-  /* Mobile IBL tier: 1 irradiance fetch (mip 4) + 1 prefiltered specular
-     fetch (roughness .75 -> integer mip 3), no DFG LUT. */
+  /* w15-perf mobile IBL tier: 1 irradiance fetch at integer mip 4, no yaw
+     trig, no prefiltered specular fetch and no DFG math. Blended with the
+     existing hemisphere ambient via ao. */
   if(uIblIntensity > 0.001){
-    col += getIBLIrradiance(N) * diffuseCol * (uAmbientIntensity * ao * 0.3183099);
-    vec3 iblE = getIBLSpecular(F0, max(dot(N, V), 0.0), 0.75);
-    col += getIBLRadiance(V, N, 0.75) * iblE * uAmbientIntensity * 0.55 * gtao;
+    col += aaIblSampleAtlas(N, 1.0) * uIblIntensity * diffuseCol
+         * (uAmbientIntensity * ao);
   }
 
   /* Moon directional + 1 hardware shadow compare. */
@@ -1101,7 +1125,7 @@ void main(){
   col += uSkyAmbient * uAmbientIntensity * 0.9
        * vec3(0.22, 0.58, 1.80) * uCoatDark * max(dot(N, uMoonDir), 0.0);
 
-  vec4 f = aaComputeFog(vWorldPos);
+  vec4 f = aaComputeFogMobile(vWorldPos, camDist);
   vec3 x = (col * (1.0 - f.a) + f.rgb) * uExposure;
   vec3 tm = clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14), 0.0, 1.0);
   fragColor = vec4(sqrt(tm), tex.a*uOpacity);
@@ -1721,7 +1745,7 @@ struct GodRayLocs {
 /* w14-wire frame/sampler locations shared by desktop and mobile solid shaders. */
 struct W14Locs {
   GLint fogCamPos=-1, fogHeightFalloff=-1, fogHeight=-1, fogStart=-1;
-  GLint fogMaxOpacity=-1, fogStrength=-1, fogMoonDir=-1, fogMoonColor=-1;
+  GLint fogMaxOpacity=-1, fogStrength=-1, fogDensCam=-1, fogMoonDir=-1, fogMoonColor=-1;
   GLint fogFirePos=-1, fogFireColor=-1;
   GLint ao=-1, aoInvSize=-1, aoStrength=-1;
   GLint iblEnv=-1, iblIntensity=-1, iblYaw=-1;
@@ -2290,10 +2314,14 @@ bool Renderer::init(std::string* err){
 #ifdef __ANDROID__
   fx.setHdrEnabled(false);    /* RGBA8 bloom targets save tiler bandwidth */
   gtao.setStrength(1.f); /* total AO attenuation controlled by aoStrength */
-  aoStrength    = w14Prop("debug.afterash.ao", 0.60f, 0.f, 1.f);
+  /* w15-perf Android defaults: GTAO off (crevice AO already in the PBR
+     shader), full PostFx chain off (kPostFSMobile keeps a 3-tap bloom +
+     vignette + grain), compact fog + 1-fetch IBL stay on. Every knob can
+     still be enabled live via setprop + app restart. */
+  aoStrength    = w14Prop("debug.afterash.ao", 0.f, 0.f, 1.f);
   ibl.setIntensity(w14Prop("debug.afterash.ib", 0.25f, 0.f, 2.f));
-  bloomStrength = w14Prop("debug.afterash.bloom", 0.18f, 0.f, 1.f);
-  fxaaStrength  = w14Prop("debug.afterash.fxaa", 0.65f, 0.f, 1.f);
+  bloomStrength = w14Prop("debug.afterash.bloom", 0.f, 0.f, 1.f);
+  fxaaStrength  = w14Prop("debug.afterash.fxaa", 0.f, 0.f, 1.f);
   fogStrength   = w14Prop("debug.afterash.fog", 1.0f, 0.f, 2.f);
   fogDensityScale = w14Prop("debug.afterash.fog_dens", 0.55f, 0.f, 3.f);
   fogFalloff    = w14Prop("debug.afterash.fog_falloff", 0.04f, 0.f, 1.f);
@@ -2452,6 +2480,7 @@ bool Renderer::init(std::string* err){
     W.fogStart = uloc(progSolid, "uFogStart");
     W.fogMaxOpacity = uloc(progSolid, "uFogMaxOpacity");
     W.fogStrength = uloc(progSolid, "uFogStrength");
+    W.fogDensCam = uloc(progSolid, "uFogDensCam");
     W.fogMoonDir = uloc(progSolid, "uFogMoonDir");
     W.fogMoonColor = uloc(progSolid, "uFogMoonColor");
     W.fogFirePos = uloc(progSolid, "uFogFirePos");
@@ -2843,6 +2872,10 @@ void Renderer::beginFrame(const Mat4& viewProj, const Lights& lights){
       glUniform1f(W.fogStart, 0.0f);
       glUniform1f(W.fogMaxOpacity, 0.92f);
       glUniform1f(W.fogStrength, fogStrength);
+      if(W.fogDensCam >= 0)
+        glUniform1f(W.fogDensCam,
+                    lights.fogDensity * fogDensityScale *
+                    std::exp(-fogFalloff * (camPos.y - 0.0f)));
       glUniform3f(W.fogMoonDir, moonDir.x, moonDir.y, moonDir.z);
       glUniform3f(W.fogMoonColor, lights.moonColor.x * 0.18f,
                   lights.moonColor.y * 0.18f, lights.moonColor.z * 0.18f);
@@ -2879,6 +2912,12 @@ void Renderer::beginFrame(const Mat4& viewProj, const Lights& lights){
 }
 
 void Renderer::applyAo(unsigned depthTex, int sceneW, int sceneH){
+#ifdef __ANDROID__
+  /* w15-perf: ao=0 skips the GTAO pass, FBO/state queries and AO bind
+     completely; uAoStrength was uploaded in beginFrame and aaGtaoFactor
+     short-circuits on strength<=0.001 (no AO texture fetch). */
+  if(aoStrength <= 0.f || !gtaoInit || !depthTex) return;
+#endif
   /* GtaoPass::resize() binds FBO 0 before its own state save, so save and
      restore the caller's FBO/viewport around the whole call. */
   GLint savedFbo = 0, savedVp[4] = {};
@@ -3198,7 +3237,11 @@ void Renderer::drawGodRays(int W, int H){
   int savedFBO = 0, savedVP[4] = {0,0,0,0};
   glGetIntegerv(GL_FRAMEBUFFER_BINDING, &savedFBO);
   glGetIntegerv(GL_VIEWPORT, savedVP);
+#ifdef __ANDROID__
+  int gw = W / 4, gh = H / 4; /* w15-perf: quarter-res shafts on Adreno */
+#else
   int gw = W / 2, gh = H / 2;
+#endif
   if(gw < 1) gw = 1;
   if(gh < 1) gh = 1;
   /* Lazily size the half-res RGBA8 occlusion/blur ping-pong pair. */
@@ -3262,6 +3305,12 @@ void Renderer::drawGodRays(int W, int H){
 void Renderer::drawPost(float time, float vignette, float grain, float bloom, float stipple){
   if(shadowActive || fireShadowActive) return; /* never copy a depth-only shadow FBO */
   if(!progPost || !postVao) return;
+#ifdef __ANDROID__
+  /* w15-perf zero-cost disable: with every post knob at 0 there is no
+     god-ray, bloom or FXAA work; leave the scene texture for nativeRender
+     to blit directly instead of copying + fullscreen-grading it. */
+  if(bloomStrength <= 0.f && fxaaStrength <= 0.f && godRayStrength <= 0.f) return;
+#endif
   int W = vpW, H = vpH;
   if(W <= 0 || H <= 0) return;
 #ifdef __ANDROID__

@@ -6,6 +6,10 @@
 
 #include <cstring>
 #include <vector>
+#ifdef __ANDROID__
+#include <cstdlib>
+extern "C" int __system_property_get(const char*, char*);
+#endif
 
 #ifndef EGL_PLATFORM_SURFACELESS_MESA
 #define EGL_PLATFORM_SURFACELESS_MESA 0x31DD
@@ -35,24 +39,54 @@ bool makeCurrentSurfaceless(EGLDisplay, EGLContext ctx) {
 }
 #endif
 
+#ifdef __ANDROID__
+bool aoEnabledProp() {
+  char buf[32] = {};
+  if (__system_property_get("debug.afterash.ao", buf) > 0) {
+    char* end = nullptr;
+    float v = std::strtof(buf, &end);
+    if (end && end != buf && *end == '\0' && v > 0.f) return true;
+  }
+  return false;
+}
+#endif
+
 /* Caller must have a context current. Zeroes the fields it deletes. */
-void deleteAttachments(unsigned& fbo, unsigned& color, unsigned& depth) {
+void deleteAttachments(unsigned& fbo, unsigned& color, unsigned& depth
+#ifdef __ANDROID__
+                       , unsigned& depthRb
+#endif
+                      ) {
   if (fbo)   { glDeleteFramebuffers(1, &fbo);   fbo = 0; }
   if (color) { glDeleteTextures(1, &color);     color = 0; }
   if (depth) { glDeleteTextures(1, &depth);     depth = 0; }
+#ifdef __ANDROID__
+  if (depthRb) { glDeleteRenderbuffers(1, &depthRb); depthRb = 0; }
+#endif
 }
 
 /* Caller must have a context current. Binds the new FBO on success;
    on failure everything created here is freed and fields stay 0. */
 bool buildAttachments(unsigned& fbo, unsigned& color, unsigned& depth,
-                      int w, int h) {
+                      int w, int h
+#ifdef __ANDROID__
+                      , unsigned& depthRb, bool useRenderbuffer
+#endif
+                      ) {
   fbo = color = depth = 0;
   glGenFramebuffers(1, &fbo);
   if (!fbo) return false;
   glBindFramebuffer(GL_FRAMEBUFFER, fbo);
 
   glGenTextures(1, &color);
-  if (!color) { deleteAttachments(fbo, color, depth); return false; }
+  if (!color) {
+#ifdef __ANDROID__
+    deleteAttachments(fbo, color, depth, depthRb);
+#else
+    deleteAttachments(fbo, color, depth);
+#endif
+    return false;
+  }
   glBindTexture(GL_TEXTURE_2D, color);
   glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0,
                GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
@@ -63,25 +97,50 @@ bool buildAttachments(unsigned& fbo, unsigned& color, unsigned& depth,
   glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
                          GL_TEXTURE_2D, color, 0);
 
-  glGenTextures(1, &depth);
-  if (!depth) { deleteAttachments(fbo, color, depth); return false; }
-  glBindTexture(GL_TEXTURE_2D, depth);
-  /* w14-wire: plain DEPTH_COMPONENT24 texture (instead of packed
-     DEPTH24_STENCIL8) so the half-res GTAO pass can sample depth as .r
-     without any stencil component or format conversion. */
-  glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, w, h, 0,
-               GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, nullptr);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
-                         GL_TEXTURE_2D, depth, 0);
-
-  glBindTexture(GL_TEXTURE_2D, 0);
+#ifdef __ANDROID__
+  if (useRenderbuffer) {
+    /* w15-perf: packed depth/stencil renderbuffer is the fastest attachment
+       on Adreno's tiler when GTAO is off (no depth texture resolve). */
+    glGenRenderbuffers(1, &depthRb);
+    if (!depthRb) { deleteAttachments(fbo, color, depth, depthRb); return false; }
+    glBindRenderbuffer(GL_RENDERBUFFER, depthRb);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, w, h);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT,
+                              GL_RENDERBUFFER, depthRb);
+    glBindRenderbuffer(GL_RENDERBUFFER, 0);
+  } else
+#endif
+  {
+    glGenTextures(1, &depth);
+    if (!depth) {
+#ifdef __ANDROID__
+      deleteAttachments(fbo, color, depth, depthRb);
+#else
+      deleteAttachments(fbo, color, depth);
+#endif
+      return false;
+    }
+    glBindTexture(GL_TEXTURE_2D, depth);
+    /* w14-wire: plain DEPTH_COMPONENT24 texture (instead of packed
+       DEPTH24_STENCIL8) so the half-res GTAO pass can sample depth as .r
+       without any stencil component or format conversion. */
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, w, h, 0,
+                 GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, nullptr);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
+                           GL_TEXTURE_2D, depth, 0);
+    glBindTexture(GL_TEXTURE_2D, 0);
+  }
 
   if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+#ifdef __ANDROID__
+    deleteAttachments(fbo, color, depth, depthRb);
+#else
     deleteAttachments(fbo, color, depth);
+#endif
     return false;
   }
   return true;
@@ -92,7 +151,7 @@ bool buildAttachments(unsigned& fbo, unsigned& color, unsigned& depth,
 bool HeadlessGL::create(int w, int h) {
 #ifdef __ANDROID__
   if (w <= 0 || h <= 0) return false;
-  if (fbo || colorTex || depthTex) destroy();
+  if (fbo || colorTex || depthTex || depthRb) destroy();
   /* Reuse the current GLSurfaceView context/display; create no EGL objects. */
   EGLContext ctx = eglGetCurrentContext();
   EGLDisplay dpy = eglGetCurrentDisplay();
@@ -101,7 +160,7 @@ bool HeadlessGL::create(int w, int h) {
   context = ctx;
   width = w;
   height = h;
-  if (!buildAttachments(fbo, colorTex, depthTex, w, h)) {
+  if (!buildAttachments(fbo, colorTex, depthTex, w, h, depthRb, !aoEnabledProp())) {
     destroy();
     return false;
   }
@@ -164,7 +223,7 @@ bool HeadlessGL::create(int w, int h) {
 void HeadlessGL::destroy() {
 #ifdef __ANDROID__
   /* Delete FBO attachments only; GLSurfaceView owns the EGL context. */
-  deleteAttachments(fbo, colorTex, depthTex);
+  deleteAttachments(fbo, colorTex, depthTex, depthRb);
   display = nullptr;
   context = nullptr;
   width = height = 0;
@@ -192,10 +251,10 @@ void HeadlessGL::resize(int w, int h) {
 #ifdef __ANDROID__
   if (context == EGL_NO_CONTEXT || w <= 0 || h <= 0) return;
   if (w == width && h == height && fbo) return;
-  deleteAttachments(fbo, colorTex, depthTex);
+  deleteAttachments(fbo, colorTex, depthTex, depthRb);
   width = w;
   height = h;
-  buildAttachments(fbo, colorTex, depthTex, w, h);
+  buildAttachments(fbo, colorTex, depthTex, w, h, depthRb, !aoEnabledProp());
 #else
   if (!context || w <= 0 || h <= 0) return;
   if (w == width && h == height) return;
