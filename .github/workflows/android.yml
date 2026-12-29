@@ -5,6 +5,12 @@ on:
   push:
     branches: [master]
 
+# Two concurrent runs both publishing to the rolling `ci-master` release can
+# race `gh release create`/`upload` and produce HTTP 404 on the asset endpoint.
+concurrency:
+  group: android-apk-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   apk:
     runs-on: ubuntu-latest
@@ -86,4 +92,10 @@ jobs:
           gh release view "$tag" >/dev/null 2>&1 ||
             gh release create "$tag" --title "CI master" \
               --notes "Rolling debug APK of After Ash lookdev (workflow ${{ github.run_number }})."
-          gh release upload "$tag" AfterAsh.apk AfterAsh.sha256 --clobber
+          for attempt in 1 2 3; do
+            if gh release upload "$tag" AfterAsh.apk AfterAsh.sha256 --clobber; then
+              exit 0
+            fi
+            sleep 5
+          done
+          exit 1
