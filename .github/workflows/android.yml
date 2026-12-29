@@ -84,6 +84,7 @@ jobs:
             AfterAsh.sha256
 
       - name: Publish APK to rolling release
+        if: github.ref == 'refs/heads/master'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
