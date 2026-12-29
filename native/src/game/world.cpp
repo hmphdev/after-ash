@@ -133,6 +133,7 @@ bool World::init(int w, int h, uint64_t seed_, std::string* err, bool ridge) {
   woodNormalTex = uploadTexture(tex.woodNormal, false); /* linear 256 bark normal */
   woodRoughTex  = uploadTexture(tex.woodRough,  false); /* linear 256 bark roughness */
   unsigned bMap=uploadTexture(tex.banner,true);
+  unsigned bN=uploadTexture(tex.bannerNormal,false), bR=uploadTexture(tex.bannerRough,false);
   unsigned fMap=uploadTexture(tex.flame,true);
   unsigned glMap=uploadTexture(tex.glow,true);
   flameTexId = fMap; glowTexId = glMap; /* drawFlames/drawParticles use these, never statics */
@@ -151,25 +152,27 @@ bool World::init(int w, int h, uint64_t seed_, std::string* err, bool ridge) {
   /* 0 ground */
   materials[0].map=gMap; materials[0].normal=gN; materials[0].rough=gR;
   materials[0].hasMap=materials[0].hasNormal=materials[0].hasRough=true;
-  /* w25: warm ground slate balances the blue-grey arch fog so global B/R
-     stays ~1.12 while archFog B/R holds ~1.22 (no blue spotlight on stone). */
-  materials[0].albedoTint={0.36f,0.30f,0.40f}; materials[0].normalScale=.38f;
-  materials[0].hasHeight=true; materials[0].height=groundHeightTex; materials[0].parallaxScale=0.012f;
-  /* 1 stone */
+  /* w14-pbr: neutral charcoal flagstone (hypbr bluestone_flagstone albedo is
+     already cool slate; old blue-heavy tint is gone so joints read by relief
+     and crevice AO rather than flat navy paint). */
+  materials[0].albedoTint={0.52f,0.50f,0.56f}; materials[0].normalScale=.75f;
+  materials[0].hasHeight=true; materials[0].height=groundHeightTex; materials[0].parallaxScale=0.016f;
+  /* 1 stone: hypbr basalt_ashlar_block (neutral charcoal-grey, chipped edges,
+     deep mortar) with a near-neutral moon tint so the block value/hue drift
+     shows instead of uniform blue. */
   materials[1].map=sMap; materials[1].normal=sN; materials[1].rough=sR;
   materials[1].hasMap=materials[1].hasNormal=materials[1].hasRough=true;
-  materials[1].albedoTint={0.40f,0.45f,0.54f}; materials[1].normalScale=1.1f;
-  materials[1].hasHeight=true; materials[1].height=stoneHeightTex; materials[1].parallaxScale=0.028f;
+  materials[1].albedoTint={0.80f,0.80f,0.86f}; materials[1].normalScale=1.35f;
+  materials[1].hasHeight=true; materials[1].height=stoneHeightTex; materials[1].parallaxScale=0.032f;
   /* 2 stoneDark */
-  materials[2]=materials[1]; materials[2].albedoTint={0.24f,0.28f,0.36f}; materials[2].normalScale=.8f;
-  materials[2].hasHeight=true; materials[2].height=stoneHeightTex; materials[2].parallaxScale=0.028f;
+  materials[2]=materials[1]; materials[2].albedoTint={0.46f,0.46f,0.50f}; materials[2].normalScale=1.0f;
+  materials[2].hasHeight=true; materials[2].height=stoneHeightTex; materials[2].parallaxScale=0.032f;
   /* 3 rock: groundHeight's irregular seams/pebbles read better on boulders
      than stoneHeight's rectangular ashlar courses. */
   materials[3].map=rMap; materials[3].normal=rN; materials[3].rough=rR;
   materials[3].hasMap=materials[3].hasNormal=materials[3].hasRough=true;
-  /* w25: ridge rock midtones lifted out of near-black into dark blue-grey
-     against the connected snow drifts; courtyard rock unchanged. */
-  materials[3].albedoTint=ridgeMode ? Vec3{0.90f,1.00f,1.15f} : Vec3{0.34f,0.39f,0.47f};
+  /* w14-pbr: de-blue courtyard boulders to match the neutral masonry. */
+  materials[3].albedoTint=ridgeMode ? Vec3{0.90f,0.96f,1.05f} : Vec3{0.36f,0.37f,0.40f};
   materials[3].hasHeight=true; materials[3].height=groundHeightTex; materials[3].parallaxScale=0.018f;
   /* mat 4 snow, 7 iron, 8 banner and all figure materials below:
      hasHeight=false, parallaxScale=0.f (default) — woodHeightTex is uploaded
@@ -199,7 +202,11 @@ bool World::init(int w, int h, uint64_t seed_, std::string* err, bool ridge) {
      R/B~1.73) in firelight while moon-shadowed folds stay dark rather than
      glowing. Courtyard-only: ridge never uses mat 8. */
   materials[8].map=bMap; materials[8].hasMap=true; materials[8].doubleSide=true;
-  materials[8].albedoTint={2.75f,3.50f,5.45f}; materials[8].roughness=.95f;
+  /* w14-pbr: hypbr natural_linen_plain brings weave + grime; retint from the
+     dark seeded #5c4f3c cloth to the same fire-lit cream target. */
+  materials[8].normal=bN; materials[8].rough=bR;
+  materials[8].hasNormal=materials[8].hasRough=true; materials[8].normalScale=.75f;
+  materials[8].albedoTint={0.92f,1.00f,1.28f}; materials[8].roughness=.95f;
   /* Snow-mask opt-in: only snow-dusted ground (0) and snow (4) sample the
      world print/scrape mask; shade materials stay untouched. */
   materials[0].useSnowMask=true;

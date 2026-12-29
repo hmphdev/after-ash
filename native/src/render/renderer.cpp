@@ -813,6 +813,14 @@ uniform mediump sampler2D uMap;      /* unit 0 */
 uniform mediump sampler2D uSnowMask; /* unit 1 */
 uniform highp sampler2DShadow uShadowMap;     /* unit 2 */
 uniform highp sampler2DShadow uFireShadowMap; /* unit 3 */
+uniform mediump sampler2D uNormalMap; /* unit 4 */
+uniform mediump sampler2D uRoughMap;  /* unit 5 */
+uniform mediump sampler2D uHeightMap; /* unit 6 */
+uniform float uHasNormal;
+uniform float uHasRough;
+uniform float uHasHeight;
+uniform float uParallaxScale;
+uniform float uNormalScale;
 uniform vec3 uTint;
 uniform float uRoughness;
 uniform float uMetallic;
@@ -891,8 +899,44 @@ void main(){
     core *= mix(0.70, 1.0, smoothstep(-0.015, 0.085, vLocalPos.y));
     if(smoothstep(0.0, clamp(uSoftFeather, 0.10, 0.60), core) < dither12(gl_FragCoord.xy)) discard;
   }
-  vec4 tex = texture(uMap, vUv);
-  vec3 albedo = tex.rgb * uTint;
+  highp vec3 camVec = uCamPos - vWorldPos;
+  highp float camDist = sqrt(dot(camVec, camVec));
+  vec3 N0 = normalize(vNormal);
+  if(!gl_FrontFacing) N0 = -N0;
+  vec3 V = normalize(camVec);
+  /* Derivative cotangent frame lifted from ashfall-native shaders.h:497-509
+     (author's prior project; identical to three.js r180 MIT
+     normalmap_pars_fragment.glsl.js getTangentFrame). Evaluated ONLY when
+     this draw has a normal map or near-field height parallax. */
+  mediump vec3 T = vec3(1.0, 0.0, 0.0);
+  mediump vec3 B = vec3(0.0, 1.0, 0.0);
+  bool nearRelief = (uHasHeight > 0.5 && uParallaxScale > 0.0 && camDist < 8.0);
+  if(uHasNormal > 0.5 || nearRelief){
+    highp vec3 dp1 = dFdx(vWorldPos), dp2 = dFdy(vWorldPos);
+    highp vec2 duv1 = dFdx(vUv), duv2 = dFdy(vUv);
+    highp vec3 dp2perp = cross(dp2, N0), dp1perp = cross(N0, dp1);
+    highp vec3 t = dp2perp * duv1.x + dp1perp * duv2.x;
+    highp vec3 b = dp2perp * duv1.y + dp1perp * duv2.y;
+    highp float m = max(dot(t, t), dot(b, b));
+    if(m > 1e-20){
+      highp float inv = inversesqrt(m);
+      T = t * inv; B = b * inv;
+    }
+  }
+  /* 1 height tap max: near-field 1-step parallax + crevice AO from the same
+     sample (desktop kSolidFS formula, deepened to 0.55 in mortar joints).
+     Beyond 8 m both parallax and the height fetch are skipped. */
+  vec2 uv = vUv;
+  float creviceAO = 1.0;
+  if(nearRelief){
+    float h0 = texture(uHeightMap, uv).r;
+    vec2 vt = vec2(dot(V, T), dot(V, B)) / max(dot(V, N0), 0.35);
+    vt = clamp(vt, vec2(-1.5), vec2(1.5));
+    uv = uv - vt * (h0 * uParallaxScale);
+    creviceAO = mix(0.55, 1.0, smoothstep(0.15, 0.55, h0));
+  }
+  vec4 tex = texture(uMap, uv);
+  vec3 albedo = tex.rgb * uTint * creviceAO;
   if(uUseSnowMask > 0.5){
     vec2 muv = (vWorldPos.xz - uMaskOrigin) / max(uMaskCoverage, 1e-4) + 0.5;
     if(muv.x >= 0.0 && muv.x <= 1.0 && muv.y >= 0.0 && muv.y <= 1.0){
@@ -908,9 +952,16 @@ void main(){
     vec3 amb = uSkyAmbient + uGroundAmbient + vec3(0.008, 0.012, 0.022);
     albedo *= mix(vec3(1.0), amb * (0.86 / max(amb.b, 1e-4)), clamp(uColdMix, 0.0, 1.0));
   }
-  vec3 N = normalize(vNormal);
-  if(!gl_FrontFacing) N = -N;
-  vec3 V = normalize(uCamPos - vWorldPos);
+  vec3 N = N0;
+  if(uHasNormal > 0.5){
+    /* 1 normal tap; three.js r180 MIT normal_fragment_maps.glsl.js tbn*mapN */
+    vec2 nxy = texture(uNormalMap, uv).xy * 2.0 - 1.0;
+    nxy *= uNormalScale;
+    float nz = sqrt(max(1.0 - dot(nxy, nxy), 0.0));
+    N = normalize(T * nxy.x + B * nxy.y + N0 * nz);
+  }
+  float rough = uRoughness;
+  if(uHasRough > 0.5) rough = clamp(texture(uRoughMap, uv).g, 0.04, 1.0);
   float kdScale = 1.0 - uMetallic;
   float ny = N.y*0.5 + 0.5;
   float ao = (0.80 + 0.20*ny) * clamp(0.78 + vWorldPos.y*0.045, 0.62, 1.0);
@@ -924,11 +975,12 @@ void main(){
   float mdl = max(dot(N, uMoonDir), 0.0);
   vec3 moonRad = uMoonColor * uMoonIntensity;
   col += albedo * kdScale * moonRad * mdl * moonVis;
-  if(uRoughness < 0.9){
+  if(rough < 0.9){
     vec3 H = normalize(uMoonDir + V);
     float s = max(dot(N, H), 0.0);
     s *= s; s *= s; s *= s; /* ^8, no pow */
-    col += F0 * s * (1.0 - uRoughness) * 0.8 * moonRad * mdl * moonVis;
+    float rf = 1.0 - rough;
+    col += F0 * s * rf * rf * 1.6 * moonRad * mdl * moonVis;
   }
   if(snow) col += hemi * vec3(0.06, 0.09, 0.16) * (1.0 - moonVis);
 
@@ -1863,6 +1915,7 @@ bool debugProfileEnabled(){
 struct MobileSolidLocs {
   GLint viewProj=-1, model=-1, normalMat=-1;
   GLint tint=-1, roughness=-1, metallic=-1, opacity=-1;
+  GLint hasNormal=-1, hasRough=-1, hasHeight=-1, parallaxScale=-1, normalScale=-1;
   GLint snowSparkle=-1, useSnowMask=-1, maskOrigin=-1, maskCoverage=-1;
   GLint iceSheen=-1, softEdge=-1, coldMix=-1, softFeather=-1, softPlanar=-1;
   GLint coatDark=-1;
@@ -1927,6 +1980,34 @@ unsigned uploadTexture(const Image& img, bool srgb){
   if(isPow2(img.w) && isPow2(img.h)){
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
     glGenerateMipmap(GL_TEXTURE_2D);
+#ifndef GL_EXT_texture_filter_anisotropic
+#define GL_EXT_texture_filter_anisotropic 1
+#define GL_TEXTURE_MAX_ANISOTROPY_EXT 0x84FF
+#define GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT 0x84FF
+#endif
+    /* Cheap oblique-view sharpness for flagstone/masonry; opt-in via extension. */
+    static float maxAniso = -1.f;
+    if(maxAniso < 0.f){
+      maxAniso = 1.f;
+      GLint exts = 0;
+      glGetIntegerv(GL_NUM_EXTENSIONS, &exts);
+      for(GLint i = 0; i < exts; ++i){
+        const GLubyte* e = glGetStringi(GL_EXTENSIONS, (GLuint)i);
+        if(e && std::strcmp((const char*)e, "GL_EXT_texture_filter_anisotropic") == 0){
+          glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &maxAniso);
+          break;
+        }
+      }
+    }
+    if(maxAniso > 1.f){
+#ifdef __ANDROID__
+      const float want = 4.f;
+#else
+      const float want = 16.f;
+#endif
+      glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT,
+                      std::min(want, maxAniso));
+    }
   }else{
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
   }
@@ -2098,6 +2179,11 @@ bool Renderer::init(std::string* err){
     M.roughness = uloc(progSolid, "uRoughness");
     M.metallic = uloc(progSolid, "uMetallic");
     M.opacity = uloc(progSolid, "uOpacity");
+    M.hasNormal = uloc(progSolid, "uHasNormal");
+    M.hasRough = uloc(progSolid, "uHasRough");
+    M.hasHeight = uloc(progSolid, "uHasHeight");
+    M.parallaxScale = uloc(progSolid, "uParallaxScale");
+    M.normalScale = uloc(progSolid, "uNormalScale");
     M.snowSparkle = uloc(progSolid, "uSnowSparkle");
     M.useSnowMask = uloc(progSolid, "uUseSnowMask");
     M.maskOrigin = uloc(progSolid, "uMaskOrigin");
@@ -2216,11 +2302,15 @@ bool Renderer::init(std::string* err){
   /* Sampler -> texture-unit bindings (program state, set once). */
   glUseProgram(progSolid);
 #ifdef __ANDROID__
-  /* Compact 4-unit layout: albedo, snow mask, moon shadow, fire shadow. */
+  /* Compact 7-unit layout: albedo, snow mask, moon shadow, fire shadow,
+     + gated normal / roughness / height PBR maps. */
   glUniform1i(uloc(progSolid, "uMap"), 0);
   glUniform1i(uloc(progSolid, "uSnowMask"), 1);
   glUniform1i(uloc(progSolid, "uShadowMap"), 2);
   glUniform1i(uloc(progSolid, "uFireShadowMap"), 3);
+  glUniform1i(uloc(progSolid, "uNormalMap"), 4);
+  glUniform1i(uloc(progSolid, "uRoughMap"), 5);
+  glUniform1i(uloc(progSolid, "uHeightMap"), 6);
 #else
   glUniform1i(uloc(progSolid, "uMap"), 0);
   glUniform1i(uloc(progSolid, "uNormalMap"), 1);
@@ -2602,6 +2692,14 @@ void Renderer::drawSolid(const GpuMesh& gm, const Mat4& model, const Material& m
     glUniform1f(M.roughness, mat.roughness);
     glUniform1f(M.metallic, mat.metallic);
     glUniform1f(M.opacity, mat.opacity);
+    /* Per-draw PBR gates: materials without maps pay zero extra taps. */
+    glUniform1f(M.hasNormal, (mat.hasNormal && mat.normal) ? 1.f : 0.f);
+    glUniform1f(M.hasRough, (mat.hasRough && mat.rough) ? 1.f : 0.f);
+    unsigned mHeight = (mat.hasHeight && mat.height) ? (unsigned)mat.height : heightTex;
+    bool mRelief = (mat.hasHeight && mHeight && mat.parallaxScale > 0.f);
+    glUniform1f(M.hasHeight, mRelief ? 1.f : 0.f);
+    glUniform1f(M.parallaxScale, mRelief ? mat.parallaxScale : 0.f);
+    glUniform1f(M.normalScale, mat.normalScale);
     glUniform1f(M.snowSparkle, mat.snowSparkle);
     glUniform1f(M.iceSheen, mat.iceSheen);
     glUniform1f(M.softEdge, mat.softEdge ? 1.f : 0.f);
@@ -2623,6 +2721,12 @@ void Renderer::drawSolid(const GpuMesh& gm, const Mat4& model, const Material& m
     glBindTexture(GL_TEXTURE_2D, shadowReady ? shadowTex : gWhiteTex);
     glActiveTexture(GL_TEXTURE3);
     glBindTexture(GL_TEXTURE_2D, fireShadowReady ? fireShadowTex : gWhiteTex);
+    glActiveTexture(GL_TEXTURE4);
+    glBindTexture(GL_TEXTURE_2D, (mat.hasNormal && mat.normal) ? mat.normal : gFlatNormalTex);
+    glActiveTexture(GL_TEXTURE5);
+    glBindTexture(GL_TEXTURE_2D, (mat.hasRough && mat.rough) ? mat.rough : gWhiteTex);
+    glActiveTexture(GL_TEXTURE6);
+    glBindTexture(GL_TEXTURE_2D, mHeight ? (GLuint)mHeight : gWhiteTex);
     glActiveTexture(GL_TEXTURE0);
     if(mat.additive){
       glEnable(GL_BLEND);

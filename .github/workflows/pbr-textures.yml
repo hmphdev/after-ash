@@ -1,0 +1,72 @@
+name: PBR textures
+
+# Reproducible headless bake of the six baked PBR material sets consumed by
+# native/src/assets/procedural_textures.cpp. All art is synthesized by
+# wrong-nebula/hypbr (MIT, pinned commit); this workflow only invokes its CLI,
+# verifies tileability, and repacks the five required maps per material.
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/pbr-textures.yml'
+      - 'assets/textures/**'
+
+jobs:
+  bake:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install hypbr (MIT, pinned)
+        run: |
+          git clone https://github.com/wrong-nebula/hypbr.git /tmp/hypbr
+          git -C /tmp/hypbr checkout 83a0cb859ad03324185632019402ba01ba31f242
+          python -m pip install --upgrade pip
+          python -m pip install numpy pillow
+          python -m pip install /tmp/hypbr
+      - name: Synthesize 6 PBR sets (512x512, fixed seeds)
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/pbr_bake
+          hypbr synth basalt_ashlar_block       --size 512 --seed 1337 --weather-preset aged   --wear 0.45 --dust 0.15 --out /tmp/pbr_bake/stone
+          hypbr synth bluestone_flagstone       --size 512 --seed 2049 --weather-preset dusty  --wear 0.55 --dirt 0.35 --out /tmp/pbr_bake/ground
+          hypbr synth fresh_snow_ground         --size 512 --seed 3109 --wear 0.00                            --out /tmp/pbr_bake/snow
+          hypbr synth weathered_driftwood       --size 512 --seed 4111 --weather-preset aged   --wear 0.50 --dust 0.20 --out /tmp/pbr_bake/wood
+          hypbr synth khaki_chino_twill         --size 512 --seed 5171 --weather-preset dusty  --wear 0.65 --dirt 0.55 --out /tmp/pbr_bake/banner
+          hypbr synth glacier_blue_ice          --size 512 --seed 6197 --wear 0.30                            --out /tmp/pbr_bake/ice
+      - name: Seam verification gate
+        run: |
+          set -euo pipefail
+          for name in stone ground snow wood banner ice; do
+            hypbr verify /tmp/pbr_bake/$name/* --json > /tmp/pbr_bake/${name}_verify.json
+            python -c "import json,sys; r=json.load(open(sys.argv[1])); assert r['passed'], sys.argv[1]" /tmp/pbr_bake/${name}_verify.json
+          done
+      - name: Repack 5 maps per material into assets/textures
+        run: |
+          python - <<'PY'
+          from PIL import Image
+          import glob, os
+          pairs = {
+              'albedo_delit.png': 'albedo.png',
+              'normal.png': 'normal.png',
+              'height.png': 'height.png',
+              'roughness.png': 'roughness.png',
+              'ao.png': 'ao.png',
+          }
+          for name in ('stone', 'ground', 'snow', 'wood', 'banner', 'ice'):
+              src = glob.glob(f'/tmp/pbr_bake/{name}/*/')[0]
+              dst = os.path.join('assets', 'textures', name)
+              os.makedirs(dst, exist_ok=True)
+              for a, b in pairs.items():
+                  im = Image.open(os.path.join(src, a))
+                  if im.mode not in ('RGB', 'L'):
+                      im = im.convert('RGB')
+                  im.save(os.path.join(dst, b), optimize=True)
+          PY
+          du -sh assets/textures
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pbr-textures-512
+          path: assets/textures/
