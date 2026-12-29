@@ -775,6 +775,295 @@ void main(){
 }
 )GLSL";
 
+#ifdef __ANDROID__
+/* ------------------- Android compact shader tier (Adreno 610) -------------------
+   Separate, specialised programs instead of one highp uber-shader with runtime
+   branches: fp16 (mediump) ALU runs at 2x fp16 rate on Adreno 6xx, highp is
+   kept only for world position, camera vector and shadow coordinates. No
+   snow FBM / sparkle hashes, no tangentBasis or normal-map perturb, no height
+   parallax, no fire-haze smoothstep stack, no charcoal/coat/skin rim stacks,
+   at most 1 fire point + 1 lamp spot, 1 hardware-compared shadow tap per map,
+   Narkowicz ACES + sqrt() sRGB encode. Desktop sources above/below are
+   untouched and remain bit-identical. */
+const char* kSolidVSMobile = R"GLSL(#version 300 es
+precision highp float;
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNrm;
+layout(location=2) in vec2 aUv;
+uniform mat4 uModel;
+uniform mat4 uViewProj;
+uniform mediump mat3 uNormalMat;
+out highp vec3 vWorldPos;
+out mediump vec3 vNormal;
+out mediump vec2 vUv;
+out mediump vec3 vLocalPos;
+void main(){
+  highp vec4 wp = uModel * vec4(aPos, 1.0);
+  vWorldPos = wp.xyz;
+  vNormal = normalize(uNormalMat * aNrm);
+  vUv = aUv;
+  vLocalPos = aPos;
+  gl_Position = uViewProj * wp;
+}
+)GLSL";
+
+const char* kSolidFSMobile = R"GLSL(#version 300 es
+precision mediump float;
+uniform mediump sampler2D uMap;      /* unit 0 */
+uniform mediump sampler2D uSnowMask; /* unit 1 */
+uniform highp sampler2DShadow uShadowMap;     /* unit 2 */
+uniform highp sampler2DShadow uFireShadowMap; /* unit 3 */
+uniform vec3 uTint;
+uniform float uRoughness;
+uniform float uMetallic;
+uniform float uOpacity;
+uniform float uSnowSparkle;  /* >0 -> blue snow hemi + 1-hash detail, no sparkle */
+uniform float uUseSnowMask;
+uniform vec2 uMaskOrigin;
+uniform float uMaskCoverage;
+uniform float uIceSheen;
+uniform float uSoftEdge;
+uniform float uColdMix;
+uniform float uSoftFeather;
+uniform float uSoftPlanar;
+uniform float uCoatDark;
+uniform highp vec3 uCamPos;
+uniform vec3 uMoonDir;
+uniform vec3 uMoonColor;
+uniform float uMoonIntensity;
+uniform vec3 uSkyAmbient;
+uniform vec3 uGroundAmbient;
+uniform float uAmbientIntensity;
+uniform vec3 uFogColor;
+uniform float uFogDensity;
+uniform float uExposure;
+uniform highp mat4 uShadowVP;
+uniform float uShadowEnabled;
+uniform highp mat4 uFireShadowVP;
+uniform float uFireShadowEnabled;
+uniform vec3 uFirePos;
+uniform vec3 uFireColor;
+uniform float uFireIntensity;
+uniform float uFireRange;
+uniform vec3 uSpotPos;
+uniform vec3 uSpotDir;
+uniform vec3 uSpotColor;
+uniform vec4 uSpotParam; /* (intensity, range, cosInner, cosOuter) */
+in highp vec3 vWorldPos;
+in mediump vec3 vNormal;
+in mediump vec2 vUv;
+in mediump vec3 vLocalPos;
+out vec4 fragColor;
+
+float dither12(vec2 p){
+  return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+float shadowVis(highp vec3 wp, vec3 nrm){
+  if(uShadowEnabled < 0.5) return 1.0;
+  float slope = clamp(1.0 - clamp(dot(nrm, uMoonDir), 0.0, 1.0), 0.0, 1.0);
+  highp vec4 sc = uShadowVP * vec4(wp + nrm * (0.02 + 0.06*slope), 1.0);
+  if(sc.w <= 0.0) return 1.0;
+  highp vec3 uvz = sc.xyz / sc.w * 0.5 + 0.5;
+  if(any(lessThan(uvz, vec3(0.0))) || any(greaterThan(uvz, vec3(1.0)))) return 1.0;
+  float bias = clamp(0.0012 + 0.004*slope, 0.0, 0.01);
+  return texture(uShadowMap, vec3(uvz.xy, uvz.z - bias));
+}
+float fireVis(highp vec3 wp, vec3 nrm){
+  if(uFireShadowEnabled < 0.5 || uFireIntensity <= 0.0) return 1.0;
+  highp vec3 toFire = uFirePos - wp;
+  highp float d2 = dot(toFire, toFire);
+  if(d2 < 1e-6) return 1.0;
+  vec3 L = toFire * inversesqrt(d2);
+  float slope = clamp(1.0 - abs(dot(nrm, L)), 0.0, 1.0);
+  highp vec4 sc = uFireShadowVP * vec4(wp + nrm * (0.012 + 0.025*slope), 1.0);
+  if(sc.w <= 0.0) return 1.0;
+  highp vec3 uvz = sc.xyz / sc.w * 0.5 + 0.5;
+  if(any(lessThan(uvz, vec3(0.0))) || any(greaterThan(uvz, vec3(1.0)))) return 1.0;
+  float bias = clamp(0.0003 + 0.0012*slope, 0.0, 0.004);
+  return texture(uFireShadowMap, vec3(uvz.xy, uvz.z - bias));
+}
+void main(){
+  /* Soft ground snow patches: cheap dithered alpha-to-coverage feather. */
+  if(uSoftEdge > 0.5){
+    float core = (uSoftPlanar > 0.5)
+      ? 1.0 - clamp(length((vUv - 0.5) * 2.0), 0.0, 1.0)
+      : 1.0 - cos(clamp(vUv.y - 1.0, 0.0, 1.0) * 1.5707963);
+    core *= mix(0.70, 1.0, smoothstep(-0.015, 0.085, vLocalPos.y));
+    if(smoothstep(0.0, clamp(uSoftFeather, 0.10, 0.60), core) < dither12(gl_FragCoord.xy)) discard;
+  }
+  vec4 tex = texture(uMap, vUv);
+  vec3 albedo = tex.rgb * uTint;
+  if(uUseSnowMask > 0.5){
+    vec2 muv = (vWorldPos.xz - uMaskOrigin) / max(uMaskCoverage, 1e-4) + 0.5;
+    if(muv.x >= 0.0 && muv.x <= 1.0 && muv.y >= 0.0 && muv.y <= 1.0){
+      vec4 m = texture(uSnowMask, vec2(muv.x, 1.0 - muv.y));
+      albedo *= mix(vec3(1.0), vec3(0.30, 0.42, 0.66), m.r);
+      albedo = mix(albedo, vec3(0.50, 0.60, 0.75), m.g*0.22);
+    }
+  }
+  bool snow = uSnowSparkle > 0.001;
+  if(max(step(0.001, uSnowSparkle), uUseSnowMask) > 0.5)
+    albedo *= 0.965 + 0.07 * dither12(floor(vWorldPos.xz * 3.1));
+  if(uSoftEdge > 0.5){
+    vec3 amb = uSkyAmbient + uGroundAmbient + vec3(0.008, 0.012, 0.022);
+    albedo *= mix(vec3(1.0), amb * (0.86 / max(amb.b, 1e-4)), clamp(uColdMix, 0.0, 1.0));
+  }
+  vec3 N = normalize(vNormal);
+  if(!gl_FrontFacing) N = -N;
+  vec3 V = normalize(uCamPos - vWorldPos);
+  float kdScale = 1.0 - uMetallic;
+  float ny = N.y*0.5 + 0.5;
+  float ao = (0.80 + 0.20*ny) * clamp(0.78 + vWorldPos.y*0.045, 0.62, 1.0);
+  vec3 hemi = mix(uGroundAmbient, uSkyAmbient, ny) * uAmbientIntensity * ao;
+  if(snow) hemi *= vec3(0.55, 0.72, 1.05);
+  vec3 F0 = mix(vec3(0.04), albedo, uMetallic);
+  vec3 col = hemi * (albedo*kdScale + F0*(0.25 + 0.75*uMetallic));
+
+  /* Moon directional + 1 hardware shadow compare. */
+  float moonVis = shadowVis(vWorldPos, N);
+  float mdl = max(dot(N, uMoonDir), 0.0);
+  vec3 moonRad = uMoonColor * uMoonIntensity;
+  col += albedo * kdScale * moonRad * mdl * moonVis;
+  if(uRoughness < 0.9){
+    vec3 H = normalize(uMoonDir + V);
+    float s = max(dot(N, H), 0.0);
+    s *= s; s *= s; s *= s; /* ^8, no pow */
+    col += F0 * s * (1.0 - uRoughness) * 0.8 * moonRad * mdl * moonVis;
+  }
+  if(snow) col += hemi * vec3(0.06, 0.09, 0.16) * (1.0 - moonVis);
+
+  /* Fire (point slot 0): 1 point, 1 shadow tap, merged warm ground bounce. */
+  if(uFireIntensity > 0.0){
+    highp vec3 Lp = uFirePos - vWorldPos;
+    highp float d2 = dot(Lp, Lp);
+    float rng = max(uFireRange, 0.001);
+    if(d2 < rng*rng && d2 > 1e-6){
+      highp float d = sqrt(d2);
+      float w = 1.0 - d/rng; w *= w;
+      float att = uFireIntensity * w / (1.0 + d2*(3.0/(rng*rng)));
+      float ndl = max(dot(N, Lp/d), 0.0);
+      float fvis = fireVis(vWorldPos, N);
+      vec3 fRad = uFireColor * att;
+      col += albedo * kdScale * fRad * ndl * fvis;
+      col += fRad * albedo * fvis * (0.018 + 2.00*smoothstep(0.55, 0.92, N.y)*ndl);
+    }
+  }
+  /* Lamp cone (spot slot 0 only). */
+  if(uSpotParam.x > 0.0){
+    highp vec3 Lp = uSpotPos - vWorldPos;
+    highp float d2 = dot(Lp, Lp);
+    float rng = max(uSpotParam.y, 0.001);
+    if(d2 < rng*rng && d2 > 1e-6){
+      highp float d = sqrt(d2);
+      float w = 1.0 - d/rng; w *= w;
+      float att = uSpotParam.x * w / (1.0 + d2*(3.0/(rng*rng)));
+      float cone = smoothstep(uSpotParam.w, uSpotParam.z,
+                              dot(-Lp/d, normalize(uSpotDir)));
+      col += albedo * kdScale * uSpotColor * att * cone * max(dot(N, Lp/d), 0.0);
+    }
+  }
+  if(uIceSheen > 0.5){
+    float f = 1.0 - clamp(dot(N, V), 0.0, 1.0); f *= f;
+    col += vec3(0.018, 0.115, 0.125) * (0.50 + 0.70*f);
+  }
+  /* Compact cool moon rim on the charcoal coat (replaces the v20/v23 stacks). */
+  col += uSkyAmbient * uAmbientIntensity * 0.9
+       * vec3(0.22, 0.58, 1.80) * uCoatDark * max(dot(N, uMoonDir), 0.0);
+
+  highp vec3 dv = uCamPos - vWorldPos;
+  float fd = uFogDensity * sqrt(dot(dv, dv));
+  float ff = clamp(1.0 - exp(-fd*fd), 0.0, 1.0);
+  vec3 x = mix(col, uFogColor, ff) * uExposure;
+  vec3 tm = clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14), 0.0, 1.0);
+  fragColor = vec4(sqrt(tm), tex.a*uOpacity);
+}
+)GLSL";
+
+const char* kTonemapChunkMobile = R"GLSL(
+vec3 tonemapOutput(vec3 linearHDR, float exposure){
+  vec3 x = max(linearHDR * exposure, vec3(0.0));
+  vec3 c = clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14), 0.0, 1.0);
+  return sqrt(c); /* ~sRGB, no pow() */
+}
+float fogFactorExp2(float density, float dist){
+  float d2 = density*density*dist*dist;
+  return clamp(1.0 - exp(-d2), 0.0, 1.0);
+}
+)GLSL";
+
+const std::string kFlatFSMobile = std::string(R"GLSL(#version 300 es
+precision mediump float;
+uniform vec3 uColor;
+uniform vec3 uCamPos;
+uniform vec3 uFogColor;
+uniform float uFogDensity;
+uniform float uExposure;
+in highp vec3 vWorldPos;
+out vec4 fragColor;
+)GLSL") + kTonemapChunkMobile + R"GLSL(
+void main(){
+  float ff = fogFactorExp2(uFogDensity, length(uCamPos - vWorldPos));
+  fragColor = vec4(tonemapOutput(mix(uColor, uFogColor, ff), uExposure), 1.0);
+}
+)GLSL";
+
+const std::string kSpriteFSMobile = std::string(R"GLSL(#version 300 es
+precision mediump float;
+uniform mediump sampler2D uTex;
+uniform vec3 uTint;
+uniform float uOpacity;
+uniform float uExposure;
+in vec2 vUv;
+in float vFogFade;
+out vec4 fragColor;
+)GLSL") + kTonemapChunkMobile + R"GLSL(
+void main(){
+  vec4 t = texture(uTex, vUv);
+  fragColor = vec4(tonemapOutput(t.rgb*uTint, uExposure), t.a*uOpacity*vFogFade);
+}
+)GLSL";
+
+/* Post pass: 3 bloom taps (center + 2 axis), mild toe/warm-highlight grade,
+   sqrt-free vignette and 1-op interleaved-gradient grain. Drops the desktop
+   aurora sine stack and the 6-hash stipple/grain/grade stack. */
+const char* kPostFSMobile = R"GLSL(#version 300 es
+precision mediump float;
+uniform mediump sampler2D uScene;
+uniform mediump sampler2D uGodRayTex;
+uniform vec2 uRes;
+uniform float uVignette;
+uniform float uGrain;
+uniform float uBloom;
+uniform vec3 uGodRayTint;
+uniform float uGodRay;
+in vec2 vUv;
+out vec4 fragColor;
+void main(){
+  vec4 c = texture(uScene, vUv);
+  vec3 col = c.rgb;
+  if(uBloom > 0.0){
+    vec2 px = 2.0 / max(uRes, vec2(1.0));
+    vec3 b = max(texture(uScene, vUv).rgb - 0.45, 0.0)*0.40;
+    b += max(texture(uScene, vUv + vec2(px.x, 0.0)).rgb - 0.45, 0.0)*0.30;
+    b += max(texture(uScene, vUv - vec2(0.0, px.y)).rgb - 0.45, 0.0)*0.30;
+    col += uBloom * b;
+  }
+  if(uGodRay > 0.001){
+    col += uGodRayTint * (texture(uGodRayTex, vUv).r * (uGodRay * 0.18));
+  }
+  float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
+  col *= mix(0.78, 1.0, smoothstep(0.0, 0.34, lum));
+  col += vec3(0.022 * (1.0 - smoothstep(0.0, 0.18, lum)));
+  col *= mix(vec3(1.0), vec3(1.05, 0.99, 0.93), smoothstep(0.45, 0.85, lum));
+  vec2 q = vUv - 0.5;
+  col *= 1.0 - uVignette * smoothstep(0.10, 0.45, dot(q, q));
+  float n = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+  col += (n - 0.5) * uGrain;
+  fragColor = vec4(clamp(col, 0.0, 1.0), c.a);
+}
+)GLSL";
+#endif
+
 const char* kFlatVS = R"GLSL(#version 300 es
 layout(location=0) in vec3 aPos;
 uniform mat4 uModel;
@@ -1446,8 +1735,15 @@ bool makeShadowTarget(unsigned& texOut, unsigned& fboOut, int size){
   glGenTextures(1, &tex);
   if(!tex) return false;
   glBindTexture(GL_TEXTURE_2D, tex);
+#ifdef __ANDROID__
+  /* Adreno 610: 16-bit depth + hardware compare (sampler2DShadow, 1 tap).
+     Half the depth bandwidth of DEPTH_COMPONENT24 and no ALU depth compare. */
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT16, size, size, 0,
+               GL_DEPTH_COMPONENT, GL_UNSIGNED_SHORT, nullptr);
+#else
   glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, size, size, 0,
                GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, nullptr);
+#endif
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
@@ -1461,6 +1757,12 @@ bool makeShadowTarget(unsigned& texOut, unsigned& fboOut, int size){
   glBindFramebuffer(GL_FRAMEBUFFER, 0);
   glBindTexture(GL_TEXTURE_2D, 0);
   if(!ok){ glDeleteTextures(1, &tex); glDeleteFramebuffers(1, &fbo); return false; }
+#ifdef __ANDROID__
+  /* Enable hardware compare only after the FBO is proven complete. */
+  glBindTexture(GL_TEXTURE_2D, tex);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
+#endif
   texOut = tex; fboOut = fbo;
   return true;
 }
@@ -1545,6 +1847,34 @@ float srgbEncodef(float c){
 }
 
 #ifdef __ANDROID__
+extern "C" int __system_property_get(const char* name, char* value);
+/* Production path is fully async: zero glFinish(), zero chrono probes.
+   Opt in to the legacy synchronised stage timings with
+   `setprop debug.afterash.profile 1`. */
+bool debugProfileEnabled(){
+  static const bool enabled = []{
+    char buf[16] = {};
+    return __system_property_get("debug.afterash.profile", buf) > 0 && buf[0] == '1';
+  }();
+  return enabled;
+}
+/* Uniform locations for the compact Android solid program (only the uniforms
+   that program declares; unused desktop gates are compiled out). */
+struct MobileSolidLocs {
+  GLint viewProj=-1, model=-1, normalMat=-1;
+  GLint tint=-1, roughness=-1, metallic=-1, opacity=-1;
+  GLint snowSparkle=-1, useSnowMask=-1, maskOrigin=-1, maskCoverage=-1;
+  GLint iceSheen=-1, softEdge=-1, coldMix=-1, softFeather=-1, softPlanar=-1;
+  GLint coatDark=-1;
+  GLint camPos=-1, moonDir=-1, moonColor=-1, moonIntensity=-1;
+  GLint skyAmbient=-1, groundAmbient=-1, ambientIntensity=-1;
+  GLint fogColor=-1, fogDensity=-1, exposure=-1;
+  GLint shadowVP=-1, shadowEnabled=-1, fireShadowVP=-1, fireShadowEnabled=-1;
+  GLint firePos=-1, fireColor=-1, fireIntensity=-1, fireRange=-1;
+  GLint spotPos=-1, spotDir=-1, spotColor=-1, spotParam=-1;
+};
+MobileSolidLocs gMobileSolidLocs;
+
 /* Diagnostic stage timings: glFinish() stalls the pipeline, so accumulate
    per-frame costs and emit one averaged line every ~30 frames from drawPost. */
 struct Timing {
@@ -1710,17 +2040,29 @@ void drawMesh(const GpuMesh& gm){
 bool Renderer::init(std::string* err){
   shutdown();
   std::string log;
+#ifdef __ANDROID__
+  progSolid  = compileProgram(kSolidVSMobile, kSolidFSMobile, log, "progSolid");
+  if(progSolid) progFlat  = compileProgram(kFlatVS, kFlatFSMobile, log, "progFlat");
+  if(progSolid && progFlat)
+    progSprite = compileProgram(kSpriteVS, kSpriteFSMobile, log, "progSprite");
+#else
   progSolid  = compileProgram(kSolidVS, kSolidFS, log, "progSolid");
   if(progSolid) progFlat  = compileProgram(kFlatVS, kFlatFS, log, "progFlat");
   if(progSolid && progFlat)
     progSprite = compileProgram(kSpriteVS, kSpriteFS, log, "progSprite");
+#endif
   /* Depth pass is optional: a missing depth program disables shadows
      but must not fail the whole renderer. */
   if(progSolid && progFlat && progSprite)
     progDepth = compileProgram(kDepthVS, kDepthFS, log, "progDepth");
   /* Post pass is likewise optional: drawPost() no-ops without it. */
-  if(progSolid && progFlat && progSprite)
+  if(progSolid && progFlat && progSprite){
+#ifdef __ANDROID__
+    progPost = compileProgram(kPostVS, kPostFSMobile, log, "progPost");
+#else
     progPost = compileProgram(kPostVS, kPostFS, log, "progPost");
+#endif
+  }
   /* v18 cheap god rays: two tiny optional programs sharing kPostVS.
      Failure simply disables shafts; never fatal to init(). */
   godRaysDisabled = false;
@@ -1746,6 +2088,50 @@ bool Renderer::init(std::string* err){
   ensureFallbackTextures();
 
   /* Cache uniform locations. */
+#ifdef __ANDROID__
+  {
+    MobileSolidLocs& M = gMobileSolidLocs;
+    M.viewProj = uloc(progSolid, "uViewProj");
+    M.model = uloc(progSolid, "uModel");
+    M.normalMat = uloc(progSolid, "uNormalMat");
+    M.tint = uloc(progSolid, "uTint");
+    M.roughness = uloc(progSolid, "uRoughness");
+    M.metallic = uloc(progSolid, "uMetallic");
+    M.opacity = uloc(progSolid, "uOpacity");
+    M.snowSparkle = uloc(progSolid, "uSnowSparkle");
+    M.useSnowMask = uloc(progSolid, "uUseSnowMask");
+    M.maskOrigin = uloc(progSolid, "uMaskOrigin");
+    M.maskCoverage = uloc(progSolid, "uMaskCoverage");
+    M.iceSheen = uloc(progSolid, "uIceSheen");
+    M.softEdge = uloc(progSolid, "uSoftEdge");
+    M.coldMix = uloc(progSolid, "uColdMix");
+    M.softFeather = uloc(progSolid, "uSoftFeather");
+    M.softPlanar = uloc(progSolid, "uSoftPlanar");
+    M.coatDark = uloc(progSolid, "uCoatDark");
+    M.camPos = uloc(progSolid, "uCamPos");
+    M.moonDir = uloc(progSolid, "uMoonDir");
+    M.moonColor = uloc(progSolid, "uMoonColor");
+    M.moonIntensity = uloc(progSolid, "uMoonIntensity");
+    M.skyAmbient = uloc(progSolid, "uSkyAmbient");
+    M.groundAmbient = uloc(progSolid, "uGroundAmbient");
+    M.ambientIntensity = uloc(progSolid, "uAmbientIntensity");
+    M.fogColor = uloc(progSolid, "uFogColor");
+    M.fogDensity = uloc(progSolid, "uFogDensity");
+    M.exposure = uloc(progSolid, "uExposure");
+    M.shadowVP = uloc(progSolid, "uShadowVP");
+    M.shadowEnabled = uloc(progSolid, "uShadowEnabled");
+    M.fireShadowVP = uloc(progSolid, "uFireShadowVP");
+    M.fireShadowEnabled = uloc(progSolid, "uFireShadowEnabled");
+    M.firePos = uloc(progSolid, "uFirePos");
+    M.fireColor = uloc(progSolid, "uFireColor");
+    M.fireIntensity = uloc(progSolid, "uFireIntensity");
+    M.fireRange = uloc(progSolid, "uFireRange");
+    M.spotPos = uloc(progSolid, "uSpotPos");
+    M.spotDir = uloc(progSolid, "uSpotDir");
+    M.spotColor = uloc(progSolid, "uSpotColor");
+    M.spotParam = uloc(progSolid, "uSpotParam");
+  }
+#else
   SolidLocs& S = gSolidLocs;
   S.viewProj = uloc(progSolid, "uViewProj");
   S.model = uloc(progSolid, "uModel");
@@ -1798,6 +2184,7 @@ bool Renderer::init(std::string* err){
   S.time = uloc(progSolid, "uTime");
   S.skinShade = uloc(progSolid, "uSkinShade");
   S.coatDark = uloc(progSolid, "uCoatDark");
+#endif
 
   if(progDepth){
     gDepthLocs.shadowVP = uloc(progDepth, "uShadowVP");
@@ -1828,6 +2215,13 @@ bool Renderer::init(std::string* err){
 
   /* Sampler -> texture-unit bindings (program state, set once). */
   glUseProgram(progSolid);
+#ifdef __ANDROID__
+  /* Compact 4-unit layout: albedo, snow mask, moon shadow, fire shadow. */
+  glUniform1i(uloc(progSolid, "uMap"), 0);
+  glUniform1i(uloc(progSolid, "uSnowMask"), 1);
+  glUniform1i(uloc(progSolid, "uShadowMap"), 2);
+  glUniform1i(uloc(progSolid, "uFireShadowMap"), 3);
+#else
   glUniform1i(uloc(progSolid, "uMap"), 0);
   glUniform1i(uloc(progSolid, "uNormalMap"), 1);
   glUniform1i(uloc(progSolid, "uRoughMap"), 2);
@@ -1835,6 +2229,7 @@ bool Renderer::init(std::string* err){
   glUniform1i(uloc(progSolid, "uSnowMask"), 4);
   glUniform1i(uloc(progSolid, "uHeightMap"), 5);
   glUniform1i(uloc(progSolid, "uFireShadowMap"), 6);
+#endif
   /* Moon shadow target: prefer 2048, fall back to 1024, else shadows off
      (uShadowEnabled=0 -> fully lit). Never fatal. */
   shadowReady = false;
@@ -1961,6 +2356,9 @@ void Renderer::shutdown(){
   gPostLocs = PostLocs{};
   gGodOccLocs = GodRayLocs{};
   gGodBlurLocs = GodRayLocs{};
+#ifdef __ANDROID__
+  gMobileSolidLocs = MobileSolidLocs{};
+#endif
 }
 
 void Renderer::setSnowMask(unsigned tex, float originX, float originZ, float coverage){
@@ -2018,9 +2416,11 @@ void Renderer::clear(const Vec3& color, float exposure) const{
 
 void Renderer::beginFrame(const Mat4& viewProj, const Lights& lights){
 #ifdef __ANDROID__
-  gTiming.sceneStart = Timing::Clock::now();
-  gTiming.solidTimed = false;
-  gTiming.frameSolidMs = 0.0;
+  if(debugProfileEnabled()){
+    gTiming.sceneStart = Timing::Clock::now();
+    gTiming.solidTimed = false;
+    gTiming.frameSolidMs = 0.0;
+  }
 #endif
   frameViewProj = viewProj;
   frustumValid = extractFrustumPlanes(viewProj, frustumPlanes);
@@ -2046,6 +2446,7 @@ void Renderer::beginFrame(const Mat4& viewProj, const Lights& lights){
   if(pc > 2) pc = 2;
 #endif
   cachedFireIntensity = (pc > 0) ? lights.points[0].intensity : 0.f;
+#ifndef __ANDROID__
   float ptPos[12] = {0};
   float ptCol[12] = {0};
   float ptInt[4] = {0,0,0,0};
@@ -2057,10 +2458,12 @@ void Renderer::beginFrame(const Mat4& viewProj, const Lights& lights){
     ptInt[i] = p.intensity;
     ptRange[i] = p.range > 0.f ? p.range : 1.f;
   }
+#endif
 
   int sc = lights.spotCount;
   if(sc < 0) sc = 0;
   if(sc > 2) sc = 2;
+#ifndef __ANDROID__
   float spPos[6] = {0};
   float spDir[6] = {0,0,0, 0,0,0};
   float spCol[6] = {0};
@@ -2076,8 +2479,51 @@ void Renderer::beginFrame(const Mat4& viewProj, const Lights& lights){
     spParam[i*4+2] = s.cosInner;
     spParam[i*4+3] = s.cosOuter;
   }
+#endif
 
   if(progSolid){
+#ifdef __ANDROID__
+    /* Compact frame constants for kSolidFSMobile: only 1 fire point + 1 spot. */
+    const MobileSolidLocs& M = gMobileSolidLocs;
+    Vec3 moonDir = lights.moonDir.normalized();
+    glUseProgram(progSolid);
+    glUniformMatrix4fv(M.viewProj, 1, GL_FALSE, viewProj.m);
+    glUniform3f(M.camPos, camPos.x, camPos.y, camPos.z);
+    glUniform3f(M.moonDir, moonDir.x, moonDir.y, moonDir.z);
+    glUniform3f(M.moonColor, lights.moonColor.x, lights.moonColor.y, lights.moonColor.z);
+    glUniform1f(M.moonIntensity, lights.moonIntensity);
+    glUniform3f(M.skyAmbient, lights.skyAmbient.x, lights.skyAmbient.y, lights.skyAmbient.z);
+    glUniform3f(M.groundAmbient, lights.groundAmbient.x, lights.groundAmbient.y, lights.groundAmbient.z);
+    glUniform1f(M.ambientIntensity, lights.ambientIntensity);
+    glUniform3f(M.fogColor, lights.fogColor.x, lights.fogColor.y, lights.fogColor.z);
+    glUniform1f(M.fogDensity, lights.fogDensity);
+    glUniform1f(M.exposure, lights.exposure);
+    glUniformMatrix4fv(M.shadowVP, 1, GL_FALSE, shadowVP.m);
+    glUniform1f(M.shadowEnabled, shadowReady ? 1.f : 0.f);
+    glUniformMatrix4fv(M.fireShadowVP, 1, GL_FALSE, fireShadowVP.m);
+    glUniform1f(M.fireShadowEnabled,
+                (fireShadowReady && fireShadowCaptured && cachedFireIntensity > 0.f) ? 1.f : 0.f);
+    if(pc > 0){
+      const Lights::Point& p = lights.points[0];
+      glUniform3f(M.firePos, p.pos.x, p.pos.y, p.pos.z);
+      glUniform3f(M.fireColor, p.color.x, p.color.y, p.color.z);
+      glUniform1f(M.fireIntensity, p.intensity);
+      glUniform1f(M.fireRange, p.range > 0.f ? p.range : 1.f);
+    }else{
+      glUniform1f(M.fireIntensity, 0.f);
+    }
+    if(sc > 0){
+      const Lights::Spot& s = lights.spots[0];
+      Vec3 d = s.dir.length() > 1e-9f ? s.dir.normalized() : Vec3{0,-0.3f,-1}.normalized();
+      glUniform3f(M.spotPos, s.pos.x, s.pos.y, s.pos.z);
+      glUniform3f(M.spotDir, d.x, d.y, d.z);
+      glUniform3f(M.spotColor, s.color.x, s.color.y, s.color.z);
+      glUniform4f(M.spotParam, s.intensity, s.range > 0.f ? s.range : 1.f,
+                  s.cosInner, s.cosOuter);
+    }else{
+      glUniform4f(M.spotParam, 0.f, 1.f, 0.88f, 0.72f);
+    }
+#else
     const SolidLocs& S = gSolidLocs;
     Vec3 moonDir = lights.moonDir.normalized();
     glUseProgram(progSolid);
@@ -2115,6 +2561,7 @@ void Renderer::beginFrame(const Mat4& viewProj, const Lights& lights){
     /* Wrapped dither phase; material-specific soft uniforms are per-draw only. */
     solidTime = std::fmod(solidTime + 0.0416667f, 64.f);
     glUniform1f(S.time, solidTime);
+#endif
   }
   if(progFlat){
     const FlatLocs& F = gFlatLocs;
@@ -2141,7 +2588,63 @@ void Renderer::beginFrame(const Mat4& viewProj, const Lights& lights){
 void Renderer::drawSolid(const GpuMesh& gm, const Mat4& model, const Material& mat){
   if(!gm.valid() || !progSolid) return;
 #ifdef __ANDROID__
-  gTiming.solidStart = Timing::Clock::now();
+  const bool profile = debugProfileEnabled();
+  if(profile) gTiming.solidStart = Timing::Clock::now();
+  {
+    /* Compact mobile draw: ~16 uniform uploads and <=4 texture binds. */
+    const MobileSolidLocs& M = gMobileSolidLocs;
+    glUseProgram(progSolid);
+    glUniformMatrix4fv(M.model, 1, GL_FALSE, model.m);
+    float nm[9];
+    normalMatrixFromModel(model, nm);
+    glUniformMatrix3fv(M.normalMat, 1, GL_FALSE, nm);
+    glUniform3f(M.tint, mat.albedoTint.x, mat.albedoTint.y, mat.albedoTint.z);
+    glUniform1f(M.roughness, mat.roughness);
+    glUniform1f(M.metallic, mat.metallic);
+    glUniform1f(M.opacity, mat.opacity);
+    glUniform1f(M.snowSparkle, mat.snowSparkle);
+    glUniform1f(M.iceSheen, mat.iceSheen);
+    glUniform1f(M.softEdge, mat.softEdge ? 1.f : 0.f);
+    glUniform1f(M.coldMix, mat.coldMix);
+    glUniform1f(M.softFeather, mat.softFeather);
+    glUniform1f(M.softPlanar, mat.softPlanar ? 1.f : 0.f);
+    glUniform1f(M.useSnowMask, (mat.useSnowMask && maskValid) ? 1.f : 0.f);
+    glUniform2f(M.maskOrigin, maskOriginX, maskOriginZ);
+    glUniform1f(M.maskCoverage, maskCoverage);
+    glUniform1f(M.coatDark, (!mat.hasMap && !mat.hasRough && mat.hasNormal
+                             && mat.metallic < 0.1f && mat.roughness >= 0.85f
+                             && mat.albedoTint.z > mat.albedoTint.x
+                             && mat.albedoTint.x < 0.02f) ? 1.f : 0.f);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, (mat.hasMap && mat.map) ? mat.map : gWhiteTex);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, (maskValid && maskTex) ? (GLuint)maskTex : gBlackTex);
+    glActiveTexture(GL_TEXTURE2);
+    glBindTexture(GL_TEXTURE_2D, shadowReady ? shadowTex : gWhiteTex);
+    glActiveTexture(GL_TEXTURE3);
+    glBindTexture(GL_TEXTURE_2D, fireShadowReady ? fireShadowTex : gWhiteTex);
+    glActiveTexture(GL_TEXTURE0);
+    if(mat.additive){
+      glEnable(GL_BLEND);
+      glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+      glDepthMask(GL_FALSE);
+    }else if(mat.opacity < 0.999f){
+      glEnable(GL_BLEND);
+      glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+      glDepthMask(GL_FALSE);
+    }else{
+      glDisable(GL_BLEND);
+      glDepthMask(GL_TRUE);
+    }
+    if(mat.doubleSide) glDisable(GL_CULL_FACE);
+    else glEnable(GL_CULL_FACE);
+    drawMesh(gm);
+    glDepthMask(GL_TRUE);
+    glDisable(GL_BLEND);
+    glEnable(GL_CULL_FACE);
+    if(profile) gTiming.solidSubmitMs += Timing::ms(gTiming.solidStart, Timing::Clock::now());
+    return;
+  }
 #endif
   const SolidLocs& S = gSolidLocs;
   glUseProgram(progSolid);
@@ -2231,9 +2734,6 @@ void Renderer::drawSolid(const GpuMesh& gm, const Mat4& model, const Material& m
   glDepthMask(GL_TRUE);
   glDisable(GL_BLEND);
   glEnable(GL_CULL_FACE);
-#ifdef __ANDROID__
-  gTiming.solidSubmitMs += Timing::ms(gTiming.solidStart, Timing::Clock::now());
-#endif
 }
 
 /* ------------------------------ shadow pass ------------------------------ */
@@ -2241,7 +2741,7 @@ void Renderer::drawSolid(const GpuMesh& gm, const Mat4& model, const Material& m
 bool Renderer::beginShadowPass(const Mat4& shadowVP_){
   if(!shadowReady || !progDepth || !shadowFBO) return false;
 #ifdef __ANDROID__
-  gTiming.shadowStart = Timing::Clock::now();
+  if(debugProfileEnabled()) gTiming.shadowStart = Timing::Clock::now();
 #endif
   shadowVP = shadowVP_;
   setupDepthTarget(shadowFBO, shadowSize, shadowVP, progDepth,
@@ -2253,8 +2753,10 @@ bool Renderer::beginShadowPass(const Mat4& shadowVP_){
 void Renderer::endShadowPass(){
   if(!shadowActive) return;
 #ifdef __ANDROID__
-  glFinish();
-  gTiming.moonShadowMs += Timing::ms(gTiming.shadowStart, Timing::Clock::now());
+  if(debugProfileEnabled()){
+    glFinish();
+    gTiming.moonShadowMs += Timing::ms(gTiming.shadowStart, Timing::Clock::now());
+  }
 #endif
   shadowActive = false;
   restoreDepthTarget(savedViewport, savedFramebuffer);
@@ -2348,7 +2850,8 @@ void Renderer::drawFlat(const GpuMesh& gm, const Mat4& model, const Vec3& color)
 void Renderer::drawGodRays(int W, int H){
   if(godRayStrength <= 0.f || godRaysDisabled || !progGodOcc || !progGodBlur || !postVao || !postTex) return;
 #ifdef __ANDROID__
-  gTiming.godStart = Timing::Clock::now();
+  const bool profile = debugProfileEnabled();
+  if(profile) gTiming.godStart = Timing::Clock::now();
 #endif
   int savedFBO = 0, savedVP[4] = {0,0,0,0};
   glGetIntegerv(GL_FRAMEBUFFER_BINDING, &savedFBO);
@@ -2407,8 +2910,10 @@ void Renderer::drawGodRays(int W, int H){
   glCullFace(GL_BACK);
   glFrontFace(GL_CCW);
 #ifdef __ANDROID__
-  glFinish();
-  gTiming.godRaysMs += Timing::ms(gTiming.godStart, Timing::Clock::now());
+  if(profile){
+    glFinish();
+    gTiming.godRaysMs += Timing::ms(gTiming.godStart, Timing::Clock::now());
+  }
 #endif
 }
 
@@ -2418,17 +2923,20 @@ void Renderer::drawPost(float time, float vignette, float grain, float bloom, fl
   int W = vpW, H = vpH;
   if(W <= 0 || H <= 0) return;
 #ifdef __ANDROID__
-  /* Force all preceding scene/particle draws to finish, then measure post
-     separately with its own glFinish(). Log once per ~30 frames. */
-  glFinish();
-  double sceneThis = Timing::ms(gTiming.sceneStart, Timing::Clock::now());
-  gTiming.sceneMs += sceneThis;
-  /* Split scene into solid (moon shadow + solid geometry, timed at the first
-     drawSpriteRoll) vs sprites/particles (the remainder up to drawPost). */
-  double solidThis = gTiming.solidTimed ? gTiming.frameSolidMs : sceneThis;
-  gTiming.solidDrawMs += solidThis;
-  gTiming.spriteDrawMs += (sceneThis - solidThis);
-  gTiming.postStart = Timing::Clock::now();
+  /* Production path stays async (no glFinish). Only when debugProfile is on
+     do we drain the GPU to split scene/post stage timings. */
+  const bool profile = debugProfileEnabled();
+  if(profile){
+    glFinish();
+    double sceneThis = Timing::ms(gTiming.sceneStart, Timing::Clock::now());
+    gTiming.sceneMs += sceneThis;
+    /* Split scene into solid (moon shadow + solid geometry, timed at the first
+       drawSpriteRoll) vs sprites/particles (the remainder up to drawPost). */
+    double solidThis = gTiming.solidTimed ? gTiming.frameSolidMs : sceneThis;
+    gTiming.solidDrawMs += solidThis;
+    gTiming.spriteDrawMs += (sceneThis - solidThis);
+    gTiming.postStart = Timing::Clock::now();
+  }
 #endif
   if(!postTex || postTexW != W || postTexH != H){
     if(postTex){ glDeleteTextures(1, &postTex); postTex = 0; }
@@ -2473,6 +2981,16 @@ void Renderer::drawPost(float time, float vignette, float grain, float bloom, fl
   glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, W, H);
 #endif
   glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)savedFBO);
+#ifdef __ANDROID__
+  /* Tiler hint: the scene's depth buffer is dead once the color copy is taken
+     (all remaining passes are fullscreen with depth test off; next frame's
+     shadow passes use their own FBOs and clear() clears main depth). Lets
+     Adreno discard the depth tile instead of writing it back to system RAM. */
+  if(savedFBO != 0){
+    const GLenum deadDepth = GL_DEPTH_ATTACHMENT;
+    glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &deadDepth);
+  }
+#endif
   /* v18: half-res god-ray passes read the postTex copy and restore our FBO
      and viewport before the main post triangle runs. Do NOT require
      godRaysReady before calling drawGodRays: on the first frame (including
@@ -2493,12 +3011,18 @@ void Renderer::drawPost(float time, float vignette, float grain, float bloom, fl
   const PostLocs& P = gPostLocs;
   glUniform1i(P.scene, 0);
   glUniform2f(P.res, (float)W, (float)H);
+#ifndef __ANDROID__
   glUniform1f(P.time, time);
+#endif
   glUniform1f(P.vignette, vignette);
   glUniform1f(P.grain, grain);
   glUniform1f(P.bloom, bloom);
+#ifdef __ANDROID__
+  /* kPostFSMobile has no stipple/aurora/time uniforms. */
+#else
   glUniform1f(P.stipple, stipple);
   glUniform1f(P.aurora, auroraStrength);
+#endif
   glUniform1f(P.godRay, godOn ? godRayStrength : 0.f);
   glUniform3f(P.godRayTint, godRayTint.x, godRayTint.y, godRayTint.z);
   glActiveTexture(GL_TEXTURE1);
@@ -2517,18 +3041,20 @@ void Renderer::drawPost(float time, float vignette, float grain, float bloom, fl
   glCullFace(GL_BACK);
   glFrontFace(GL_CCW);
 #ifdef __ANDROID__
-  glFinish();
-  gTiming.postMs += Timing::ms(gTiming.postStart, Timing::Clock::now());
-  if(++gTiming.frames >= 30){
-    double n = (double)gTiming.frames;
-    AA_LOGI("gpu moonShadowMs %.1f solidSubmitMs %.1f sceneMs %.1f solidDrawMs %.1f spriteDrawMs %.1f godRaysMs %.1f postMs %.1f",
-            gTiming.moonShadowMs/n, gTiming.solidSubmitMs/n,
-            gTiming.sceneMs/n, gTiming.solidDrawMs/n, gTiming.spriteDrawMs/n,
-            gTiming.godRaysMs/n, gTiming.postMs/n);
-    gTiming.frames = 0;
-    gTiming.moonShadowMs = gTiming.solidSubmitMs = gTiming.sceneMs = 0.0;
-    gTiming.solidDrawMs = gTiming.spriteDrawMs = 0.0;
-    gTiming.godRaysMs = gTiming.postMs = 0.0;
+  if(profile){
+    glFinish();
+    gTiming.postMs += Timing::ms(gTiming.postStart, Timing::Clock::now());
+    if(++gTiming.frames >= 30){
+      double n = (double)gTiming.frames;
+      AA_LOGI("gpu moonShadowMs %.1f solidSubmitMs %.1f sceneMs %.1f solidDrawMs %.1f spriteDrawMs %.1f godRaysMs %.1f postMs %.1f",
+              gTiming.moonShadowMs/n, gTiming.solidSubmitMs/n,
+              gTiming.sceneMs/n, gTiming.solidDrawMs/n, gTiming.spriteDrawMs/n,
+              gTiming.godRaysMs/n, gTiming.postMs/n);
+      gTiming.frames = 0;
+      gTiming.moonShadowMs = gTiming.solidSubmitMs = gTiming.sceneMs = 0.0;
+      gTiming.solidDrawMs = gTiming.spriteDrawMs = 0.0;
+      gTiming.godRaysMs = gTiming.postMs = 0.0;
+    }
   }
 #endif
 }
@@ -2542,9 +3068,9 @@ void Renderer::drawSpriteRoll(const GpuMesh& quad, const Vec3& center, float siz
                               const Vec3& tint, float opacity, unsigned tex, float rollRad){
   if(!quad.valid() || !progSprite) return;
 #ifdef __ANDROID__
-  /* First sprite of the frame: drain GPU so solidDrawMs = moon shadow +
-     all solid geometry before any billboard/particle draws. */
-  if(!gTiming.solidTimed){
+  /* First sprite of the frame: when profiling is enabled, drain GPU so
+     solidDrawMs = moon shadow + all solid geometry before sprites. */
+  if(debugProfileEnabled() && !gTiming.solidTimed){
     glFinish();
     gTiming.frameSolidMs = Timing::ms(gTiming.sceneStart, Timing::Clock::now());
     gTiming.solidTimed = true;
