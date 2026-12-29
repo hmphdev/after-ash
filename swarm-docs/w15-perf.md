@@ -14,7 +14,9 @@ modules wired (`4f7fa06`). Desktop lookdev is untouched (all optimizations are
 | r3 (+fp16 TBN, 1× aniso, godrays off), 576×324, defaults | 19.5 ms (51.2 fps) |
 | r5 (+shadow-caster culling, cheaper fog), 576×324, defaults | 19.0 ms (53.0 fps) |
 | r7 (+uniform dedupe, particle trim), 576×324, defaults | 19.4 ms (51.5 fps) |
-| **Final, 400×225 (default), ao=.50 / ib=.25 / fog=1 / bloom=0 / fxaa=0** | **16.9–17.1 ms (58.8–59.3 fps)** |
+| **Final, 400×225 (default), ao=.50 / ib=.25 / fog=1 / bloom=0 / fxaa=0 — courtyard** | **16.7–17.2 ms (58.3–60.0 fps)** |
+| Final, 400×225 — ridge, lamp OFF | 16.6–17.0 ms (59.3–60.2 fps) |
+| Final, 400×225 — ridge, lamp ON | 16.7–17.1 ms (58.3–60.1 fps) |
 | Final, 400×225, ao=0 / ib=0 / fog=0 | 16.9–17.2 ms (58.1–59.2 fps) |
 | Final, 400×225, ao=.85 | 16.9–17.4 ms (57.5–59.3 fps) |
 | Final, 480×270, default knobs | 17.2–17.4 ms (57.5–58.1 fps) |
