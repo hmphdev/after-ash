@@ -13,8 +13,8 @@ struct PBRSet {
   Image albedo;
   Image normal;
   Image roughness; /* grayscale: value = roughness */
-  Image height;    /* baked 512 linear height (optional) */
-  Image ao;        /* baked 512 AO (optional; premultiplied into albedo) */
+  Image height;    /* baked 2048 linear height; Android tier 256 (optional) */
+  Image ao;        /* baked 2048 AO; Android tier 256 (premultiplied into albedo) */
 };
 
 /* Everything generated in-memory, seeded. No asset files, no JS artifacts —
@@ -52,7 +52,9 @@ struct ProceduralTextures {
 };
 ProceduralTextures generateProceduralTextures(uint64_t seed);
 
-/* Baked PBR asset loading (hypbr CLI output in assets/textures/<name>/).
+/* Baked PBR asset loading (2048 hypbr + layered micro-detail in
+   assets/textures/<name>/). Desktop loads full 2048; Android downsamples on
+   load to 1024 albedo / 512 normal / 256 height+roughness+AO (~38 MiB GPU).
    On Android call setTextureAssetManager() once with the AAssetManager* from
    AAssetManager_fromJava before World::init; on desktop the loader resolves
    assets/textures relative to CWD, the executable, or setTextureBaseDir().
