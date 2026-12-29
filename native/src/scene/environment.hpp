@@ -3,6 +3,7 @@
 #include "core/rng.hpp"
 #include "render/geometry.hpp"
 #include "render/renderer.hpp"
+#include "scene/fractal_tree.hpp"
 #include <vector>
 
 namespace aa {
@@ -32,6 +33,12 @@ struct Environment {
   /* banners: cloth meshes animated in game loop (vertex ripple) */
   struct Banner { int itemIndex=-1; Vec3 topPos{0,0,0}; };
   std::vector<Banner> banners;
+  /* GPU-instanced foliage placement (8 floats/instance, see FoliageInstance
+     in scene/fractal_tree.hpp). Additive data only: items, banners, colliders
+     and material ids are unchanged so World needs minimal wiring. */
+  std::vector<float> grassInstances;
+  std::vector<float> weedInstances;
+  std::vector<float> needleInstances;
 };
 
 /* Builds the Ref-1 courtyard: ground, rocks+drifts, 3 broken arches,

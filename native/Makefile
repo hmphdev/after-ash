@@ -9,6 +9,8 @@ SRCS := \
   src/assets/procedural_textures.cpp \
   src/render/geometry.cpp \
   src/render/renderer.cpp \
+  src/render/foliage.cpp \
+  src/scene/fractal_tree.cpp \
   src/scene/environment.cpp \
   src/scene/ridge.cpp \
   src/scene/footprints.cpp \
