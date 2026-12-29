@@ -54,6 +54,21 @@ int fboWidthFromProp() {
   return AA_FBO_W;
 }
 
+/* Simulation speed knob: `setprop debug.afterash.time_scale 0.5` (default,
+   cinematic), 0.75, 1.0 (real-time), etc. Applied to wall-clock dt so game
+   speed is independent of frame rate — at 10 fps the 0.05s dt clamp used to
+   run the world at half speed, while 60 fps ran at real time. */
+float timeScaleFromProp() {
+  char buf[128] = {0};
+  if (__system_property_get("debug.afterash.time_scale", buf) > 0) {
+    char* end = nullptr;
+    float s = std::strtof(buf, &end);
+    if (end && end != buf && *end == '\0' && s >= 0.1f && s <= 2.0f)
+      return s;
+  }
+  return 0.5f;
+}
+
 /* GPU-synchronising glFinish() is diagnostic only; gate it behind
    `adb shell setprop debug.afterash.profile 1` so production frames let the
    CPU and GPU overlap. */
@@ -194,9 +209,9 @@ bool initWorld(int w, int h, bool ridge) {
     return false;
   }
   g_worldContext = cur;
-  AA_LOGI("World ready FBO %dx%d surface %dx%d seed=%llu ridge=%d",
+  AA_LOGI("World ready FBO %dx%d surface %dx%d seed=%llu ridge=%d timeScale=%.2f",
           g_fboW, g_fboH, g_viewW, g_viewH,
-          (unsigned long long)g_seed, ridge ? 1 : 0);
+          (unsigned long long)g_seed, ridge ? 1 : 0, timeScaleFromProp());
   return true;
 }
 
@@ -219,7 +234,9 @@ Java_com_hmphdev_afterash_NativeEngine_nativeStep(JNIEnv*, jclass,
                                                   jboolean ridgeMode) {
   if (!g_world) return;
   refreshFboSize();
-  float dt = std::clamp(dtSec, 0.0001f, 0.05f);
+  /* Wall-clock dt (no 0.05 s clamp that made low fps run in slow motion),
+     scaled by debug.afterash.time_scale so speed never depends on fps. */
+  float dt = std::clamp(dtSec, 0.0001f, 0.25f) * timeScaleFromProp();
   bool ridge = ridgeMode == JNI_TRUE;
   if (ridge != g_world->ridgeMode) {
     if (!initWorld(g_viewW, g_viewH, ridge)) return;

@@ -232,7 +232,9 @@ class AfterAshView(
             val now = frameStart
             val elapsed = now - lastNanos
             lastNanos = now
-            val dt = min(elapsed / 1_000_000_000f, 0.05f)
+            /* Pass true frame interval up to 0.25 s; time scaling lives in
+               nativeStep so simulation speed never depends on frame rate. */
+            val dt = min(elapsed / 1_000_000_000f, 0.25f)
             if (!ready) return
 
             NativeEngine.nativeStep(dt, input.moveX, input.moveZ, input.lampOn, input.ridgeMode)
