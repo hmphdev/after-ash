@@ -205,6 +205,22 @@ Figure buildFigure(int coatMat, int darkMat, int skinMat, int hairMat, int leath
                   {.095f, -.615f, .180f, .006f, .003f, 0}})}),
       darkMat, torsoPiv);
 
+  /* 1b. w16 hem piping along the two long split coat tails (leatherMat):
+    * fine tapered edge binding follows the drape crease so the dark skirt
+    * silhouette reads as tailored cloth rather than flat dark facets. */
+  add("skirtTrim", merged({
+      makeRibbon({{-.112f, .040f, -.078f, .0022f, .0020f, 0},
+                  {-.140f, -.110f, -.069f, .0024f, .0020f, 0},
+                  {-.180f, -.340f, -.037f, .0022f, .0018f, 0},
+                  {-.205f, -.530f, .013f, .0018f, .0015f, 0},
+                  {-.207f, -.608f, .044f, .0006f, .0008f, 0}}),
+      makeRibbon({{.112f, .040f, -.078f, .0022f, .0020f, 0},
+                  {.146f, -.110f, -.067f, .0024f, .0020f, 0},
+                  {.204f, -.320f, -.027f, .0022f, .0018f, 0},
+                  {.246f, -.510f, .033f, .0018f, .0015f, 0},
+                  {.259f, -.603f, .079f, .0006f, .0008f, 0}})}),
+      leatherMat, torsoPiv);
+
   /* 2. Tailored dark charcoal jacket body (darkMat): strong hourglass taper
    * from shoulder halfW .163 to cinched waist .106, shoulder dome + caps,
    * high collar. Dominant dark luminance band across the torso ROI. */
@@ -269,7 +285,13 @@ Figure buildFigure(int coatMat, int darkMat, int skinMat, int hairMat, int leath
                   {.052f, .205f, -.126f, .0015f, .0014f, 1},
                   {.018f, .175f, -.118f, .0012f, .0012f, 1}}),
       PE(makeBox(.0018f, .18f, .0020f), {-.020f, .060f, -.115f}, {-.05f, 0.f, 0.f}),
-      PE(makeBox(.0018f, .18f, .0020f), {.020f, .060f, -.115f}, {-.05f, 0.f, 0.f})}),
+      PE(makeBox(.0018f, .18f, .0020f), {.020f, .060f, -.115f}, {-.05f, 0.f, 0.f}),
+      /* w16 diagonal cross-body satchel strap + two stitched breast pockets */
+      PE(makeBox(.016f, .43f, .008f), {.030f, .220f, -.116f}, {0.f, 0.f, .34f}),
+      PE(makeBox(.044f, .040f, .009f), {-.068f, .255f, -.117f}, {0.f, .10f, -.06f}),
+      PE(makeBox(.044f, .040f, .009f), {.080f, .250f, -.112f}, {0.f, -.10f, .06f}),
+      PE(makeBox(.040f, .005f, .004f), {-.068f, .274f, -.122f}, {0.f, .10f, -.06f}),
+      PE(makeBox(.040f, .005f, .004f), {.080f, .269f, -.117f}, {0.f, -.10f, .06f})}),
       leatherMat, torsoPiv);
 
   /* 3d. Shoulder epaulettes (coatMat) with brass studs: slanted shoulder
@@ -638,7 +660,26 @@ Figure buildFigure(int coatMat, int darkMat, int skinMat, int hairMat, int leath
                   {.255f, -.074f, .145f, .004f, .005f, 1}}),
       PES(makeSphere(.022f, 8, 6), {.058f, .038f, .120f}, kZero, {1.15f, .85f, .90f}),
       PES(makeSphere(.021f, 8, 6), {.112f, .014f, .133f}, kZero, {1.15f, .85f, .90f}),
-      PES(makeSphere(.018f, 8, 6), {.176f, -.024f, .144f}, kZero, {1.15f, .85f, .90f})}),
+      PES(makeSphere(.018f, 8, 6), {.176f, -.024f, .144f}, kZero, {1.15f, .85f, .90f}),
+      /* w16: 4 fine tapered stray wind strands layered over the heavy locks;
+         thin (2-6mm roots) and curled tips break the crown/wind silhouette
+         without crossing the eye/brow plane (all outside |x|>=.09 or y>=.17) */
+      makeRibbon({{-.050f, .222f, -.022f, .006f, .004f, 1},
+                  {.030f, .238f, -.032f, .005f, .0035f, 1},
+                  {.115f, .228f, -.020f, .003f, .0025f, 1},
+                  {.185f, .195f, .000f, .0010f, .0012f, 1}}),
+      makeRibbon({{.040f, .205f, -.052f, .006f, .004f, 1},
+                  {.125f, .188f, -.036f, .005f, .0035f, 1},
+                  {.205f, .160f, -.006f, .003f, .0025f, 1},
+                  {.270f, .128f, .022f, .0009f, .0012f, 1}}),
+      makeRibbon({{.088f, .145f, -.030f, .006f, .004f, 1},
+                  {.160f, .112f, -.010f, .004f, .003f, 1},
+                  {.225f, .074f, .018f, .002f, .002f, 1},
+                  {.268f, .042f, .040f, .0008f, .0010f, 1}}),
+      makeRibbon({{-.100f, .168f, .020f, .005f, .004f, 1},
+                  {-.140f, .102f, .048f, .004f, .003f, 1},
+                  {-.158f, .020f, .072f, .002f, .002f, 1},
+                  {-.142f, -.052f, .086f, .0008f, .0010f, 1}})}),
       hairMat, headPiv);
   add("hairTie", P(makeTorus(.024f, .006f, 10, 5), {.022f, .050f, .112f}),
       leatherMat, headPiv);
@@ -663,25 +704,38 @@ Figure buildFigure(int coatMat, int darkMat, int skinMat, int hairMat, int leath
       PE(makeBox(.038f, .016f, .012f), {-.028f, -.076f, -.092f}, {.10f, -.08f, -.06f})}),
       scarfMat, headPiv);
 
-  /* 13. Two thin tapered wind-streaming red ribbons (scarfMat), ~45-50%
-   * slimmer than v20 and pointed at the tips, flying LEFT (figure +X ->
-   * screen left at courtyard yaw 2.85). The upper tail streams nearly
-   * horizontally with a gentle S-wave to .415m reach; the lower tail drops
-   * away from a lower root with a varied wavy droop to dy = -.328. Both
-   * roots sit inside scarfWrap while a wide dark gap separates the tails. */
+  /* 13. w16: two FLOWING tapered red scarf tails (scarfMat) flying LEFT
+   * (figure +X -> screen left at courtyard yaw 2.85), replacing v20's stiff
+   * straight horizontal wings with multi-station S-waves, pinched cloth folds
+   * and forked pointed tips (makeClothStrip). Upper tail reaches .425m, lower
+   * tail drops to dy = -.318 with a dark gap between them; both roots stay
+   * inside scarfWrap and both ribbons catch the warm fire-facing rim light. */
   const Vec3 scarfPiv{0.075f, 1.462f, -0.025f};
   f.scarfTail = add("scarfTail", merged({
-      makeRibbon({{.000f, -.008f,  .000f, .017f, .005f, 1},
-                  {.105f, -.032f, -.028f, .016f, .005f, 1},
-                  {.225f, -.024f, -.062f, .013f, .004f, 1},
-                  {.330f, -.042f, -.090f, .009f, .003f, 1},
-                  {.415f, -.060f, -.108f, .0015f, .0015f, 1}}),
-      makeRibbon({{.008f, -.060f,  .006f, .016f, .005f, 1},
-                  {.105f, -.112f, -.028f, .015f, .005f, 1},
-                  {.205f, -.192f, -.064f, .012f, .004f, 1},
-                  {.285f, -.242f, -.096f, .009f, .003f, 1},
-                  {.330f, -.306f, -.116f, .005f, .0025f, 1},
-                  {.360f, -.328f, -.125f, .0015f, .0015f, 1}})}),
+      /* upper streaming tail: dip -> lifted crest -> dip -> pointed tip */
+      makeClothStrip({{.000f, -.006f,  .000f, .018f, .0055f},
+                      {.068f, -.029f, -.020f, .017f, .0050f},
+                      {.145f, -.017f, -.047f, .015f, .0045f},
+                      {.225f, -.043f, -.076f, .013f, .0040f},
+                      {.305f, -.025f, -.100f, .010f, .0032f},
+                      {.375f, -.056f, -.119f, .006f, .0024f},
+                      {.425f, -.080f, -.132f, .0015f, .0014f}}),
+      /* forked upper wisp peeling off the second crest */
+      makeClothStrip({{.275f, -.030f, -.092f, .0065f, .0028f},
+                      {.335f, -.008f, -.113f, .0045f, .0021f},
+                      {.390f, -.019f, -.131f, .0012f, .0012f}}),
+      /* lower drooping tail: two soft shoulders + wind curl */
+      makeClothStrip({{.006f, -.058f,  .006f, .017f, .0052f},
+                      {.072f, -.092f, -.021f, .016f, .0048f},
+                      {.142f, -.139f, -.050f, .014f, .0043f},
+                      {.206f, -.166f, -.074f, .012f, .0038f},
+                      {.264f, -.222f, -.098f, .009f, .0030f},
+                      {.315f, -.266f, -.117f, .006f, .0023f},
+                      {.352f, -.318f, -.129f, .0014f, .0014f}}),
+      /* narrow lower trailing thread (forked hem) */
+      makeClothStrip({{.228f, -.178f, -.080f, .0052f, .0022f},
+                      {.292f, -.203f, -.108f, .0034f, .0017f},
+                      {.344f, -.236f, -.126f, .0010f, .0010f}})}),
       scarfMat, scarfPiv);
 
   /* 14. Arms: tapered dark charcoal upper sleeves + coatMat forearm
@@ -807,20 +861,35 @@ Figure buildFigure(int coatMat, int darkMat, int skinMat, int hairMat, int leath
         makeRibbon({{0.f, -.030f, -.058f, .005f, .003f, 0},
                     {0.f, -.150f, -.055f, .005f, .003f, 0},
                     {0.f, -.330f, -.048f, .004f, .003f, 0}}),
-        PE(makeBox(.108f, .012f, .008f), {0.f, -.175f, -.050f}, {0.f, .06f, .10f})});
+        PE(makeBox(.108f, .012f, .008f), {0.f, -.175f, -.050f}, {0.f, .06f, .10f}),
+        /* w16 two angled thigh straps + rear gusset seam */
+        PE(makeBox(.112f, .011f, .008f), {0.f, -.255f, -.051f}, {0.f, .05f, -.12f}),
+        PE(makeBox(.100f, .010f, .008f), {0.f, -.320f, -.049f}, {0.f, .04f, .08f}),
+        makeRibbon({{.056f, -.020f, .004f, .0028f, .0022f, 0},
+                    {.058f, -.180f, .006f, .0026f, .0020f, 0},
+                    {.050f, -.340f, .004f, .0012f, .0015f, 0}})});
   };
   auto bootTrim = [&] {
     return merged({
         makeRibbon({{0.f, -.030f, -.050f, .0045f, .003f, 0},
                     {0.f, -.210f, -.044f, .0045f, .003f, 0},
                     {0.f, -.390f, -.046f, .0035f, .003f, 0}}),
-        PE(makeBox(.088f, .011f, .008f), {0.f, -.165f, -.045f}, {0.f, .05f, -.10f})});
+        PE(makeBox(.088f, .011f, .008f), {0.f, -.165f, -.045f}, {0.f, .05f, -.10f}),
+        /* w16 instep + ankle straps, cleanly above the sole */
+        PE(makeBox(.082f, .010f, .008f), {0.f, -.285f, -.040f}, {0.f, .04f, .09f}),
+        PE(makeBox(.074f, .010f, .008f), {0.f, -.365f, -.044f}, {0.f, .03f, -.08f})});
   };
   auto bootTopBuckle = [&] {
-    return P(makeBuckle(.026f, .020f, .009f, .004f), {0.f, -.072f, -.060f});
+    return merged({
+        P(makeBuckle(.026f, .020f, .009f, .004f), {0.f, -.072f, -.060f}),
+        P(makeSphere(.0042f, 6, 5), {-.054f, -.255f, -.056f}),
+        P(makeSphere(.0042f, 6, 5), {.054f, -.255f, -.056f})});
   };
   auto bootBuckle = [&] {
-    return P(makeBuckle(.026f, .020f, .009f, .004f), {0.f, -.066f, -.057f});
+    return merged({
+        P(makeBuckle(.026f, .020f, .009f, .004f), {0.f, -.066f, -.057f}),
+        P(makeSphere(.0038f, 6, 5), {-.042f, -.285f, -.046f}),
+        P(makeSphere(.0038f, 6, 5), {.042f, -.285f, -.046f})});
   };
   f.legL = add("legL", thighMesh(), darkMat, legLP);
   f.legR = add("legR", thighMesh(), darkMat, legRP);

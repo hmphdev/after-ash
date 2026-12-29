@@ -205,12 +205,15 @@ void paintNeedleCell(CutoutCanvas& cv, int, uint64_t seed) {
         float c[3];
         for (int k = 0; k < 3; ++k)
           c[k] = lerpf(needle[k] * sh + .012f * t * t, snow[k], sn);
-        cv.stroke(px, py, px + nx * l, py + ny * l, .0036f, .0016f, c);
+        cv.stroke(px, py, px + nx * l, py + ny * l, .0032f, .0012f, c);
       }
     }
   };
 
-  constexpr int pairs = 12;
+  /* w16: denser 18-pair needle spray with delicate snow-frosted tips and
+     softer antialiased alpha edges (256px cells) so conifer silhouettes read
+     as layered boughs rather than sparse dark wedges. */
+  constexpr int pairs = 18;
   for (int i = 0; i < pairs; ++i) {
     for (const float side : {-1.f, 1.f}) {
       const float t = ((float)i + .25f + .5f * rng.f01()) / (float)pairs;
@@ -242,7 +245,8 @@ void paintGrassCell(CutoutCanvas& cv, int variant, uint64_t seed) {
   const float dark[3]  = {.20f, .18f, .14f};
   const float frost[3] = {.60f, .68f, .78f};
   if (!weed) {
-    const int blades = 15 + rng.irange(0, 4);
+    /* w16 finer, sparser winter grass blades (narrower strokes, more frost) */
+    const int blades = 10 + rng.irange(0, 3);
     const float az0 = rng.range(0.f, kTwoPi);
     for (int i = 0; i < blades; ++i) {
       const float a = az0 + kGolden * (float)i + rng.range(-.18f, .18f);
@@ -261,8 +265,8 @@ void paintGrassCell(CutoutCanvas& cv, int variant, uint64_t seed) {
         float c[3];
         for (int k = 0; k < 3; ++k)
           c[k] = lerpf(straw[k] * tint * (.85f + .25f * t1), frost[k], snowK * (1.f - t1));
-        cv.stroke(px, py, nx, ny, .017f * (1.f - .40f * (float)s / 4.f),
-                  .017f * (1.f - .40f * (float)(s + 1) / 4.f), c);
+        cv.stroke(px, py, nx, ny, .010f * (1.f - .45f * (float)s / 4.f),
+                  .010f * (1.f - .45f * (float)(s + 1) / 4.f), c);
         px = nx; py = ny;
       }
     }
@@ -404,9 +408,18 @@ void appendBough(Mesh& bark, Mesh& snow, std::vector<float>& cards,
       }
     }
   }
-  /* FoliageSystem::Needles card instance (local tree space, +Y base). */
+  /* w16 two clustered needle-card instances per bough (crossed/offset spray)
+     with independent snow-frost and wind phase; both ride the single
+     GPU-instanced FoliageSystem::Needles draw call. */
+  const float yaw = std::atan2(flat.z, flat.x);
   pushFoliageInstance(cards, {base.x, base.y, base.z},
-                      len, wid, std::atan2(flat.z, flat.x), snowLoad, phase);
+                      len, wid, yaw, snowLoad, phase);
+  pushFoliageInstance(cards,
+                      {base.x + flat.x * len * .18f, base.y + .035f,
+                       base.z + flat.z * len * .18f},
+                      len * .82f, wid * .86f, yaw + .34f,
+                      clampf(snowLoad * .82f + .12f, 0.f, 1.f),
+                      std::fmod(phase + .37f, 1.f));
 }
 
 /* Per-node deterministic substream (author's mixPath). */
@@ -481,11 +494,12 @@ void grow(Mesh& bark, Mesh& snow, std::vector<float>& cards,
 } // namespace
 
 Image makeNeedleCutoutAtlas(uint64_t seed) {
-  return paintAtlas(128, seed, paintNeedleCell);
+  /* w16: 256px cells (512x512 2x2 atlas) for soft antialiased needle edges */
+  return paintAtlas(256, seed, paintNeedleCell);
 }
 
 Image makeGrassCutoutAtlas(uint64_t seed) {
-  return paintAtlas(64, seed, paintGrassCell);
+  return paintAtlas(128, seed, paintGrassCell);
 }
 
 FractalTreeSet generateFractalTree(Rng& rng, float height) {
