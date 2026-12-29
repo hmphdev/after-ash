@@ -36,13 +36,14 @@ struct AndroidShadowGate {
   void reset(){ frame = 0; lastHero = {1e9f, 1e9f, 1e9f}; }
   /* Shadow depth maps are world-aligned on the hero; the camera's gentle
      breathe does not invalidate them. Redraw on frame 1, when the hero
-     moves >0.15m (shadowVP recentring + pose change), and every 4th frame
-     as a safety refresh. */
+     moves >0.15m (shadowVP recentring + pose change), and every 6th frame
+     as a safety refresh (w16-mobile-pack: 4 -> 6, ~17% fewer moon depth
+     passes when standing still; movement threshold unchanged). */
   bool due(const Vec3& heroPos){
     bool doPass = (frame == 0);
     if(!doPass){
       Vec3 d = heroPos - lastHero;
-      doPass = (d.dot(d) > 0.15f*0.15f) || ((frame % 4) == 0);
+      doPass = (d.dot(d) > 0.15f*0.15f) || ((frame % 6) == 0);
     }
     if(doPass) lastHero = heroPos;
     ++frame;
@@ -873,9 +874,11 @@ void World::drawParticles(float t, float g){
   const int kFarCap = 24, kRoundCap = 30;
   const int kStreakCap = ridgeMode ? 240 : 60;
   const Vec3 camFwd = -(camRight.cross(camUp));
+  /* w16-mobile-pack: range cull 26m -> 22m; flakes beyond 22m are sub-pixel
+     and fog-faded at the 768x432 FBO, so look is unchanged. */
   auto visibleParticle = [&](const Vec3& p)->bool{
     Vec3 dv = p - camEye;
-    return dv.dot(camFwd) > 0.1f && dv.dot(dv) < 26.f*26.f;
+    return dv.dot(camFwd) > 0.1f && dv.dot(dv) < 22.f*22.f;
   };
 #else
   const int kConeRoundCap = 160, kConeStreakCap = ridgeMode ? 220 : 170;
