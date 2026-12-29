@@ -2492,8 +2492,16 @@ bool Renderer::init(std::string* err){
     W.iblIntensity = uloc(progSolid, "uIblIntensity");
     W.iblYaw = uloc(progSolid, "uIblYaw");
     glUniform1i(W.ao, 8);
+#ifdef __ANDROID__
+    /* w15-perf: bind uIblEnvMap once at init; drawSolid keeps unit 7 resident
+       and beginFrame only updates uIblIntensity. */
+    glUniform1i(W.iblEnv, 7);
+    glActiveTexture(GL_TEXTURE7);
+    glBindTexture(GL_TEXTURE_2D, ibl.ready() ? ibl.envTexture() : gBlackTex);
+#else
+    ibl.bindUniforms(progSolid); /* uIblEnvMap -> unit 7, intensity, yaw */
+#endif
   }
-  ibl.bindUniforms(progSolid); /* uIblEnvMap -> unit 7, intensity, yaw */
   glActiveTexture(GL_TEXTURE8);
   glBindTexture(GL_TEXTURE_2D, gWhiteTex);
   glActiveTexture(GL_TEXTURE0);
@@ -2882,11 +2890,17 @@ void Renderer::beginFrame(const Mat4& viewProj, const Lights& lights){
       glUniform3f(W.fogFirePos, firePos.x, firePos.y, firePos.z);
       float fs = std::min(fireInten, 8.f) * 0.035f;
       glUniform3f(W.fogFireColor, fireCol.x * fs, fireCol.y * fs, fireCol.z * fs);
-      glUniform2f(W.aoInvSize, gtao.aoScaleX(), gtao.aoScaleY());
-      glUniform1f(W.aoStrength, aoStrength);
+#ifdef __ANDROID__
+      /* w15-perf: IBL uniform (intensity/yaw only; uIblEnvMap sampler is
+         bound once at init and left on unit 7). */
+      if(W.iblIntensity >= 0) glUniform1f(W.iblIntensity, ibl.intensity());
+#else
       ibl.setMoonDir(moonDir);
       if(pc > 0) ibl.setFireDir(firePos - camPos);
       ibl.bindUniforms(progSolid);
+#endif
+      glUniform2f(W.aoInvSize, gtao.aoScaleX(), gtao.aoScaleY());
+      glUniform1f(W.aoStrength, aoStrength);
     }
   }
   if(progFlat){
@@ -3002,6 +3016,8 @@ void Renderer::drawSolid(const GpuMesh& gm, const Mat4& model, const Material& m
     glBindTexture(GL_TEXTURE_2D, (mat.hasRough && mat.rough) ? mat.rough : gWhiteTex);
     glActiveTexture(GL_TEXTURE6);
     glBindTexture(GL_TEXTURE_2D, mHeight ? (GLuint)mHeight : gWhiteTex);
+    glActiveTexture(GL_TEXTURE7);
+    glBindTexture(GL_TEXTURE_2D, ibl.ready() ? ibl.envTexture() : gBlackTex);
     glActiveTexture(GL_TEXTURE0);
     if(mat.additive){
       glEnable(GL_BLEND);

@@ -328,7 +328,52 @@ unsigned linkProgram(const char* fsBody, std::string* err, const char* tag) {
 
 } // namespace
 
-const char* IblEnv::glslChunk() { return kIblSampleChunk; }
+/* w15-perf mobile chunk: one texture fetch at irradiance mip 4, no yaw trig,
+   no roughness/DFG math, no getIBLRadiance/getIBLSpecular. */
+const char* kIblSampleChunkMobile = R"GLSL(
+#define AA_IBL_TEXEL_W (1.0 / 96.0)
+#define AA_IBL_TEXEL_H (1.0 / 320.0)
+#define AA_IBL_FACE_SIZE 32.0
+#define AA_IBL_LEVELS 5.0
+
+float aaIblGetFace(highp vec3 direction) {
+  highp vec3 a = abs(direction);
+  if (a.x > a.z) {
+    if (a.x > a.y) return direction.x > 0.0 ? 0.0 : 3.0;
+    return direction.y > 0.0 ? 1.0 : 4.0;
+  }
+  if (a.z > a.y) return direction.z > 0.0 ? 2.0 : 5.0;
+  return direction.y > 0.0 ? 1.0 : 4.0;
+}
+highp vec2 aaIblGetUV(highp vec3 direction, float face) {
+  highp vec2 uv;
+  if (face < 0.5)      uv = vec2( direction.z,  direction.y) / abs(direction.x);
+  else if (face < 1.5) uv = vec2(-direction.x, -direction.z) / abs(direction.y);
+  else if (face < 2.5) uv = vec2(-direction.x,  direction.y) / abs(direction.z);
+  else if (face < 3.5) uv = vec2(-direction.z,  direction.y) / abs(direction.x);
+  else if (face < 4.5) uv = vec2(-direction.x,  direction.z) / abs(direction.y);
+  else                 uv = vec2( direction.x,  direction.y) / abs(direction.z);
+  return 0.5 * (uv + 1.0);
+}
+highp vec3 aaIblSampleAtlas(highp vec3 dir, float roughness) {
+  float face = aaIblGetFace(dir);
+  highp vec2 uv = aaIblGetUV(dir, face) * (AA_IBL_FACE_SIZE - 2.0) + 1.0;
+  if (face > 2.0) { uv.y += AA_IBL_FACE_SIZE; face -= 3.0; }
+  uv.x += face * AA_IBL_FACE_SIZE;
+  uv.y += (AA_IBL_LEVELS - 1.0) * 2.0 * AA_IBL_FACE_SIZE; /* mip 4 irradiance */
+  uv *= vec2(AA_IBL_TEXEL_W, AA_IBL_TEXEL_H);
+  highp vec3 c = texture(uIblEnvMap, uv).rgb;
+  return c * c;
+}
+)GLSL";
+
+const char* IblEnv::glslChunk() {
+#ifdef __ANDROID__
+  return kIblSampleChunkMobile;
+#else
+  return kIblSampleChunk;
+#endif
+}
 
 bool IblEnv::init(std::string* err) {
   shutdown();
