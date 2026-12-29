@@ -220,8 +220,9 @@ bool World::init(int w, int h, uint64_t seed_, std::string* err, bool ridge) {
   /* w14-pbr: hypbr natural_linen_plain brings weave + grime; retint from the
      dark seeded #5c4f3c cloth to the same fire-lit cream target. */
   materials[8].normal=bN; materials[8].rough=bR;
-  materials[8].hasNormal=materials[8].hasRough=true; materials[8].normalScale=.75f;
-  materials[8].albedoTint={0.92f,1.00f,1.28f}; materials[8].roughness=.95f;
+  materials[8].hasNormal=materials[8].hasRough=true; materials[8].normalScale=.15f;
+  materials[8].albedoTint={0.72f,0.78f,0.98f}; materials[8].roughness=.95f;
+  materials[8].fineWeave=true; /* w14-wire: mirror-tile clean strip 4x3 -> fine cloth */
   /* Snow-mask opt-in: only snow-dusted ground (0) and snow (4) sample the
      world print/scrape mask; shade materials stay untouched. */
   materials[0].useSnowMask=true;

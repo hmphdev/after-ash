@@ -144,6 +144,7 @@ uniform mediump float uIblYaw;
 uniform mediump sampler2D uAo;
 uniform highp vec2 uAoInvSize;
 uniform float uAoStrength;
+uniform vec4 uBannerUv; /* x=enable, y=U tiles, z=V tiles */
 )GLSL") + kTonemapChunk + aa::PostFx::fogChunk()
  + aa::IblEnv::glslChunk() + aa::GtaoPass::glslChunk() + R"GLSL(
 float ggxD(float ndh, float roughness){
@@ -461,6 +462,13 @@ void main(){
     if(edgeAlpha < hash12(vec3(gl_FragCoord.xy, mod(uTime, 64.0)))) discard;
   }
   vec2 uv = vUv;
+  /* w14-wire: fine weathered cloth — mirror-tile the banner's clean outer
+     strip 4x3 so the baked linen weave reads as fine cloth, not coarse burlap. */
+  if(uBannerUv.x > 0.5){
+    vec2 st = (vUv - vec2(0.01, 0.25)) / vec2(0.22, 0.72);
+    st = 1.0 - abs(fract(st * uBannerUv.yz * 0.5) * 2.0 - 1.0);
+    uv = vec2(0.01, 0.25) + st * vec2(0.22, 0.72);
+  }
   float creviceAO = 1.0;
 )GLSL"
 #ifdef __ANDROID__
@@ -484,6 +492,10 @@ void main(){
 #endif
   + R"GLSL(  vec4 albedoTex = texture(uMap, uv);
   vec3 albedo = albedoTex.rgb * uTint;
+  /* w14-wire: soften the baked coarse linen crosshatch toward weathered
+     cream cloth (uBannerUv.w = weave softening, 0 for all other materials). */
+  if(uBannerUv.x > 0.5)
+    albedo = mix(albedo, vec3(0.30, 0.27, 0.22) * uTint, uBannerUv.w);
   /* World snow mask (boot prints + scrape trails, materials that opt in
      via uUseSnowMask): muv maps world XZ into the mask coverage square
      centred on uMaskOrigin. Upload path flips image rows (uploadTexture),
@@ -893,6 +905,7 @@ uniform mediump float uIblYaw;
 uniform mediump sampler2D uAo;
 uniform highp vec2 uAoInvSize;
 uniform float uAoStrength;
+uniform vec4 uBannerUv; /* x=enable, y=U tiles, z=V tiles */
 uniform highp mat4 uShadowVP;
 uniform float uShadowEnabled;
 uniform highp mat4 uFireShadowVP;
@@ -977,6 +990,11 @@ void main(){
      sample (desktop kSolidFS formula, deepened to 0.55 in mortar joints).
      Beyond 8 m both parallax and the height fetch are skipped. */
   vec2 uv = vUv;
+  if(uBannerUv.x > 0.5){
+    vec2 st = (vUv - vec2(0.01, 0.25)) / vec2(0.22, 0.72);
+    st = 1.0 - abs(fract(st * uBannerUv.yz * 0.5) * 2.0 - 1.0);
+    uv = vec2(0.01, 0.25) + st * vec2(0.22, 0.72);
+  }
   float creviceAO = 1.0;
   if(nearRelief){
     float h0 = texture(uHeightMap, uv).r;
@@ -987,6 +1005,8 @@ void main(){
   }
   vec4 tex = texture(uMap, uv);
   vec3 albedo = tex.rgb * uTint * creviceAO;
+  if(uBannerUv.x > 0.5)
+    albedo = mix(albedo, vec3(0.30, 0.27, 0.22) * uTint, uBannerUv.w);
   if(uUseSnowMask > 0.5){
     vec2 muv = (vWorldPos.xz - uMaskOrigin) / max(uMaskCoverage, 1e-4) + 0.5;
     if(muv.x >= 0.0 && muv.x <= 1.0 && muv.y >= 0.0 && muv.y <= 1.0){
@@ -1678,7 +1698,7 @@ struct SolidLocs {
   GLint parallaxScale=-1;
   GLint snowMask=-1, maskOrigin=-1, maskCoverage=-1, maskOn=-1, useSnowMask=-1, iceSheen=-1;
   GLint softEdge=-1, coldMix=-1, softFeather=-1, softPlanar=-1, time=-1;
-  GLint skinShade=-1, coatDark=-1;
+  GLint skinShade=-1, coatDark=-1, bannerUv=-1;
 };
 struct DepthLocs {
   GLint shadowVP=-1, model=-1;
@@ -2015,6 +2035,7 @@ struct MobileSolidLocs {
   GLint shadowVP=-1, shadowEnabled=-1, fireShadowVP=-1, fireShadowEnabled=-1;
   GLint firePos=-1, fireColor=-1, fireIntensity=-1, fireRange=-1;
   GLint spotPos=-1, spotDir=-1, spotColor=-1, spotParam=-1;
+  GLint bannerUv=-1;
 };
 MobileSolidLocs gMobileSolidLocs;
 
@@ -2335,6 +2356,7 @@ bool Renderer::init(std::string* err){
     M.spotDir = uloc(progSolid, "uSpotDir");
     M.spotColor = uloc(progSolid, "uSpotColor");
     M.spotParam = uloc(progSolid, "uSpotParam");
+    M.bannerUv = uloc(progSolid, "uBannerUv");
   }
 #else
   SolidLocs& S = gSolidLocs;
@@ -2389,6 +2411,7 @@ bool Renderer::init(std::string* err){
   S.time = uloc(progSolid, "uTime");
   S.skinShade = uloc(progSolid, "uSkinShade");
   S.coatDark = uloc(progSolid, "uCoatDark");
+  S.bannerUv = uloc(progSolid, "uBannerUv");
 #endif
 
   if(progDepth){
@@ -2915,6 +2938,8 @@ void Renderer::drawSolid(const GpuMesh& gm, const Mat4& model, const Material& m
                              && mat.metallic < 0.1f && mat.roughness >= 0.85f
                              && mat.albedoTint.z > mat.albedoTint.x
                              && mat.albedoTint.x < 0.02f) ? 1.f : 0.f);
+    glUniform4f(M.bannerUv, mat.fineWeave ? 1.f : 0.f, 4.f, 3.f,
+                mat.fineWeave ? 0.55f : 0.f);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, (mat.hasMap && mat.map) ? mat.map : gWhiteTex);
     glActiveTexture(GL_TEXTURE1);
@@ -3003,6 +3028,8 @@ void Renderer::drawSolid(const GpuMesh& gm, const Mat4& model, const Material& m
 #else
   glUniform1f(S.parallaxScale, (mat.parallaxScale > 0.f && hTex) ? mat.parallaxScale : 0.f);
 #endif
+  glUniform4f(S.bannerUv, mat.fineWeave ? 1.f : 0.f, 4.f, 3.f,
+              mat.fineWeave ? 0.55f : 0.f);
 
   glActiveTexture(GL_TEXTURE0);
   glBindTexture(GL_TEXTURE_2D, (mat.hasMap && mat.map) ? mat.map : gWhiteTex);

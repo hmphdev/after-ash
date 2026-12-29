@@ -39,6 +39,7 @@ struct Material {
   float coldMix = 0.f;        /* 0..1 cold ambient tint strength; ~0.75 recommended */
   float softFeather = 0.30f;  /* feather width as fraction of patch radius (0.25..0.35) */
   bool softPlanar = false;    /* false = makeRock spherical UVs; true = planar 0..1 UVs */
+  bool fineWeave = false;     /* w14-wire: mirror-tile banner clean strip 4x3 for fine cloth */
 };
 
 /* Light rig — values are the locked lookdev constants, mirrored from the
