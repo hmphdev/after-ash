@@ -74,6 +74,7 @@ int main(int argc, char** argv){
     if(argc>=6) applyDims(argv[4], argv[5], W, H);
     if(argc>=7) seed=std::strtoull(argv[6],nullptr,10);
     if(!world.init(W,H,seed,&err,ridgeMode)){ std::fprintf(stderr,"init failed: %s\n", err.c_str()); return 1; }
+    if(ridgeMode) world.lampOn = true; /* Instagram ridge look: headlamp ON by default */
     /* pre-roll simulation so snow/fire phase matches a live session at time t */
     float remain=t;
     while(remain>0){ float h=std::min(remain, 1.f/30.f); world.advance(h); remain-=h; }
@@ -100,7 +101,7 @@ int main(int argc, char** argv){
       in = std::fopen(scriptPath.c_str(),"r");
       if(!in){ std::fprintf(stderr,"cannot open script %s\n", scriptPath.c_str()); return 1; }
     }
-    ScriptState cur; cur.moveDir={0,0,0}; cur.moveMag=0;
+    ScriptState cur; cur.moveDir={0,0,0}; cur.moveMag=0; cur.lampOn = ridgeMode;
     char line[512];
     float simT=0;
     int snaps=0;
