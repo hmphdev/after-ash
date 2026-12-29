@@ -866,9 +866,12 @@ void World::drawParticles(float t, float g){
   /* w13-sprites: proportional Android submit caps (~370 courtyard / ~580
      ridge max vs ~1000-1400 / up to 3500). Cheap behind-camera + range cull
      trims off-screen flakes before the ~7-8 uniform uploads per drawSprite. */
-  const int kConeRoundCap = 45, kConeStreakCap = 45;
-  const int kFarCap = 50, kRoundCap = 60;
-  const int kStreakCap = ridgeMode ? 380 : 130;
+  /* w15-perf: cancel ~140 per-sprite uniform+draw calls in the courtyard
+     (each drawSprite is 7 glUniform* + a draw) — the profile floor is CPU
+     submit-bound, not fill-bound. Ridge keeps denser blizzard streaks. */
+  const int kConeRoundCap = 20, kConeStreakCap = 20;
+  const int kFarCap = 24, kRoundCap = 30;
+  const int kStreakCap = ridgeMode ? 240 : 60;
   const Vec3 camFwd = -(camRight.cross(camUp));
   auto visibleParticle = [&](const Vec3& p)->bool{
     Vec3 dv = p - camEye;
@@ -1194,6 +1197,17 @@ void World::stepAndDraw(float dt){
       for(size_t i=0;i<env.items.size();i++){
         auto& it = env.items[i];
         if(!it.castShadow || i>=gpuEnv.size() || !gpuEnv[i].valid()) continue;
+#ifdef __ANDROID__
+        /* w15-perf: fire shadow perspective far=9m — cull casters whose
+           bounding sphere cannot reach the light's depth frustum. */
+        {
+          float s = std::max(std::fabs(it.scale.x),
+                    std::max(std::fabs(it.scale.y), std::fabs(it.scale.z)));
+          float r = gpuEnv[i].boundRadius * s;
+          Vec3 d = it.pos - eye;
+          if(d.dot(d) > (9.5f + r) * (9.5f + r)) continue;
+        }
+#endif
         Mat4 m = Mat4::fromTRS(it.pos, it.euler, it.scale);
         renderer.drawDepth(gpuEnv[i], m);
       }
@@ -1229,6 +1243,17 @@ void World::stepAndDraw(float dt){
       for(size_t i=0;i<env.items.size();i++){
         auto& it = env.items[i];
         if(!it.castShadow || i>=gpuEnv.size() || !gpuEnv[i].valid()) continue;
+#ifdef __ANDROID__
+        /* w15-perf: moon ortho box is +/-17m around the hero; cull casters
+           outside a conservative 24m + bounding-radius sphere. */
+        {
+          float s = std::max(std::fabs(it.scale.x),
+                    std::max(std::fabs(it.scale.y), std::fabs(it.scale.z)));
+          float r = gpuEnv[i].boundRadius * s;
+          Vec3 d = it.pos - center;
+          if(d.dot(d) > (24.f + r) * (24.f + r)) continue;
+        }
+#endif
         Mat4 m = Mat4::fromTRS(it.pos, it.euler, it.scale);
         renderer.drawDepth(gpuEnv[i], m);
       }

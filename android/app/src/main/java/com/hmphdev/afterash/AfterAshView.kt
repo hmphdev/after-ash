@@ -128,10 +128,10 @@ class AfterAshView(
         private const val FRAME_INTERVAL_NANOS = 16_600_000L
         private const val HINT_TARGET_NANOS = 16_666_667L
         /* Must match AA_FBO_W / AA_FBO_H in android_entry.cpp: courtyard is
-           fixed to a 16:9 grid, ridge to 4:5 portrait (Instagram look), so
-           SurfaceFlinger upscales in hardware instead of the GPU blit writing
-           millions of pixels. */
-        private const val DEFAULT_FBO_W = 576
+           fixed to 400x225 (16:9), ridge to 400x500 (4:5 portrait, Instagram
+           look), so SurfaceFlinger upscales in hardware instead of the GPU
+           blit writing millions of pixels. */
+        private const val DEFAULT_FBO_W = 400
         private const val MIN_FBO_W = 320
         private const val MAX_FBO_W = 1024
     }

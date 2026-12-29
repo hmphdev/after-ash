@@ -111,6 +111,10 @@ const char* kApplyChunk = R"GLSL(
 //   uniform highp vec2 uAoInvSize; // (GtaoPass::aoScaleX(), aoScaleY())
 float aaGtaoFactor(highp vec2 fragCoord, highp vec3 cameraPos,
                    highp vec3 worldPos, float strength) {
+#ifdef AA_MOBILE
+  /* w15-perf: ao=0 skips the AO texture fetch and distance fade entirely. */
+  if (strength <= 0.001) return 1.0;
+#endif
   vec2 aoUv = fragCoord * uAoInvSize;
   float ao = texture(uAo, aoUv).r;
   float dist = length(worldPos - cameraPos);

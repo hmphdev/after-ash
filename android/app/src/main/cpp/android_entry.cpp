@@ -33,13 +33,14 @@ extern "C" int __system_property_get(const char*, char*);
 /* Mobile quality tier: render an offscreen grid that matches the EGL surface
    size (AfterAshView.kt calls SurfaceHolder.setFixedSize with the same
    dimensions), so SurfaceFlinger upscales to the display in hardware for free.
-   Courtyard stays 16:9 576x324; the Instagram-look ridge uses 4:5 576x720
-   (height = w*5/4). Override width at runtime via
-   `adb shell setprop debug.afterash.fbo_w 512` (clamp 320..1024).
-   AfterAshView polls the same prop + ridgeMode and re-fixed-sizes the surface
-   on the UI thread, so live changes stay 1:1 with the FBO. */
-constexpr int AA_FBO_W = 576;
-constexpr int AA_FBO_H = 324;
+   Default 400x225 courtyard (w15-perf: ~60 fps @Adreno 610 with fog+IBL+GTAO);
+   the Instagram-look ridge uses 4:5 portrait 400x500 (height = w*5/4).
+   Override width at runtime via `adb shell setprop debug.afterash.fbo_w 576`
+   (clamp 320..1024). AfterAshView polls the same prop + ridgeMode and
+   re-fixed-sizes the surface on the UI thread, so live changes stay 1:1
+   with the FBO. */
+constexpr int AA_FBO_W = 400;
+constexpr int AA_FBO_H = 225;
 
 namespace {
 
