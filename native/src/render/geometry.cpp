@@ -677,6 +677,255 @@ Mesh makeShardRock(float r, Rng& rng, float flattenY) {
   return makeShardRock(rng, r, flattenY);
 }
 
+/* ---- w16 modular high-detail helpers (additive; existing APIs unchanged) ---- */
+
+Mesh makeChippedAshlar(Rng& rng, float w, float h, float d, int chips) {
+  w = std::fmax(std::fabs(w), 1e-3f);
+  h = std::fmax(std::fabs(h), 1e-3f);
+  d = std::fmax(std::fabs(d), 1e-3f);
+  chips = std::max(2, std::min(16, chips));
+  auto faces = boxFaces(w, h, d);
+  /* Corner chips: oblique planes knocking off individual block corners while
+     leaving the broad top/bottom bearing faces mostly intact for stacking. */
+  const int corners = std::min(chips, 6);
+  for (int i = 0; i < corners; ++i) {
+    const Vec3 n = Vec3{rng.sign() * rng.range(.55f, 1.0f),
+                        rng.sign() * rng.range(.25f, .70f),
+                        rng.sign() * rng.range(.55f, 1.0f)}.normalized();
+    const float sup = supportOf(faces, n);
+    if (sup > 1e-5f) clipPolyhedron(faces, {n, sup * rng.range(.80f, .94f)});
+  }
+  /* Rim bevels: shallow edge planes make ashlar joints read as chipped stone
+     rather than razor-sharp CG boxes; one fracture plane breaks a broad face. */
+  const int bevels = std::max(0, chips - corners);
+  for (int i = 0; i < bevels; ++i) {
+    Vec3 n = (i % 3 == 0)
+        ? Vec3{rng.range(-1.f, 1.f), rng.sign() * rng.range(.65f, 1.f),
+               rng.range(-1.f, 1.f)}.normalized()
+        : randDir(rng);
+    const float sup = supportOf(faces, n);
+    if (sup > 1e-5f) clipPolyhedron(faces, {n, sup * rng.range(.84f, .97f)});
+  }
+  /* Emit with makeBox's world-scale planar UVs so stone texel density matches
+     the surrounding ashlar instead of stretching one tile per block. */
+  Mesh m;
+  for (auto face : faces) {
+    if (face.size() < 3) continue;
+    Vec3 ctr{0, 0, 0};
+    for (const Vec3& p : face) ctr += p;
+    ctr = ctr / static_cast<float>(face.size());
+    Vec3 fn{0, 0, 0};
+    for (size_t i = 0; i < face.size(); ++i)
+      fn += (face[i] - ctr).cross(face[(i + 1) % face.size()] - ctr);
+    if (fn.length() < 1e-9f) continue;
+    fn = fn.normalized();
+    if (fn.dot(ctr) < 0.f) { std::reverse(face.begin(), face.end()); fn = -fn; }
+    const uint32_t base = static_cast<uint32_t>(m.pos.size());
+    for (const Vec3& p : face) {
+      Vec2 uv;
+      const float ax = std::fabs(fn.x), ay = std::fabs(fn.y), az = std::fabs(fn.z);
+      if (ay >= ax && ay >= az) uv = {p.x / kStoneWoodTile, p.z / kStoneWoodTile};
+      else if (ax >= az)        uv = {p.z / kStoneWoodTile, p.y / kStoneWoodTile};
+      else                      uv = {p.x / kStoneWoodTile, p.y / kStoneWoodTile};
+      pushVert(m, p, fn, uv);
+    }
+    for (size_t i = 1; i + 1 < face.size(); ++i)
+      pushTri(m, base, base + static_cast<uint32_t>(i),
+              base + static_cast<uint32_t>(i) + 1);
+  }
+  return m;
+}
+
+Mesh makeChippedAshlar(float w, float h, float d, Rng& rng, int chips) {
+  return makeChippedAshlar(rng, w, h, d, chips);
+}
+
+Mesh chipFacets(const Mesh& src, uint64_t seed, float amount) {
+  Mesh m;
+  if (src.pos.size() < 3 || src.idx.size() < 3) return src;
+  /* Hash every undirected edge by its quantized endpoint coordinates, so two
+     triangles sharing an edge compute the exact same chipped midpoint. */
+  auto keyOf = [](const Vec3& p) {
+    return std::array<long long, 3>{
+        std::llround(p.x * 10000.f), std::llround(p.y * 10000.f),
+        std::llround(p.z * 10000.f)};
+  };
+  auto hashKey = [&](const std::array<long long, 6>& k, uint32_t salt) {
+    uint64_t h = seed ^ (salt * 0x9E3779B97F4A7C15ull);
+    for (long long v : k) {
+      h ^= (uint64_t)v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+    }
+    h ^= h >> 16; h *= 0x7feb352dull; h ^= h >> 15;
+    return (float)(h & 0xffffffu) / (float)0xffffff;
+  };
+  struct EdgeRec { Vec3 a, b, nrm; };
+  std::map<std::array<long long, 6>, EdgeRec> edges;
+  const size_t nt = src.idx.size() / 3;
+  for (size_t t = 0; t < nt; ++t) {
+    const Vec3 p[3] = {src.pos[src.idx[t * 3]], src.pos[src.idx[t * 3 + 1]],
+                       src.pos[src.idx[t * 3 + 2]]};
+    const Vec3 fn = (p[1] - p[0]).cross(p[2] - p[0]);
+    if (fn.length() < 1e-9f) continue;
+    const Vec3 n = fn.normalized();
+    for (int e = 0; e < 3; ++e) {
+      auto ka = keyOf(p[e]), kb = keyOf(p[(e + 1) % 3]);
+      if (kb < ka) std::swap(ka, kb);
+      std::array<long long, 6> k{ka[0], ka[1], ka[2], kb[0], kb[1], kb[2]};
+      auto it = edges.find(k);
+      if (it == edges.end())
+        edges.emplace(k, EdgeRec{p[e], p[(e + 1) % 3], n});
+      else
+        it->second.nrm += n;
+    }
+  }
+  std::map<std::array<long long, 6>, Vec3> mid;
+  for (const auto& kv : edges) {
+    const EdgeRec& e = kv.second;
+    const float l = (e.b - e.a).length();
+    const float t = .34f + .32f * hashKey(kv.first, 17);
+    Vec3 n = e.nrm;
+    if (n.length() < 1e-6f) n = (e.a + e.b).normalized();
+    else n = n.normalized();
+    const float bulge = (hashKey(kv.first, 53) - .45f) * amount * l;
+    mid[kv.first] = e.a + (e.b - e.a) * t + n * bulge;
+  }
+  m.pos.reserve(src.pos.size() * 2);
+  m.nrm.reserve(m.pos.size());
+  m.uv.reserve(m.pos.size());
+  m.idx.reserve(src.idx.size() * 2);
+  auto emitTri = [&](const Vec3& a, const Vec3& b, const Vec3& c,
+                     const Vec2& ua, const Vec2& ub, const Vec2& uc) {
+    const Vec3 fn = (b - a).cross(c - a);
+    if (fn.length() < 1e-9f) return;
+    const Vec3 n = fn.normalized();
+    const uint32_t base = static_cast<uint32_t>(m.pos.size());
+    pushVert(m, a, n, ua); pushVert(m, b, n, ub); pushVert(m, c, n, uc);
+    pushTri(m, base, base + 1, base + 2);
+  };
+  for (size_t t = 0; t < nt; ++t) {
+    const uint32_t i0 = src.idx[t * 3], i1 = src.idx[t * 3 + 1],
+                   i2 = src.idx[t * 3 + 2];
+    const Vec3 p[3] = {src.pos[i0], src.pos[i1], src.pos[i2]};
+    const Vec2 u[3] = {src.uv[i0], src.uv[i1], src.uv[i2]};
+    int e = 0;
+    float best = -1.f;
+    for (int k = 0; k < 3; ++k) {
+      const float l = (p[(k + 1) % 3] - p[k]).length();
+      if (l > best) { best = l; e = k; }
+    }
+    int j = (e + 1) % 3, q = (e + 2) % 3;
+    auto ka = keyOf(p[e]), kb = keyOf(p[j]);
+    if (kb < ka) std::swap(ka, kb);
+    const std::array<long long, 6> key{ka[0], ka[1], ka[2], kb[0], kb[1], kb[2]};
+    auto it = mid.find(key);
+    if (it == mid.end()) { emitTri(p[0], p[1], p[2], u[0], u[1], u[2]); continue; }
+    const Vec3& pm = it->second;
+    const Vec2 um = (u[e] + u[j]) * .5f;
+    emitTri(p[e], pm, p[q], u[e], um, u[q]);
+    emitTri(pm, p[j], p[q], um, u[j], u[q]);
+  }
+  return m;
+}
+
+Mesh makeClothStrip(std::initializer_list<ClothStation> st) {
+  Mesh m;
+  const int n = static_cast<int>(st.size());
+  if (n < 2) return m;
+  const ClothStation* s = st.begin();
+  std::array<std::array<Vec3, 4>, 32> ring{};
+  auto ctrOf = [](const ClothStation& q) { return Vec3{q.x, q.y, q.z}; };
+  for (int i = 0; i < n && i < 32; ++i) {
+    const Vec3 T = (i == 0) ? (ctrOf(s[1]) - ctrOf(s[0]))
+                  : (i == n - 1) ? (ctrOf(s[n - 1]) - ctrOf(s[n - 2]))
+                  : (ctrOf(s[i + 1]) - ctrOf(s[i - 1]));
+    /* Width axis lies in the drape plane, perpendicular to the tangent. */
+    Vec3 U{-T.y, T.x, 0.f};
+    if (U.length() < 1e-5f) U = Vec3{1.f, 0.f, 0.f};
+    U = U.normalized();
+    const Vec3 V = T.normalized().cross(U);
+    const Vec3 c = ctrOf(s[i]);
+    ring[(size_t)i] = {c + U * s[i].hw + V * s[i].thick,
+                       c + U * s[i].hw - V * s[i].thick,
+                       c - U * s[i].hw - V * s[i].thick,
+                       c - U * s[i].hw + V * s[i].thick};
+  }
+  auto emitTri = [&](const Vec3& a, const Vec3& b, const Vec3& c,
+                     const Vec2& ua, const Vec2& ub, const Vec2& uc) {
+    const Vec3 fn = (b - a).cross(c - a);
+    if (fn.length() < 1e-9f) return;
+    const Vec3 n = fn.normalized();
+    const uint32_t base = static_cast<uint32_t>(m.pos.size());
+    pushVert(m, a, n, ua); pushVert(m, b, n, ub); pushVert(m, c, n, uc);
+    pushTri(m, base, base + 1, base + 2);
+  };
+  const float vStep = 1.f / static_cast<float>(n - 1);
+  emitTri(ring[0][0], ring[0][1], ring[0][2], {0, 0}, {1, 0}, {1, vStep});
+  emitTri(ring[0][0], ring[0][2], ring[0][3], {0, 0}, {1, vStep}, {0, vStep});
+  for (int i = 0; i < n - 1; ++i) {
+    const float v0 = (float)i * vStep, v1 = (float)(i + 1) * vStep;
+    for (int k = 0; k < 4; ++k) {
+      const int k1 = (k + 1) & 3;
+      const Vec3& a = ring[(size_t)i][(size_t)k];
+      const Vec3& b = ring[(size_t)i][(size_t)k1];
+      const Vec3& c = ring[(size_t)(i + 1)][(size_t)k1];
+      const Vec3& d = ring[(size_t)(i + 1)][(size_t)k];
+      emitTri(a, d, c, {0, v0}, {0, v1}, {1, v1});
+      emitTri(a, c, b, {0, v0}, {1, v1}, {1, v0});
+    }
+  }
+  emitTri(ring[(size_t)(n - 1)][0], ring[(size_t)(n - 1)][2],
+          ring[(size_t)(n - 1)][1], {0, 1}, {1, 1}, {1, 1 - vStep});
+  emitTri(ring[(size_t)(n - 1)][0], ring[(size_t)(n - 1)][3],
+          ring[(size_t)(n - 1)][2], {0, 1}, {0, 1 - vStep}, {1, 1});
+  return m;
+}
+
+Mesh makeIcicleCluster(Rng& rng, float width, float drop, int count) {
+  Mesh m;
+  count = std::max(1, std::min(48, count));
+  width = std::fmax(width, .05f);
+  drop = std::fmax(drop, .05f);
+  auto emit = [&](const Vec3& a, const Vec3& b, const Vec3& c) {
+    const Vec3 fn = (b - a).cross(c - a);
+    if (fn.length() < 1e-9f) return;
+    const Vec3 n = fn.normalized();
+    const uint32_t base = static_cast<uint32_t>(m.pos.size());
+    pushVert(m, a, n, {0, 0}); pushVert(m, b, n, {1, 0}); pushVert(m, c, n, {.5f, 1});
+    pushTri(m, base, base + 1, base + 2);
+  };
+  for (int i = 0; i < count; ++i) {
+    const float u = ((float)i + .5f + rng.range(-.30f, .30f)) / (float)count;
+    const Vec3 ctr{(u - .5f) * width, rng.range(-.03f, .02f),
+                   rng.range(-.045f, .045f)};
+    const float h = drop * rng.range(.28f, 1.0f) * (1.f - .35f * std::fabs(u - .5f));
+    const float r = std::min(width / (float)count, .10f) * rng.range(.55f, 1.05f);
+    const Vec3 lean{rng.range(-.18f, .18f) * h, -h, rng.range(-.14f, .14f) * h};
+    constexpr int S = 5;
+    Vec3 top[S], mid[S];
+    for (int j = 0; j < S; ++j) {
+      const float a = kTwoPi * (float)j / (float)S + rng.range(-.08f, .08f);
+      const float c = std::cos(a), s = std::sin(a);
+      top[j] = ctr + Vec3{c * r, 0.f, s * r};
+      mid[j] = ctr + lean * .48f + Vec3{c * r * .52f, 0.f, s * r * .52f};
+    }
+    const Vec3 tip = ctr + lean;
+    for (int j = 0; j < S; ++j) {
+      const int k = (j + 1) % S;
+      /* CCW outward around a downward-hanging cone (u x v == -Y). */
+      emit(top[j], top[k], mid[k]);
+      emit(top[j], mid[k], mid[j]);
+      emit(mid[j], mid[k], tip);
+    }
+    for (int j = 1; j + 1 < S; ++j)
+      emit(top[0], top[j + 1], top[j]); /* +Y top cap */
+  }
+  return m;
+}
+
+Mesh makeCorniceSlab(Rng& rng, float w, float d, float h) {
+  return makeShatteredSlab(rng, w, h, d, 9);
+}
+
 namespace {  // snow-laden conifer helpers (additive; local Rng only)
 
 constexpr float kBarkGrainTile = 1.20f;  // ~1.2m per wood grain tile
