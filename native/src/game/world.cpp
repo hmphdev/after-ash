@@ -7,6 +7,37 @@
 
 namespace aa {
 
+#ifdef __ANDROID__
+/* w13-sprites: Android (Adreno 610 / SD665) particle + shadow budgets.
+   Every drawSprite/drawSpriteRoll costs ~7-8 uniform uploads, so per-draw
+   driver submission dominates over pixel count (320x180 still cost 66 ms).
+   Caps below keep the scene recognizably After Ash (fire, snow, lamp cone,
+   heroine, banners) while cutting sprite submits by >=3x. Desktop paths stay
+   byte-identical to the original constants. */
+namespace {
+struct AndroidShadowGate {
+  int frame = 0;
+  Vec3 lastHero{1e9f, 1e9f, 1e9f};
+  void reset(){ frame = 0; lastHero = {1e9f, 1e9f, 1e9f}; }
+  /* Shadow depth maps are world-aligned on the hero; the camera's gentle
+     breathe does not invalidate them. Redraw on frame 1, when the hero
+     moves >0.15m (shadowVP recentring + pose change), and every 4th frame
+     as a safety refresh. */
+  bool due(const Vec3& heroPos){
+    bool doPass = (frame == 0);
+    if(!doPass){
+      Vec3 d = heroPos - lastHero;
+      doPass = (d.dot(d) > 0.15f*0.15f) || ((frame % 4) == 0);
+    }
+    if(doPass) lastHero = heroPos;
+    ++frame;
+    return doPass;
+  }
+};
+AndroidShadowGate gAndroidShadowGate;
+}
+#endif
+
 /* v18 god-ray source projection: map a world point to GL screen UV
    ((0,0) = bottom-left) using the frame's vp = proj*view. Mat4::transformPoint
    divides by clip.w, so reject points on/behind the near plane first; also
@@ -35,6 +66,9 @@ void CameraRig::place(const Vec3& target, float t, Mat4& view, Mat4& proj, float
 }
 
 bool World::init(int w, int h, uint64_t seed_, std::string* err, bool ridge) {
+#ifdef __ANDROID__
+  gAndroidShadowGate.reset();
+#endif
   ridgeMode = ridge;
   W=w; H=h; seed=seed_;
   if(!gl.create(w,h)){
@@ -266,12 +300,24 @@ bool World::init(int w, int h, uint64_t seed_, std::string* err, bool ridge) {
   /* v23: ridge-only 6600 snow particles (v21 4800, v20 2400); the extra
      indices draw from a dedicated sub-RNG so the first 2400 draws and
      emberDat downstream stay byte-identical, and courtyard keeps 2400. */
-  snow.reserve(ridgeMode ? 6600 : 2400);
+#ifdef __ANDROID__
+  /* w13-sprites: 2400 -> 600 (courtyard), 6600 -> 1400 (ridge). The
+     (i<2400)?rng:extraRng selection is kept below so desktop rng order is
+     untouched; on Android every index is <2400 and draws from rng. */
+  const int snowCount = ridgeMode ? 1400 : 600;
+  const int coneCount = 120;
+  const int emberCount = 40;
+#else
+  const int snowCount = ridgeMode ? 6600 : 2400;
+  const int coneCount = 420;
+  const int emberCount = 110;
+#endif
+  snow.reserve(snowCount);
   /* Layer split is index-derived (i%5>=3 => far, 40%) so NO extra rng draws:
      emberDat/scatter downstream keep their per-seed values. Far specks are
      smaller and fall at 0.55x (drift speed scaled in advance()). */
   Rng extraRng(seed ^ 0x5EEDB10Aull);
-  for(int i=0;i<(ridgeMode ? 6600 : 2400);i++){
+  for(int i=0;i<snowCount;i++){
     Rng& rr = (i < 2400) ? rng : extraRng;
     bool far = (i%5 >= 3);
     SnowP sp;
@@ -286,7 +332,7 @@ bool World::init(int w, int h, uint64_t seed_, std::string* err, bool ridge) {
      keeps its v11 per-seed values). advance() wraps them into the 7x7x5m
      box ahead of the hero; drawParticles draws them before capped layers. */
   coneSnow.clear();
-  for(int i=1;i<=420;i++){
+  for(int i=1;i<=coneCount;i++){
     float fi = (float)i;
     float h1 = std::fmod(std::abs(std::sin(fi*12.9898f)*43758.5453f), 1.f);
     float h2 = std::fmod(std::abs(std::sin(fi*78.233f)*12543.21f), 1.f);
@@ -301,7 +347,7 @@ bool World::init(int w, int h, uint64_t seed_, std::string* err, bool ridge) {
     coneSnow.push_back(sp);
   }
   emberDat.clear();
-  for(int i=0;i<110;i++) emberDat.push_back({rng.f01(), rng.range(.25f,.6f), rng.range(-.25f,.25f), rng.range(0,6.28f)});
+  for(int i=0;i<emberCount;i++) emberDat.push_back({rng.f01(), rng.range(.25f,.6f), rng.range(-.25f,.25f), rng.range(0,6.28f)});
 
   /* w24: ridge moon/ambient trimmed 1.05/0.82 -> 0.90/0.70 (v21 0.65/0.55)
      so the bright snow wall and ice5 settle toward p5 without touching the
@@ -384,6 +430,9 @@ bool World::init(int w, int h, uint64_t seed_, std::string* err, bool ridge) {
 }
 
 void World::shutdown(){
+#ifdef __ANDROID__
+  gAndroidShadowGate.reset();
+#endif
   for(auto& g: gpuEnv) g.release();
   for(auto& g: gpuEnvLod) g.release();
   gpuEnvLod.clear();
@@ -564,14 +613,19 @@ void World::drawFlames(float t, float flick, float g){
     {0.12f, {3.60f,2.00f,0.70f}, .95f, .52f},
   };
   if(!flameTexId) flameTexId = uploadTexture(tex.flame, true); /* member, set in init */
-  for(int i=0;i<4;i++){
+#ifdef __ANDROID__
+  const int nMain=2, nCore=1, nLick=1;
+#else
+  const int nMain=4, nCore=2, nLick=2;
+#endif
+  for(int i=0;i<nMain;i++){
     float ph = (float)i*1.7f;
     float sc = defs[i].s * (1.f + std::sin(t*9.f+ph)*.18f + flick*.1f - g*.1f);
     Vec3 c = Vec3{env.firePos.x + std::sin(t*7.f+ph)*.02f, defs[i].y + std::sin(t*7.f+ph)*.03f, env.firePos.z};
     renderer.drawSprite(quadMesh, c, sc, sc*1.45f, defs[i].tint, defs[i].op, flameTexId);
   }
   /* 2 hot-core tongues (0.12-0.22m): extra HDR punch for a >=300px >=220 core */
-  for(int i=0;i<2;i++){
+  for(int i=0;i<nCore;i++){
     float ph = 5.3f + (float)i*2.1f;
     float sc = (i==0 ? .22f : .12f) * (1.f + std::sin(t*11.f+ph)*.20f + flick*.12f);
     Vec3 c{ env.firePos.x + std::sin(t*8.f+ph)*.035f,
@@ -584,7 +638,7 @@ void World::drawFlames(float t, float flick, float g){
     Vec3 windXZ = Vec3{1.0f, 0.f, -0.35f}.normalized();
     Vec3 wind3{windXZ.x, -.45f, windXZ.z};
     float leanRoll = std::atan2(wind3.dot(camUp), wind3.dot(camRight)) * (0.35f + g*.45f);
-    for(int i=0;i<2;i++){
+    for(int i=0;i<nLick;i++){
       float ph = 3.1f + (float)i*2.7f;
       float sc = (.30f + .12f*std::sin(t*8.f+ph)) * (1.f + g*.25f);
       Vec3 c{ env.firePos.x + .06f + std::sin(t*9.f+ph)*.04f + g*.10f,
@@ -620,7 +674,12 @@ void World::drawLampCones(float t){
      the v12 total additive budget (~0.08335) are unchanged, so no blowout. */
   if(!glowTexId) glowTexId = uploadTexture(tex.glow, true); /* member, set in init */
   if(!lampOn) return;
-  const int STEPS = 7;
+#ifdef __ANDROID__
+  /* w13-sprites: fewer additive glow billboards with matched energy budget */
+  const int STEPS = 4, CSTEPS = 3;
+#else
+  const int STEPS = 7, CSTEPS = 7;
+#endif
   /* hero cone (5.2m): v11 drastically cuts additive stacking — per-step
      opacity .016*exp(-d/3.2) with 7 smaller sprites so the beam reads as a
      soft warm haze ahead of the hero instead of a clipped white blob.
@@ -639,6 +698,9 @@ void World::drawLampCones(float t){
       float coreW = 1.05f - 0.25f*u;
       float op = .080f * std::exp(-d/3.2f) * coreW;
       op *= 0.92f + 0.08f*std::sin(t*23.f + (float)s);
+#ifdef __ANDROID__
+      op *= 1.75f; /* 7/4: preserve total additive haze */
+#endif
       Vec3 tint{1.0f, 0.60f, 0.18f};
       renderer.drawSprite(quadMesh, c, size, size*0.85f, tint, op, glowTexId);
     }
@@ -650,13 +712,16 @@ void World::drawLampCones(float t){
     Vec3 facing{-std::sin(companionYaw), 0, -std::cos(companionYaw)};
     Vec3 lampPos = companionPos + facing*.18f + Vec3{0, 1.58f, 0};
     Vec3 dir = (facing + Vec3{0, -.38f, 0}).normalized();
-    for(int s=0;s<STEPS;s++){
-      float d = 0.7f + (3.8f-0.7f) * (float)s/(float)(STEPS-1);
-      float u = (float)s/(float)(STEPS-1);
+    for(int s=0;s<CSTEPS;s++){
+      float d = 0.7f + (3.8f-0.7f) * (float)s/(float)(CSTEPS-1);
+      float u = (float)s/(float)(CSTEPS-1);
       Vec3 c = lampPos + dir*d;
       float size = 0.15f + d*0.18f;
       float coreW = 1.30f - 0.60f*u;
       float op = .0093f * 0.85f * std::exp(-d/3.2f) * coreW;
+#ifdef __ANDROID__
+      op *= 7.f/3.f; /* preserve total additive haze */
+#endif
       Vec3 tint{1.0f, 0.56f, 0.16f};
       renderer.drawSprite(quadMesh, c, size, size*0.85f, tint, op, glowTexId);
     }
@@ -718,6 +783,23 @@ void World::drawParticles(float t, float g){
     float base = ((idx % 2) == 0) ? streakRollShallow : streakRoll;
     return base + std::sin(idx*12.9898f + 1.7f) * 0.122f;
   };
+#ifdef __ANDROID__
+  /* w13-sprites: proportional Android submit caps (~370 courtyard / ~580
+     ridge max vs ~1000-1400 / up to 3500). Cheap behind-camera + range cull
+     trims off-screen flakes before the ~7-8 uniform uploads per drawSprite. */
+  const int kConeRoundCap = 45, kConeStreakCap = 45;
+  const int kFarCap = 50, kRoundCap = 60;
+  const int kStreakCap = ridgeMode ? 380 : 130;
+  const Vec3 camFwd = -(camRight.cross(camUp));
+  auto visibleParticle = [&](const Vec3& p)->bool{
+    Vec3 dv = p - camEye;
+    return dv.dot(camFwd) > 0.1f && dv.dot(dv) < 26.f*26.f;
+  };
+#else
+  const int kConeRoundCap = 160, kConeStreakCap = 170;
+  const int kFarCap = 220, kRoundCap = ridgeMode ? 180 : 210;
+  const int kStreakCap = ridgeMode ? 2800 : 580;
+#endif
 
   /* v21 budget + w25 dash trim: dedicated cone layer (round<=160 + streak<=170) drawn
      FIRST, then far 220 + near round 180 + ridge streaks<=2800 (courtyard
@@ -733,15 +815,18 @@ void World::drawParticles(float t, float g){
     for(size_t i=0;i<coneSnow.size();i++){
       const SnowP& p = coneSnow[i];
       if(p.p.y < heroPos.y || p.p.y > heroPos.y+5.f) continue;
+#ifdef __ANDROID__
+      if(!visibleParticle(p.p)) continue;
+#endif
       Vec3 toP = p.p - lampPos;
       float d = toP.length();
       if(d<20.f && d>1e-4f && toP.normalized().dot(lampDir) > 0.55f){
         Vec3 tint{1.20f,0.88f,0.50f};
-        if(coneRoundN<160){
+        if(coneRoundN<kConeRoundCap){
           renderer.drawSprite(quadMesh, p.p, p.size, p.size, tint, 0.42f, glowTexId);
           coneRoundN++;
         }
-        if((i%3)==0 && coneStreakN<170){
+        if((i%3)==0 && coneStreakN<kConeStreakCap){
           float sx = (.19f + g*.16f);
           renderer.drawSpriteRoll(quadMesh, p.p, sx, .068f, tint, 0.62f, streakTexId, streakRollFor((int)i));
           coneStreakN++;
@@ -752,9 +837,12 @@ void World::drawParticles(float t, float g){
   for(size_t i=0;i<snow.size();i++){
     const SnowP& p = snow[i];
     if(p.p.y<0||p.p.y>18) continue;
+#ifdef __ANDROID__
+    if(!visibleParticle(p.p)) continue;
+#endif
     bool isFar = p.fallScale < 0.99f;
     if(isFar){
-      if(farN>=220) continue;
+      if(farN>=kFarCap) continue;
       /* shader fog fade (density .045+g*.032) does the depth dimming */
       renderer.drawSprite(quadMesh, p.p, p.size, p.size, (ridgeMode && lampOn) ? Vec3{0.80f,0.70f,0.58f} : Vec3{0.52f,0.58f,0.68f}, .20f, glowTexId);
       farN++;
@@ -777,15 +865,15 @@ void World::drawParticles(float t, float g){
     else if(nearFire){ tint={1.f,.62f,.26f}; roundOp=.36f; streakOp=.58f; }
     else { tint=(ridgeMode && lampOn) ? Vec3{1.25f,0.82f,0.36f} : Vec3{.60f,.74f,.95f}; roundOp=.34f; streakOp=ridgeMode?(lampOn?0.72f:1.25f):.60f; }
     /* round near flake: roll 0 (square-ish quad, rotation invisible) */
-    if(roundN<(ridgeMode?180:210)){
+    if(roundN<kRoundCap){
       renderer.drawSprite(quadMesh, p.p, p.size, p.size, tint, roundOp, glowTexId);
       roundN++;
     }
     /* streak subset: ridge takes every other near particle over the full
        y<18 wrap band (cap 1500, near-lens cull 4.5m) with varied sx/sy and
        jittered shallow+diagonal rolls; courtyard keeps the v14 v20 budget. */
-    if(ridgeMode ? ((i%2)==0 && p.p.y<18.f && streakN<2800 && (p.p-camEye).length()>4.5f)
-                 : ((i%3)==0 && p.p.y<16.f && streakN<580)){
+    if(ridgeMode ? ((i%2)==0 && p.p.y<18.f && streakN<kStreakCap && (p.p-camEye).length()>4.5f)
+                 : ((i%3)==0 && p.p.y<16.f && streakN<kStreakCap)){
       float sx = ridgeMode ? (0.22f + g*0.24f) * (0.65f + 0.70f * (float)(i & 15) / 15.f)
                            : (0.25f + g*0.26f);
       float sy = ridgeMode ? 0.090f : 0.062f;
@@ -823,7 +911,11 @@ void World::drawRope(){
   Vec3 a = heroPos + Vec3{0,1.05f,0};
   Vec3 b = companionPos + Vec3{0,1.05f,0};
   float d = (b-a).length();
+#ifdef __ANDROID__
+  const int SEG=10;
+#else
   const int SEG=20;
+#endif
   Vec3 prev=a;
   for(int i=1;i<=SEG;i++){
     float u=(float)i/SEG;
@@ -843,7 +935,13 @@ void World::drawRope(){
 
 void World::stepAndDraw(float dt){
   if(dt<=0) dt = 1.f/60.f;
+#ifdef __ANDROID__
+  /* w13-sprites: up to 6 advance() calls at 50ms dt was pure CPU overhead
+     (snow drift is linear in dt). One step for dt>=1/60, at most two below. */
+  const float sub = (dt >= 1.f/60.f) ? dt : (1.f/120.f);
+#else
   const float sub = 1.f/120.f;
+#endif
   float remaining = dt;
   while(remaining > 1e-6f){
     float h = std::min(sub, remaining);
@@ -962,10 +1060,22 @@ void World::stepAndDraw(float dt){
      main pass below (previously computed inline in the draw loop). */
   Pose hp = poseForWalk(walkPhase, walkAmp, t);
   auto hm = poseFigure(heroFigure, heroPos, heroYaw, hp);
+#ifdef __ANDROID__
+  /* Companion is never drawn in courtyard; skip all of its part matrices. */
+  std::vector<Mat4> cm;
+  if(ridgeMode){
+    Pose cp;
+    cp.bobY = std::sin(t*1.4f+2.f)*.008f;
+    cp.scarfSway = -.1f + std::sin(t*2.2f)*.08f;
+    cm = poseFigure(companionFigure, companionPos, companionYaw, cp);
+  }
+  const bool shadowDue = gAndroidShadowGate.due(heroPos);
+#else
   Pose cp;
   cp.bobY = std::sin(t*1.4f+2.f)*.008f;
   cp.scarfSway = -.1f + std::sin(t*2.2f)*.08f;
   auto cm = poseFigure(companionFigure, companionPos, companionYaw, cp);
+#endif
 
   gl.bind();
   /* --- fire shadow pass (point slot 0, v15) ---
@@ -975,7 +1085,11 @@ void World::stepAndDraw(float dt){
      depth target with its own saved viewport/FBO, so the moon pass below is
      undisturbed. Courtyard only (ridge mode sets points[0].intensity=0).
      Runs BEFORE beginFrame/clear; needs no camera state. */
-  if(!ridgeMode && lights.pointCount > 0 && lights.points[0].intensity > 0.f){
+  if(!ridgeMode && lights.pointCount > 0 && lights.points[0].intensity > 0.f
+#ifdef __ANDROID__
+     && shadowDue
+#endif
+     ){
     Vec3 eye = lights.points[0].pos;
     Vec3 target{env.firePos.x, 0.f, env.firePos.z};
     Mat4 fireVP = Mat4::perspective(158.f*3.14159265f/180.f, 1.f, 0.06f, 9.f)
@@ -1011,7 +1125,11 @@ void World::stepAndDraw(float dt){
     Mat4 shadowView = Mat4::lookAt(eye, center, Vec3{0,1,0});
     Mat4 shadowProj = Mat4::ortho(-17.f, 17.f, -17.f, 17.f, 5.f, 90.f);
     Mat4 shadowVP = shadowProj * shadowView;
+#ifdef __ANDROID__
+    if(shadowDue && renderer.beginShadowPass(shadowVP)){
+#else
     if(renderer.beginShadowPass(shadowVP)){
+#endif
       for(size_t i=0;i<env.items.size();i++){
         auto& it = env.items[i];
         if(!it.castShadow || i>=gpuEnv.size() || !gpuEnv[i].valid()) continue;
