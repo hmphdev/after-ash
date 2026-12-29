@@ -927,6 +927,7 @@ uniform float uColdMix;
 uniform float uSoftFeather;
 uniform float uSoftPlanar;
 uniform float uCoatDark;
+uniform float uSkinShade;
 uniform highp vec3 uCamPos;
 uniform vec3 uMoonDir;
 uniform vec3 uMoonColor;
@@ -1148,7 +1149,7 @@ void main(){
   }
   if(uIceSheen > 0.5){
     float f = 1.0 - clamp(dot(N, V), 0.0, 1.0); f *= f;
-    col += vec3(0.018, 0.115, 0.125) * (0.50 + 0.70*f);
+    col += vec3(0.014, 0.078, 0.090) * (0.50 + 0.70*f);
   }
   /* Compact cool moon rim on the charcoal coat (replaces the v20/v23 stacks). */
   col += uSkyAmbient * uAmbientIntensity * 0.9
