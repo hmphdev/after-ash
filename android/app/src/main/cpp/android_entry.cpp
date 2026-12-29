@@ -30,14 +30,14 @@ extern "C" int __system_property_get(const char*, char*);
 #define AA_LOGI(...) __android_log_print(ANDROID_LOG_INFO, "AfterAsh", __VA_ARGS__)
 #define AA_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "AfterAsh", __VA_ARGS__)
 
-/* Mobile quality tier: render a 16:9 offscreen grid that matches the EGL
-   surface size (AfterAshView.kt calls SurfaceHolder.setFixedSize with the same
-   dimensions), so SurfaceFlinger upscales to the 2340x1080 display in hardware
-   for free and the final blit writes only 187k pixels instead of 2.53M.
-   Default 576x324; override width at runtime via
-   `adb shell setprop debug.afterash.fbo_w 512` (clamp 320..1024,
-   height = w*9/16). AfterAshView polls the same prop and re-fixed-sizes the
-   surface on the UI thread, so live changes stay 1:1 with the FBO. */
+/* Mobile quality tier: render an offscreen grid that matches the EGL surface
+   size (AfterAshView.kt calls SurfaceHolder.setFixedSize with the same
+   dimensions), so SurfaceFlinger upscales to the display in hardware for free.
+   Courtyard stays 16:9 576x324; the Instagram-look ridge uses 4:5 576x720
+   (height = w*5/4). Override width at runtime via
+   `adb shell setprop debug.afterash.fbo_w 512` (clamp 320..1024).
+   AfterAshView polls the same prop + ridgeMode and re-fixed-sizes the surface
+   on the UI thread, so live changes stay 1:1 with the FBO. */
 constexpr int AA_FBO_W = 576;
 constexpr int AA_FBO_H = 324;
 
@@ -83,10 +83,15 @@ bool profilingEnabled() {
          buf[0] == '1' && buf[1] == '\0';
 }
 
-/* Re-read the property and apply a live FBO resize when it changed. */
-bool refreshFboSize() {
+/* Ridge aspect (4:5 portrait) vs courtyard (16:9 landscape). */
+int fboHeightFor(int w, bool ridge) {
+  return ridge ? w * 5 / 4 : w * 9 / 16;
+}
+
+/* Re-read the property and apply a live FBO resize when it or ridge mode changed. */
+bool refreshFboSize(bool ridge) {
   int w = fboWidthFromProp();
-  int h = w * 9 / 16;
+  int h = fboHeightFor(w, ridge);
   if (w == g_fboW && h == g_fboH) return false;
   g_fboW = w;
   g_fboH = h;
@@ -95,7 +100,7 @@ bool refreshFboSize() {
     g_world->H = h;
     g_world->gl.resize(w, h);
   }
-  AA_LOGI("FBO property -> %dx%d", g_fboW, g_fboH);
+  AA_LOGI("FBO -> %dx%d ridge=%d", g_fboW, g_fboH, ridge ? 1 : 0);
   return true;
 }
 
@@ -196,7 +201,7 @@ bool ensureBlit() {
 bool initWorld(int w, int h, bool ridge) {
   g_viewW = std::max(1, w);
   g_viewH = std::max(1, h);
-  refreshFboSize();
+  refreshFboSize(ridge);
   EGLContext cur = eglGetCurrentContext();
   if (g_world) {
     /* Only delete GL objects if the owning context is still current. */
@@ -268,12 +273,12 @@ Java_com_hmphdev_afterash_NativeEngine_nativeStep(JNIEnv*, jclass,
                                                   jfloat moveZ, jboolean lampOn,
                                                   jboolean ridgeMode) {
   if (!g_world) return;
-  refreshFboSize();
+  bool ridge = ridgeMode == JNI_TRUE;
+  refreshFboSize(ridge);
   /* Frame-rate-independent wall-clock dt (no 0.05 s clamp that made low fps
      run in slow motion); real-time by default, optional debug.afterash.time_scale
      override. Fire/particle FX have their own rate in world.cpp. */
   float dt = std::clamp(dtSec, 0.0001f, 0.25f) * timeScaleFromProp();
-  bool ridge = ridgeMode == JNI_TRUE;
   if (ridge != g_world->ridgeMode) {
     if (!initWorld(g_viewW, g_viewH, ridge)) return;
   }
@@ -393,7 +398,7 @@ Java_com_hmphdev_afterash_NativeEngine_nativeResize(JNIEnv*, jclass,
                                                     jint w, jint h) {
   g_viewW = std::max(1, w);
   g_viewH = std::max(1, h);
-  refreshFboSize();
+  refreshFboSize(g_world ? g_world->ridgeMode : false);
   /* Never resize the World FBO to display size; keep the lookdev grid that
      matches the fixed-size EGL surface (HeadlessGL::resize is a no-op when
      dimensions are unchanged). */

@@ -785,7 +785,7 @@ void main(){
      cool sky/moon fill on its moon-facing side. Gated to dark albedo and
      upright normals so bright banners, snow, ground and stone are untouched;
      the fire's warm rim on the opposite edge is preserved by directLight. */
-  if(uPointIntensity[0] > 0.0){
+  if(uPointIntensity[0] > 0.0 || (uSpotCount > 0 && uPointIntensity[3] > 0.0)){
     float charcoalDark = 1.0 - smoothstep(0.012, 0.045,
                        dot(albedo, vec3(0.2126, 0.7152, 0.0722)));
     float charcoalMoon = smoothstep(-0.25, 0.70, dot(N, uMoonDir));
@@ -809,6 +809,35 @@ void main(){
     col += uSkyAmbient * uAmbientIntensity * 2.2
          * vec3(0.32, 0.78, 1.65) * uSkinShade * coatMoon
          * (0.35 + 0.65 * coatFres);
+    /* w15-instagram-look: subtle warm fire-facing rim on the heroine's
+       charcoal coat / skin edge in the courtyard (ref1), fading with range
+       and gated to upright surfaces so ground/stone/timber stay unchanged. */
+    if(uPointIntensity[0] > 0.0){
+      vec3 Lf = uPointPos[0] - vWorldPos;
+      float df = length(Lf);
+      float fireFace = smoothstep(0.0, 0.85, dot(N, Lf/max(df, 1e-4)));
+      float fireProx = 1.0 - smoothstep(1.0, 4.2, df);
+      float fireRim = (uCoatDark + 0.5*uSkinShade) * (1.0 - smoothstep(0.15, 0.75, N.y))
+                    * fireFace * fireProx * (0.30 + 0.70 * charcoalFres);
+      col += uPointColor[0] * 0.012 * fireRim;
+    }
+  }
+  /* w15-instagram-look: on the lamp-lit ridge, the roped pair gets a warm
+     headlamp rim on the beam side and a cool moon rim on the opposite side.
+     uPointIntensity[3] > 0 + uSpotCount > 0 isolates the ridge lamp; the
+     material gate catches all untextured figure cloth + skin, not environment
+     snow/rock/ice. */
+  if(uSpotCount > 0 && uPointIntensity[3] > 0.0){
+    float figCloth = uHasNormal * (1.0 - uHasRough) * (1.0 - clamp(uMetallic, 0.0, 1.0));
+    float figMask = max(max(uCoatDark, uSkinShade), figCloth);
+    float rimFres = pow(1.0 - clamp(dot(N, V), 0.0, 1.0), 2.0);
+    float rimUp = 1.0 - smoothstep(0.15, 0.75, N.y);
+    vec3 Ls = uSpotPos[0] - vWorldPos;
+    float lampFace = smoothstep(-0.25, 0.75, dot(N, Ls/max(length(Ls), 1e-4)));
+    float moonFace = smoothstep(-0.25, 0.75, dot(N, uMoonDir));
+    col += uSpotColor[0] * 0.055 * figMask * rimUp * lampFace * (0.35 + 0.65 * rimFres);
+    col += uMoonColor * uMoonIntensity * 0.22 * vec3(0.55, 0.78, 1.20)
+         * figMask * rimUp * moonFace * (0.35 + 0.65 * rimFres);
   }
   /* w14-wire: closed-form Beer-Lambert height fog + moon/fire in-scatter
      in linear HDR space before tonemap (premultiplied radiance + opacity). */
@@ -1100,6 +1129,14 @@ void main(){
   /* Compact cool moon rim on the charcoal coat (replaces the v20/v23 stacks). */
   col += uSkyAmbient * uAmbientIntensity * 0.9
        * vec3(0.22, 0.58, 1.80) * uCoatDark * max(dot(N, uMoonDir), 0.0);
+  /* w15-instagram-look: compact warm headlamp rim on the ridge pair's
+     lamp-facing edge (uSpotParam.x > 0 only). */
+  if(uSpotParam.x > 0.0){
+    highp vec3 Ls = uSpotPos - vWorldPos;
+    float lampFace = max(dot(N, Ls/max(length(Ls), 1e-4)), 0.0);
+    float fres = 1.0 - clamp(dot(N, V), 0.0, 1.0);
+    col += uSpotColor * 0.045 * (uCoatDark + uSkinShade) * lampFace * fres;
+  }
 
   vec4 f = aaComputeFog(vWorldPos);
   vec3 x = (col * (1.0 - f.a) + f.rgb) * uExposure;
@@ -1167,6 +1204,13 @@ uniform vec3 uGodRayTint;
 uniform float uGodRay;
 in vec2 vUv;
 out vec4 fragColor;
+/* w15-instagram-look: compact 4x4 Bayer ordered dither (0..15). */
+float aaBayer4(vec2 p){
+  vec2 q = floor(mod(p, 4.0));
+  vec2 lo = mod(q, 2.0);
+  vec2 hi = floor(q * 0.5);
+  return 4.0*(2.0*abs(lo.x-lo.y)+lo.y) + (2.0*abs(hi.x-hi.y)+hi.y);
+}
 void main(){
   vec4 c = texture(uScene, vUv);
   vec3 col = c.rgb;
@@ -1188,6 +1232,9 @@ void main(){
   col *= 1.0 - uVignette * smoothstep(0.10, 0.45, dot(q, q));
   float n = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
   col += (n - 0.5) * uGrain;
+  float bayLum = dot(col, vec3(0.2126, 0.7152, 0.0722));
+  float bayGate = smoothstep(0.015, 0.07, bayLum) * (1.0 - smoothstep(0.22, 0.48, bayLum));
+  col += vec3(0.022 * ((aaBayer4(gl_FragCoord.xy) + 0.5)/16.0 - 0.5) * bayGate);
   fragColor = vec4(clamp(col, 0.0, 1.0), c.a);
 }
 )GLSL";
@@ -1262,6 +1309,16 @@ float hash12(vec2 p){
 }
 float grainChannel(vec2 px, float frame, float chan){
   return hash12(px + vec2(chan*17.0, chan*29.0) + vec2(frame*19.19, frame*7.13));
+}
+/* w15-instagram-look: 4x4 Bayer ordered dither (0..15), recursive
+   B4 = 4*B2(lo) + B2(hi), B2(a,b) = 2*(a^b)+b for 0/1 bits. */
+float aaBayer4(vec2 p){
+  vec2 q = floor(mod(p, 4.0));
+  vec2 lo = mod(q, 2.0);
+  vec2 hi = floor(q * 0.5);
+  float b2lo = 2.0 * abs(lo.x - lo.y) + lo.y;
+  float b2hi = 2.0 * abs(hi.x - hi.y) + hi.y;
+  return 4.0 * b2lo + b2hi;
 }
 vec3 brightOf(vec3 rgb){
   float lum = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
@@ -1446,7 +1503,7 @@ void main(){
                    * smoothstep(2.25, 2.60, col.b/max(col.r, 1e-3))
                    * smoothstep(0.52, 0.70, vUv.y);
     float darkSpeck = step(0.78, hS) * ((hS - 0.78)/0.22)
-                    * uStipple * (0.60 + 0.35*courtSky) * blueSky * cyanGuard;
+                    * uStipple * (0.40 + 0.35*courtSky) * blueSky * cyanGuard;
     /* Sparse 3x2 px drifting dashes (~10-20 display L) in dark upper sky. */
     vec2 dPx = floor(vUv*uRes / vec2(3.0, 2.0));
     float hD = hash12(dPx + vec2(frame*5.17, frame*9.31) + vec2(31.7, 17.3));
@@ -1455,13 +1512,21 @@ void main(){
     /* hash12 mean ~0.374 on this coordinate range (bias of the sin-free
        hash), so subtract its measured mean to keep midtone dither zero-mean. */
     float midDither = (hash12(sPx + vec2(frame*13.7, frame*5.3)) - 0.374)
-                    * (uStipple*1.5) * midBand * cyanGuard;
+                    * (uStipple*1.0) * midBand * cyanGuard;
     col += vec3(darkSpeck + midDither) + vec3(0.86, 0.93, 1.0) * darkDash;
   }
   vec2 px = floor(vUv*uRes);
   col.r += (grainChannel(px, frame, 0.0)-0.5)*uGrain;
   col.g += (grainChannel(px, frame, 1.0)-0.5)*uGrain;
   col.b += (grainChannel(px, frame, 2.0)-0.5)*uGrain;
+  /* w15-instagram-look: 4x4 Bayer ordered dither on dark/mid navy values
+     (~2-3 display luma amplitude, 2-4 px dot screen after the low-res FBO
+     upscale), giving Deathzone's gritty retro atmospheric texture while the
+     warm cone and bright ice/snow stay clean. */
+  float bayLum = dot(col, vec3(0.2126, 0.7152, 0.0722));
+  float bayGate = smoothstep(0.015, 0.07, bayLum) * (1.0 - smoothstep(0.22, 0.48, bayLum));
+  float bay = (aaBayer4(px) + 0.5)/16.0 - 0.5;
+  col += vec3(0.022 * bay * bayGate);
   fragColor = vec4(clamp(col, 0.0, 1.0), c.a);
 }
 )GLSL";
