@@ -1,4 +1,5 @@
 #include "scene/environment.hpp"
+#include "scene/fractal_tree.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -1559,13 +1560,13 @@ Environment buildEnvironment(Rng& rng) {
     }
   }
 
-  /* ---- v20 snow-laden conifers (2 DrawItems per tree: bark + snow) ----
-     Reduced 3 -> 2 and pushed to the far left/right frame edges: the old
-     middle-right tree at (5.4,-5.8) projected across the right arch opening
-     as a stacked white plate; the remaining two frame the courtyard from the
-     extreme edges while leaving both misty arch interiors clear.
-     LOCAL Rng per tree (0xACED0B01 + i*977), zero main-stream draws, no new
-     colliders. Bark mat5/mat6, snow mat4, grounded on groundHeight -.10m. */
+  /* ---- w14 fractal branching conifers (2 DrawItems per tree: bark + snow)
+     Replaces the stacked snow cones with deterministic recursive branching
+     conifers (golden angle, geotropism, 3-tier LOD, folded drooping boughs
+     with cool snow tint baked on upward-facing faces). Same item slot count,
+     same bark/snow material ids, same two frame-edge positions, same local
+     Rng per tree (0xACED0B01 + i*977), zero main-stream draws, no new
+     colliders. Also publishes folded bough card instances for FoliageSystem. */
   {
     struct Tree { float x, z, h; int barkMat; };
     const Tree trees[2] = {
@@ -1575,13 +1576,23 @@ Environment buildEnvironment(Rng& rng) {
     for (int i = 0; i < 2; ++i) {
       const Tree& t = trees[i];
       Rng treeRng(0xACED0B01ull + (uint64_t)i * 977ull);
-      SnowTreeMesh tree = makeSnowTree(treeRng, t.h);
+      FractalTreeSet tree = generateFractalTree(treeRng, t.h);
       const float yaw = treeRng.range(0.f, 2.f * kPi);
       const Vec3 pos{t.x, groundHeight(t.x, t.z) - .10f, t.z};
-      addItem(env, std::move(tree.bark), pos, {0, yaw, 0}, {1, 1, 1},
+      addItem(env, std::move(tree.bark[0]), pos, {0, yaw, 0}, {1, 1, 1},
               t.barkMat, true);
-      addItem(env, std::move(tree.snow), pos, {0, yaw, 0}, {1, 1, 1},
+      addItem(env, std::move(tree.snow[0]), pos, {0, yaw, 0}, {1, 1, 1},
               kMatSnow, true);
+      /* Transform local bough cards into world space for one instanced
+         needle-card draw call; tier 0 cards only (closest / highest detail). */
+      const Mat4 xf = Mat4::fromTRS(pos, {0, yaw, 0}, {1, 1, 1});
+      const std::vector<float>& cards = tree.needleCards[0];
+      for (size_t k = 0; k + 7 < cards.size(); k += 8) {
+        const Vec3 wp = xf.transformPoint({cards[k], cards[k + 1], cards[k + 2]});
+        pushFoliageInstance(env.needleInstances,
+            {wp, cards[k + 3], cards[k + 4], cards[k + 5] + yaw,
+             cards[k + 6], cards[k + 7]});
+      }
     }
   }
 
@@ -1926,6 +1937,86 @@ Environment buildEnvironment(Rng& rng) {
     }
     addItem(env, merged(tuftParts), {0, 0, 0}, {0, 0, 0}, {1, 1, 1},
             kMatWoodDark, false);
+  }
+
+  /* ---- w14 GPU-instanced dry winter grass + weeds (additive only) ----
+     Deterministic placement near stones, wall/arch bases and courtyard road
+     edges, following p2/p4/p8's sparse brittle tan stalks in the snow seams.
+     LOCAL Rng streams only; zero main-stream draws, zero new items/colliders.
+     One draw call per kind via FoliageSystem (Grass / Weed). */
+  {
+    struct Spot { float x, z, h, w; };
+    const Spot spots[] = {
+      /* fire perimeter + palisade foot (p2 / p4) */
+      {-1.72f, 1.15f, .30f, .22f}, {-1.85f, 2.15f, .34f, .24f},
+      {-1.32f, 2.85f, .27f, .20f}, {-.40f,  3.15f, .31f, .22f},
+      { .75f,  2.35f, .28f, .20f}, { 1.35f, 1.55f, .33f, .23f},
+      { 1.90f,  .75f, .30f, .21f}, {-2.45f,  .45f, .31f, .22f},
+      {-2.60f, -.45f, .27f, .20f}, {-1.95f, -1.15f, .33f, .23f},
+      {-1.25f, -2.35f, .29f, .21f}, {-.45f, -3.15f, .31f, .22f},
+      { .55f, -3.35f, .28f, .20f}, { 1.55f, -2.65f, .32f, .23f},
+      { 2.35f, -1.45f, .29f, .21f}, { 2.05f,  -.15f, .27f, .19f},
+      {-2.95f, -2.65f, .30f, .22f}, {-3.15f, -1.65f, .28f, .20f},
+      {-2.10f, -3.85f, .33f, .24f}, { 1.85f, -4.05f, .29f, .21f},
+      {-1.50f,  1.90f, .26f, .19f}, {-.95f,  3.00f, .28f, .20f},
+      { 1.15f,  2.75f, .25f, .18f}, { 1.55f,  .35f, .27f, .20f},
+      {-2.20f,   .95f, .29f, .21f}, {-2.35f, -1.95f, .27f, .19f},
+      { .85f,  -2.95f, .26f, .19f}, { 2.45f,  .45f, .28f, .20f},
+      /* cool blue shadow seams (v25) */
+      {-2.85f, -2.95f, .29f, .21f}, {-3.40f, -2.15f, .27f, .20f},
+      {-2.35f, -4.25f, .30f, .22f}, {-1.35f, -4.45f, .28f, .20f},
+      { 1.95f, -3.75f, .29f, .21f}, { 2.65f, -2.45f, .27f, .19f},
+      { 2.55f,  1.85f, .28f, .20f}, {-2.65f,  2.45f, .27f, .19f},
+      /* arch-foot / wall-base rubble edges */
+      {-3.45f, -4.75f, .34f, .24f}, { 2.85f, -2.25f, .32f, .22f},
+      {-2.34f, -6.38f, .36f, .25f}, { 1.18f, -6.00f, .34f, .24f},
+      {-3.45f, -1.75f, .30f, .21f}, { 2.90f, -1.35f, .31f, .22f},
+      {-4.20f, -5.40f, .35f, .25f}, { 3.60f, -4.90f, .33f, .23f},
+      {-4.85f, -3.20f, .32f, .23f}, { 4.30f, -2.80f, .30f, .21f},
+    };
+    const int nSpots = (int)(sizeof(spots) / sizeof(spots[0]));
+    const float fireX = env.firePos.x, fireZ = env.firePos.z;
+    for (int i = 0; i < nSpots; ++i) {
+      Rng fr(0xACED2001ull + (uint64_t)i * 977ull);
+      const Spot& s = spots[i];
+      const bool weed = (i % 5 == 3);
+      const int n = weed ? 2 : (3 + (i % 2));
+      for (int j = 0; j < n; ++j) {
+        const float r = fr.range(.02f, .26f);
+        const float a = fr.range(0.f, 2.f * kPi);
+        const float x = s.x + std::cos(a) * r;
+        const float z = s.z + std::sin(a) * r;
+        const float dFire = std::hypot(x - fireX, z - fireZ);
+        const float tint = clampf(1.f - dFire / 4.2f, 0.f, 1.f) * fr.range(.75f, 1.f);
+        FoliageInstance fi;
+        fi.pos = {x, groundHeight(x, z) - .015f, z};
+        fi.height = s.h * fr.range(.70f, 1.22f);
+        fi.width = s.w * fr.range(.72f, 1.18f);
+        fi.yaw = fr.range(0.f, 2.f * kPi);
+        fi.tint = tint;
+        fi.phase = fr.f01();
+        pushFoliageInstance(weed ? env.weedInstances : env.grassInstances, fi);
+      }
+    }
+    /* Sparse dry stalks along both courtyard road edges (p8), clear of the
+       central hero corridor and the fire ring. */
+    for (int side = 0; side < 2; ++side) {
+      for (int i = 0; i < 18; ++i) {
+        Rng rr(0xACED2101ull + (uint64_t)(side * 64 + i) * 977ull);
+        const float z = -6.6f + (float)i * .48f + rr.range(-.18f, .18f);
+        const float x = (side == 0 ? -1.f : 1.f) *
+                        rr.range(3.55f, 5.35f);
+        const bool weed = (i % 6 == 2);
+        FoliageInstance fi;
+        fi.pos = {x, groundHeight(x, z) - .015f, z};
+        fi.height = rr.range(.22f, .40f);
+        fi.width = rr.range(.16f, .28f);
+        fi.yaw = rr.range(0.f, 2.f * kPi);
+        fi.tint = rr.range(.05f, .35f);
+        fi.phase = rr.f01();
+        pushFoliageInstance(weed ? env.weedInstances : env.grassInstances, fi);
+      }
+    }
   }
 
   return env;

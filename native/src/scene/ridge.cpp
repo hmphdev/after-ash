@@ -1157,6 +1157,61 @@ Environment buildRidge(Rng& rng) {
     addItem(env, std::move(shelves), {0.f, 0.f, 0.f}, {0.f, 0.f, 0.f},
             {1.f, 1.f, 1.f}, kMatSnow, false);
   }
+
+  /* ---- w14 sparse winter grass / dry weeds on the snow shoulder ----
+     Additive instance placement only: local Rng streams, zero main-stream
+     draws, zero new items or colliders. Hugs the snow/rock seam on the rising
+     slope (s > 0.56) and a few rock bases, clear of the walkable figure
+     corridor (|s| <= 0.50). */
+  {
+    for (int i = 0; i < 46; ++i) {
+      Rng gr(0xACED3001ull + (uint64_t)i * 977ull);
+      const float t = gr.range(.00f, .70f);
+      const float s = gr.range(.56f, 1.35f);
+      const float along = t * kSegLen;
+      const float x = kAx + kDirU.x * along + kDirV.x * s;
+      const float z = kAz + kDirU.y * along + kDirV.y * s;
+      const bool weed = (i % 6 == 4);
+      const int n = weed ? 2 : 3;
+      for (int j = 0; j < n; ++j) {
+        const float r = gr.range(.01f, .16f);
+        const float a = gr.range(0.f, 2.f * kPi);
+        const float px = x + std::cos(a) * r;
+        const float pz = z + std::sin(a) * r;
+        FoliageInstance fi;
+        fi.pos = {px, surfaceHeight(px, pz, noise) - .012f, pz};
+        fi.height = gr.range(.18f, .34f);
+        fi.width = gr.range(.14f, .24f);
+        fi.yaw = gr.range(0.f, kPi);
+        fi.tint = gr.range(.02f, .28f);
+        fi.phase = gr.f01();
+        pushFoliageInstance(weed ? env.weedInstances : env.grassInstances, fi);
+      }
+    }
+    /* a handful of brittle stalks tucked against the ledge-side rocks */
+    const float rockT[5] = {.35f, .85f, .30f, .68f, .15f};
+    const float rockS[5] = {-3.2f, -2.4f, 2.0f, -3.4f, -4.5f};
+    for (int i = 0; i < 5; ++i) {
+      Rng rr(0xACED3101ull + (uint64_t)i * 977ull);
+      const float along = rockT[i] * kSegLen;
+      const float x = kAx + kDirU.x * along + kDirV.x * rockS[i];
+      const float z = kAz + kDirU.y * along + kDirV.y * rockS[i];
+      for (int j = 0; j < 4; ++j) {
+        const float a = rr.range(0.f, 2.f * kPi);
+        const float r = rr.range(.45f, .85f);
+        const float px = x + std::cos(a) * r;
+        const float pz = z + std::sin(a) * r;
+        FoliageInstance fi;
+        fi.pos = {px, surfaceHeight(px, pz, noise) - .012f, pz};
+        fi.height = rr.range(.20f, .36f);
+        fi.width = rr.range(.15f, .24f);
+        fi.yaw = rr.range(0.f, kPi);
+        fi.tint = rr.range(.05f, .30f);
+        fi.phase = rr.f01();
+        pushFoliageInstance(env.grassInstances, fi);
+      }
+    }
+  }
   return env;
 }
 
