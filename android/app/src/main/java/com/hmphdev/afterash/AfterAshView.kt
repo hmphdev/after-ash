@@ -130,7 +130,7 @@ class AfterAshView(
         /* Must match AA_FBO_W / AA_FBO_H in android_entry.cpp: the EGL buffer
            is fixed to this 16:9 grid so SurfaceFlinger upscales to the display
            in hardware instead of the GPU blit writing 2.53M pixels. */
-        private const val DEFAULT_FBO_W = 480
+        private const val DEFAULT_FBO_W = 400
         private const val MIN_FBO_W = 320
         private const val MAX_FBO_W = 1024
     }

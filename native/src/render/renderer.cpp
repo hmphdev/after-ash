@@ -2337,7 +2337,7 @@ bool Renderer::init(std::string* err){
      shader), full PostFx chain off (kPostFSMobile keeps a 3-tap bloom +
      vignette + grain), compact fog + 1-fetch IBL stay on. Every knob can
      still be enabled live via setprop + app restart. */
-  aoStrength    = w14Prop("debug.afterash.ao", 0.f, 0.f, 1.f);
+  aoStrength    = w14Prop("debug.afterash.ao", 0.50f, 0.f, 1.f);
   ibl.setIntensity(w14Prop("debug.afterash.ib", 0.25f, 0.f, 2.f));
   bloomStrength = w14Prop("debug.afterash.bloom", 0.f, 0.f, 1.f);
   fxaaStrength  = w14Prop("debug.afterash.fxaa", 0.f, 0.f, 1.f);
