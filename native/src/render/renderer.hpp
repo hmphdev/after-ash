@@ -2,6 +2,9 @@
 #include "core/math.hpp"
 #include "core/image.hpp"
 #include "render/geometry.hpp"
+#include "render/gtao.hpp"
+#include "render/ibl.hpp"
+#include "render/postfx.hpp"
 #include <vector>
 #include <unordered_map>
 #include <string>
@@ -36,6 +39,7 @@ struct Material {
   float coldMix = 0.f;        /* 0..1 cold ambient tint strength; ~0.75 recommended */
   float softFeather = 0.30f;  /* feather width as fraction of patch radius (0.25..0.35) */
   bool softPlanar = false;    /* false = makeRock spherical UVs; true = planar 0..1 UVs */
+  bool fineWeave = false;     /* w14-wire: mirror-tile banner clean strip 4x3 for fine cloth */
 };
 
 /* Light rig — values are the locked lookdev constants, mirrored from the
@@ -255,6 +259,22 @@ struct Renderer {
      so far voids through arches can be luminous blue-grey without lifting
      near/mid ground fog or the ridge dark abyss. */
   Vec3 skyClearColor{0.f, 0.f, 0.f};
+  /* w14-wire: procedural night-sky IBL, half-res GTAO and bloom/FXAA chain.
+     All three modules are optional (failed init simply leaves their feature
+     disabled); sampler units 7 (IBL) and 8 (AO) never collide with the 0..6
+     solid texture layout. applyAo() runs after solid draws, before drawPost. */
+  IblEnv ibl;
+  GtaoPass gtao;
+  PostFx fx;
+  float aoStrength = 0.f;    // set by applyAo(); 0 = AO off
+  float fogStrength = 1.f;   // aaComputeFog master multiplier
+  float fogDensityScale = 0.55f; // scales lights.fogDensity into Beer-Lambert 1/m
+  float fogFalloff = 0.04f;  // height falloff (1/m)
+  float bloomStrength = 0.f; // PostFx additive display-space bloom weight
+  float fxaaStrength = 0.f;  // PostFx FXAA console blend
+  float frameExposure = 1.f; // last beginFrame lights.exposure
+  bool gtaoInit = false;     // GtaoPass::init succeeded (aoTex_ allocated lazily)
+  void applyAo(unsigned depthTex, int sceneW, int sceneH);
 };
 
 } // namespace aa

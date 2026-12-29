@@ -12,6 +12,13 @@ endif()
 
 file(GLOB_RECURSE ENGINE_SRC CONFIGURE_DEPENDS "${NATIVE_SRC}/*.cpp")
 list(FILTER ENGINE_SRC EXCLUDE REGEX "/main\\.cpp$")
+# w14-lighting: explicit core sources (dedup from the recursive glob).
+set(AA_LIGHTING_SRC
+    "${NATIVE_SRC}/render/gtao.cpp"
+    "${NATIVE_SRC}/render/ibl.cpp"
+    "${NATIVE_SRC}/render/postfx.cpp")
+list(FILTER ENGINE_SRC EXCLUDE REGEX "/(gtao|ibl|postfx)\\.cpp$")
+list(APPEND ENGINE_SRC ${AA_LIGHTING_SRC})
 
 add_library(afterash SHARED android_entry.cpp ${ENGINE_SRC})
 target_include_directories(afterash PRIVATE "${NATIVE_SRC}")

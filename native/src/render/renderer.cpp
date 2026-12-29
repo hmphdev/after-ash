@@ -1,6 +1,7 @@
 #include "render/renderer.hpp"
 #include <GLES3/gl3.h>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #ifdef __ANDROID__
@@ -126,7 +127,26 @@ in vec3 vNormal;
 in vec2 vUv;
 in vec3 vLocalPos;
 out vec4 fragColor;
-)GLSL") + kTonemapChunk + R"GLSL(
+/* w14-wire: atmospheric fog, procedural IBL, half-res GTAO. */
+uniform highp vec3 uFogCamPos;
+uniform highp float uFogHeightFalloff;
+uniform highp float uFogHeight;
+uniform float uFogStart;
+uniform float uFogMaxOpacity;
+uniform float uFogStrength;
+uniform highp vec3 uFogMoonDir;
+uniform vec3 uFogMoonColor;
+uniform highp vec3 uFogFirePos;
+uniform vec3 uFogFireColor;
+uniform highp sampler2D uIblEnvMap;
+uniform mediump float uIblIntensity;
+uniform mediump float uIblYaw;
+uniform mediump sampler2D uAo;
+uniform highp vec2 uAoInvSize;
+uniform float uAoStrength;
+uniform vec4 uBannerUv; /* x=enable, y=U tiles, z=V tiles */
+)GLSL") + kTonemapChunk + aa::PostFx::fogChunk()
+ + aa::IblEnv::glslChunk() + aa::GtaoPass::glslChunk() + R"GLSL(
 float ggxD(float ndh, float roughness){
   float alpha = roughness*roughness;
   float alpha2 = alpha*alpha;
@@ -442,6 +462,13 @@ void main(){
     if(edgeAlpha < hash12(vec3(gl_FragCoord.xy, mod(uTime, 64.0)))) discard;
   }
   vec2 uv = vUv;
+  /* w14-wire: fine weathered cloth — mirror-tile the banner's clean outer
+     strip 4x3 so the baked linen weave reads as fine cloth, not coarse burlap. */
+  if(uBannerUv.x > 0.5){
+    vec2 st = (vUv - vec2(0.01, 0.25)) / vec2(0.22, 0.72);
+    st = 1.0 - abs(fract(st * uBannerUv.yz * 0.5) * 2.0 - 1.0);
+    uv = vec2(0.01, 0.25) + st * vec2(0.22, 0.72);
+  }
   float creviceAO = 1.0;
 )GLSL"
 #ifdef __ANDROID__
@@ -465,6 +492,10 @@ void main(){
 #endif
   + R"GLSL(  vec4 albedoTex = texture(uMap, uv);
   vec3 albedo = albedoTex.rgb * uTint;
+  /* w14-wire: soften the baked coarse linen crosshatch toward weathered
+     cream cloth (uBannerUv.w = weave softening, 0 for all other materials). */
+  if(uBannerUv.x > 0.5)
+    albedo = mix(albedo, vec3(0.30, 0.27, 0.22) * uTint, uBannerUv.w);
   /* World snow mask (boot prints + scrape trails, materials that opt in
      via uUseSnowMask): muv maps world XZ into the mask coverage square
      centred on uMaskOrigin. Upload path flips image rows (uploadTexture),
@@ -552,11 +583,24 @@ void main(){
   float aoN = 0.80 + 0.20*(N.y*0.5+0.5);
   float aoH = clamp(0.78 + vWorldPos.y*0.045, 0.62, 1.0);
   float ao = aoN*aoH*creviceAO;
+  /* w14-wire: half-res GTAO modulates ONLY the hemispheric ambient term. */
+  float gtao = aaGtaoFactor(gl_FragCoord.xy, uCamPos, vWorldPos, uAoStrength);
   vec3 hemi = mix(uGroundAmbient, uSkyAmbient, N.y*0.5+0.5)
-            * uAmbientIntensity * ao;
+            * uAmbientIntensity * ao * gtao;
   /* Snow only: bluer hemisphere keeps moon-unlit troughs blue. */
   if(isSnowMaterial()) hemi *= vec3(0.55, 0.72, 1.05);
-  vec3 col = hemi*(albedo*(1.0-metallic) + F0*(0.25+0.75*metallic));
+  vec3 diffuseCol = albedo*(1.0-metallic);
+  vec3 col = hemi*(diffuseCol + F0*(0.25+0.75*metallic));
+  /* w14-wire: procedural night-sky IBL (1 irradiance fetch + roughness-aware
+     GGX prefiltered specular with analytic split-sum DFG; no DFG LUT).
+     uIblIntensity==0 gates the whole block (debug.afterash.ib). */
+  if(uIblIntensity > 0.001){
+    float iblRough = clamp(roughness, 0.25, 0.95);
+    col += getIBLIrradiance(N) * diffuseCol * (uAmbientIntensity * ao / PI);
+    vec3 iblPre = getIBLRadiance(V, N, iblRough);
+    vec3 iblE = getIBLSpecular(F0, max(dot(N, V), 0.0), iblRough);
+    col += iblPre * iblE * uAmbientIntensity * mix(1.0, gtao, 0.35);
+  }
   /* GGX D peaks above 1 at low roughness; clamp spec energy so flat
      tint-only surfaces (cloth tints given as sRGB fractions) don't blow out. */
   /* Radiance scaled by PI: cancels the /PI in the diffuse term below,
@@ -766,11 +810,10 @@ void main(){
          * vec3(0.32, 0.78, 1.65) * uSkinShade * coatMoon
          * (0.35 + 0.65 * coatFres);
   }
-  float dist = length(uCamPos - vWorldPos);
-  float ff = fogFactorExp2(uFogDensity, dist);
-  /* Fog in linear HDR space before tonemap; Renderer::clear() applies the
-     same ACES+exposure+sRGB to fogColor on CPU, so sky == fogged geometry. */
-  vec3 fogged = mix(col, uFogColor, ff);
+  /* w14-wire: closed-form Beer-Lambert height fog + moon/fire in-scatter
+     in linear HDR space before tonemap (premultiplied radiance + opacity). */
+  vec4 f = aaComputeFog(vWorldPos);
+  vec3 fogged = col * (1.0 - f.a) + f.rgb;
   fragColor = vec4(tonemapOutput(fogged, uExposure), albedoTex.a*uOpacity);
 }
 )GLSL";
@@ -807,7 +850,7 @@ void main(){
 }
 )GLSL";
 
-const char* kSolidFSMobile = R"GLSL(#version 300 es
+const std::string kSolidFSMobile = std::string(R"GLSL(#version 300 es
 precision mediump float;
 uniform mediump sampler2D uMap;      /* unit 0 */
 uniform mediump sampler2D uSnowMask; /* unit 1 */
@@ -843,8 +886,26 @@ uniform vec3 uSkyAmbient;
 uniform vec3 uGroundAmbient;
 uniform float uAmbientIntensity;
 uniform vec3 uFogColor;
-uniform float uFogDensity;
+uniform highp float uFogDensity;
 uniform float uExposure;
+/* w14-wire: fog/IBL/AO contract (mobile tier). */
+uniform highp vec3 uFogCamPos;
+uniform highp float uFogHeightFalloff;
+uniform highp float uFogHeight;
+uniform float uFogStart;
+uniform float uFogMaxOpacity;
+uniform float uFogStrength;
+uniform highp vec3 uFogMoonDir;
+uniform vec3 uFogMoonColor;
+uniform highp vec3 uFogFirePos;
+uniform vec3 uFogFireColor;
+uniform highp sampler2D uIblEnvMap;
+uniform mediump float uIblIntensity;
+uniform mediump float uIblYaw;
+uniform mediump sampler2D uAo;
+uniform highp vec2 uAoInvSize;
+uniform float uAoStrength;
+uniform vec4 uBannerUv; /* x=enable, y=U tiles, z=V tiles */
 uniform highp mat4 uShadowVP;
 uniform float uShadowEnabled;
 uniform highp mat4 uFireShadowVP;
@@ -862,6 +923,8 @@ in mediump vec3 vNormal;
 in mediump vec2 vUv;
 in mediump vec3 vLocalPos;
 out vec4 fragColor;
+)GLSL") + aa::PostFx::fogChunk() + aa::IblEnv::glslChunk()
+ + aa::GtaoPass::glslChunk() + R"GLSL(
 
 float dither12(vec2 p){
   return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
@@ -927,6 +990,11 @@ void main(){
      sample (desktop kSolidFS formula, deepened to 0.55 in mortar joints).
      Beyond 8 m both parallax and the height fetch are skipped. */
   vec2 uv = vUv;
+  if(uBannerUv.x > 0.5){
+    vec2 st = (vUv - vec2(0.01, 0.25)) / vec2(0.22, 0.72);
+    st = 1.0 - abs(fract(st * uBannerUv.yz * 0.5) * 2.0 - 1.0);
+    uv = vec2(0.01, 0.25) + st * vec2(0.22, 0.72);
+  }
   float creviceAO = 1.0;
   if(nearRelief){
     float h0 = texture(uHeightMap, uv).r;
@@ -937,6 +1005,8 @@ void main(){
   }
   vec4 tex = texture(uMap, uv);
   vec3 albedo = tex.rgb * uTint * creviceAO;
+  if(uBannerUv.x > 0.5)
+    albedo = mix(albedo, vec3(0.30, 0.27, 0.22) * uTint, uBannerUv.w);
   if(uUseSnowMask > 0.5){
     vec2 muv = (vWorldPos.xz - uMaskOrigin) / max(uMaskCoverage, 1e-4) + 0.5;
     if(muv.x >= 0.0 && muv.x <= 1.0 && muv.y >= 0.0 && muv.y <= 1.0){
@@ -965,10 +1035,19 @@ void main(){
   float kdScale = 1.0 - uMetallic;
   float ny = N.y*0.5 + 0.5;
   float ao = (0.80 + 0.20*ny) * clamp(0.78 + vWorldPos.y*0.045, 0.62, 1.0);
-  vec3 hemi = mix(uGroundAmbient, uSkyAmbient, ny) * uAmbientIntensity * ao;
+  float gtao = aaGtaoFactor(gl_FragCoord.xy, uCamPos, vWorldPos, uAoStrength);
+  vec3 hemi = mix(uGroundAmbient, uSkyAmbient, ny) * uAmbientIntensity * ao * gtao;
   if(snow) hemi *= vec3(0.55, 0.72, 1.05);
   vec3 F0 = mix(vec3(0.04), albedo, uMetallic);
-  vec3 col = hemi * (albedo*kdScale + F0*(0.25 + 0.75*uMetallic));
+  vec3 diffuseCol = albedo * kdScale;
+  vec3 col = hemi * (diffuseCol + F0*(0.25 + 0.75*uMetallic));
+  /* Mobile IBL tier: 1 irradiance fetch (mip 4) + 1 prefiltered specular
+     fetch (roughness .75 -> integer mip 3), no DFG LUT. */
+  if(uIblIntensity > 0.001){
+    col += getIBLIrradiance(N) * diffuseCol * (uAmbientIntensity * ao * 0.3183099);
+    vec3 iblE = getIBLSpecular(F0, max(dot(N, V), 0.0), 0.75);
+    col += getIBLRadiance(V, N, 0.75) * iblE * uAmbientIntensity * 0.55 * gtao;
+  }
 
   /* Moon directional + 1 hardware shadow compare. */
   float moonVis = shadowVis(vWorldPos, N);
@@ -1022,10 +1101,8 @@ void main(){
   col += uSkyAmbient * uAmbientIntensity * 0.9
        * vec3(0.22, 0.58, 1.80) * uCoatDark * max(dot(N, uMoonDir), 0.0);
 
-  highp vec3 dv = uCamPos - vWorldPos;
-  float fd = uFogDensity * sqrt(dot(dv, dv));
-  float ff = clamp(1.0 - exp(-fd*fd), 0.0, 1.0);
-  vec3 x = mix(col, uFogColor, ff) * uExposure;
+  vec4 f = aaComputeFog(vWorldPos);
+  vec3 x = (col * (1.0 - f.a) + f.rgb) * uExposure;
   vec3 tm = clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14), 0.0, 1.0);
   fragColor = vec4(sqrt(tm), tex.a*uOpacity);
 }
@@ -1621,7 +1698,7 @@ struct SolidLocs {
   GLint parallaxScale=-1;
   GLint snowMask=-1, maskOrigin=-1, maskCoverage=-1, maskOn=-1, useSnowMask=-1, iceSheen=-1;
   GLint softEdge=-1, coldMix=-1, softFeather=-1, softPlanar=-1, time=-1;
-  GLint skinShade=-1, coatDark=-1;
+  GLint skinShade=-1, coatDark=-1, bannerUv=-1;
 };
 struct DepthLocs {
   GLint shadowVP=-1, model=-1;
@@ -1641,6 +1718,40 @@ struct PostLocs {
 struct GodRayLocs {
   GLint scene=-1, occ=-1, lightPos=-1, aspect=-1;
 };
+/* w14-wire frame/sampler locations shared by desktop and mobile solid shaders. */
+struct W14Locs {
+  GLint fogCamPos=-1, fogHeightFalloff=-1, fogHeight=-1, fogStart=-1;
+  GLint fogMaxOpacity=-1, fogStrength=-1, fogMoonDir=-1, fogMoonColor=-1;
+  GLint fogFirePos=-1, fogFireColor=-1;
+  GLint ao=-1, aoInvSize=-1, aoStrength=-1;
+  GLint iblEnv=-1, iblIntensity=-1, iblYaw=-1;
+};
+W14Locs gW14Locs;
+
+#ifdef __ANDROID__
+extern "C" int __system_property_get(const char* name, char* value);
+/* w14-wire: Android runtime knobs (read once at init; setprop + restart app).
+   Defaults target <=16.6 ms @576x324 on Adreno 610. */
+float w14Prop(const char* name, float def, float lo, float hi){
+  char buf[32] = {};
+  if(__system_property_get(name, buf) > 0){
+    char* end = nullptr;
+    float v = std::strtof(buf, &end);
+    if(end && end != buf && *end == '\0' && v >= lo && v <= hi) return v;
+  }
+  return def;
+}
+#else
+/* Desktop lookdev knobs (env overrides for A/B tests; defaults are locked). */
+float w14Env(const char* name, float def){
+  const char* s = std::getenv(name);
+  if(!s) return def;
+  char* end = nullptr;
+  float v = std::strtof(s, &end);
+  return (end && end != s && *end == '\0') ? v : def;
+}
+#endif
+
 SolidLocs gSolidLocs;
 FlatLocs gFlatLocs;
 SpriteLocs gSpriteLocs;
@@ -1899,7 +2010,6 @@ float srgbEncodef(float c){
 }
 
 #ifdef __ANDROID__
-extern "C" int __system_property_get(const char* name, char* value);
 /* Production path is fully async: zero glFinish(), zero chrono probes.
    Opt in to the legacy synchronised stage timings with
    `setprop debug.afterash.profile 1`. */
@@ -1925,6 +2035,7 @@ struct MobileSolidLocs {
   GLint shadowVP=-1, shadowEnabled=-1, fireShadowVP=-1, fireShadowEnabled=-1;
   GLint firePos=-1, fireColor=-1, fireIntensity=-1, fireRange=-1;
   GLint spotPos=-1, spotDir=-1, spotColor=-1, spotParam=-1;
+  GLint bannerUv=-1;
 };
 MobileSolidLocs gMobileSolidLocs;
 
@@ -2168,6 +2279,36 @@ bool Renderer::init(std::string* err){
 
   ensureFallbackTextures();
 
+  /* w14-wire: procedural IBL, half-res GTAO, bloom+FXAA. Optional: any init
+     failure disables just that feature (stock lighting/post remain intact). */
+  ibl.setEnvUnit(7);
+  std::string w14err;
+  if(!ibl.init(&w14err)) ibl.shutdown();
+  gtaoInit = gtao.init(&w14err); /* aoTex_ is allocated on first render() */
+  if(!gtaoInit) gtao.shutdown();
+  fx.setInputIsDisplay(true); /* kSolidFS/Mobile output ACES+sRGB display values */
+#ifdef __ANDROID__
+  fx.setHdrEnabled(false);    /* RGBA8 bloom targets save tiler bandwidth */
+  gtao.setStrength(1.f); /* total AO attenuation controlled by aoStrength */
+  aoStrength    = w14Prop("debug.afterash.ao", 0.60f, 0.f, 1.f);
+  ibl.setIntensity(w14Prop("debug.afterash.ib", 0.25f, 0.f, 2.f));
+  bloomStrength = w14Prop("debug.afterash.bloom", 0.18f, 0.f, 1.f);
+  fxaaStrength  = w14Prop("debug.afterash.fxaa", 0.65f, 0.f, 1.f);
+  fogStrength   = w14Prop("debug.afterash.fog", 1.0f, 0.f, 2.f);
+  fogDensityScale = w14Prop("debug.afterash.fog_dens", 0.55f, 0.f, 3.f);
+  fogFalloff    = w14Prop("debug.afterash.fog_falloff", 0.04f, 0.f, 1.f);
+#else
+  gtao.setStrength(1.f);
+  aoStrength    = w14Env("AA_AO", 0.85f);
+  ibl.setIntensity(w14Env("AA_IBL", 0.25f));
+  bloomStrength = w14Env("AA_BLOOM", 0.20f);
+  fxaaStrength  = w14Env("AA_FXAA", 0.80f);
+  fogStrength   = w14Env("AA_FOG", 1.0f);
+  fogDensityScale = w14Env("AA_FOGDENS", 0.55f);
+  fogFalloff    = w14Env("AA_FOGFALLOFF", 0.04f);
+#endif
+  if(!fx.init(&w14err)) fx.shutdown();
+
   /* Cache uniform locations. */
 #ifdef __ANDROID__
   {
@@ -2216,6 +2357,7 @@ bool Renderer::init(std::string* err){
     M.spotDir = uloc(progSolid, "uSpotDir");
     M.spotColor = uloc(progSolid, "uSpotColor");
     M.spotParam = uloc(progSolid, "uSpotParam");
+    M.bannerUv = uloc(progSolid, "uBannerUv");
   }
 #else
   SolidLocs& S = gSolidLocs;
@@ -2270,6 +2412,7 @@ bool Renderer::init(std::string* err){
   S.time = uloc(progSolid, "uTime");
   S.skinShade = uloc(progSolid, "uSkinShade");
   S.coatDark = uloc(progSolid, "uCoatDark");
+  S.bannerUv = uloc(progSolid, "uBannerUv");
 #endif
 
   if(progDepth){
@@ -2301,6 +2444,30 @@ bool Renderer::init(std::string* err){
 
   /* Sampler -> texture-unit bindings (program state, set once). */
   glUseProgram(progSolid);
+  {
+    W14Locs& W = gW14Locs;
+    W.fogCamPos = uloc(progSolid, "uFogCamPos");
+    W.fogHeightFalloff = uloc(progSolid, "uFogHeightFalloff");
+    W.fogHeight = uloc(progSolid, "uFogHeight");
+    W.fogStart = uloc(progSolid, "uFogStart");
+    W.fogMaxOpacity = uloc(progSolid, "uFogMaxOpacity");
+    W.fogStrength = uloc(progSolid, "uFogStrength");
+    W.fogMoonDir = uloc(progSolid, "uFogMoonDir");
+    W.fogMoonColor = uloc(progSolid, "uFogMoonColor");
+    W.fogFirePos = uloc(progSolid, "uFogFirePos");
+    W.fogFireColor = uloc(progSolid, "uFogFireColor");
+    W.ao = uloc(progSolid, "uAo");
+    W.aoInvSize = uloc(progSolid, "uAoInvSize");
+    W.aoStrength = uloc(progSolid, "uAoStrength");
+    W.iblEnv = uloc(progSolid, "uIblEnvMap");
+    W.iblIntensity = uloc(progSolid, "uIblIntensity");
+    W.iblYaw = uloc(progSolid, "uIblYaw");
+    glUniform1i(W.ao, 8);
+  }
+  ibl.bindUniforms(progSolid); /* uIblEnvMap -> unit 7, intensity, yaw */
+  glActiveTexture(GL_TEXTURE8);
+  glBindTexture(GL_TEXTURE_2D, gWhiteTex);
+  glActiveTexture(GL_TEXTURE0);
 #ifdef __ANDROID__
   /* Compact 7-unit layout: albedo, snow mask, moon shadow, fire shadow,
      + gated normal / roughness / height PBR maps. */
@@ -2418,6 +2585,12 @@ void Renderer::shutdown(){
   postTexW = postTexH = 0;
   solidTime = 0.f;
   if(postVao){ glDeleteVertexArrays(1, &postVao); postVao = 0; }
+  ibl.shutdown();
+  gtao.shutdown();
+  gtaoInit = false;
+  fx.shutdown();
+  aoStrength = 0.f;
+  gW14Locs = W14Locs{};
   destroyFallbackTextures();
   destroyShadowTarget(shadowTex, shadowFBO);
   shadowSize = 0;
@@ -2513,6 +2686,7 @@ void Renderer::beginFrame(const Mat4& viewProj, const Lights& lights){
   }
 #endif
   frameViewProj = viewProj;
+  frameExposure = lights.exposure;
   frustumValid = extractFrustumPlanes(viewProj, frustumPlanes);
   /* Camera basis/position from inverse viewProj. Columns 0/1 of inv(VP)
      are proportional to camera right/up (perspective/ortho diagonal maps
@@ -2586,7 +2760,7 @@ void Renderer::beginFrame(const Mat4& viewProj, const Lights& lights){
     glUniform3f(M.groundAmbient, lights.groundAmbient.x, lights.groundAmbient.y, lights.groundAmbient.z);
     glUniform1f(M.ambientIntensity, lights.ambientIntensity);
     glUniform3f(M.fogColor, lights.fogColor.x, lights.fogColor.y, lights.fogColor.z);
-    glUniform1f(M.fogDensity, lights.fogDensity);
+    glUniform1f(M.fogDensity, lights.fogDensity * fogDensityScale);
     glUniform1f(M.exposure, lights.exposure);
     glUniformMatrix4fv(M.shadowVP, 1, GL_FALSE, shadowVP.m);
     glUniform1f(M.shadowEnabled, shadowReady ? 1.f : 0.f);
@@ -2626,7 +2800,7 @@ void Renderer::beginFrame(const Mat4& viewProj, const Lights& lights){
     glUniform3f(S.groundAmbient, lights.groundAmbient.x, lights.groundAmbient.y, lights.groundAmbient.z);
     glUniform1f(S.ambientIntensity, lights.ambientIntensity);
     glUniform3f(S.fogColor, lights.fogColor.x, lights.fogColor.y, lights.fogColor.z);
-    glUniform1f(S.fogDensity, lights.fogDensity);
+    glUniform1f(S.fogDensity, lights.fogDensity * fogDensityScale);
     glUniform1f(S.exposure, lights.exposure);
     /* Shadow uniforms: active only when a valid map exists. */
     glUniformMatrix4fv(S.shadowVP, 1, GL_FALSE, shadowVP.m);
@@ -2652,6 +2826,35 @@ void Renderer::beginFrame(const Mat4& viewProj, const Lights& lights){
     solidTime = std::fmod(solidTime + 0.0416667f, 64.f);
     glUniform1f(S.time, solidTime);
 #endif
+    /* w14-wire: per-frame atmospheric height fog + IBL/AO frame uniforms. */
+    {
+      const W14Locs& W = gW14Locs;
+      Vec3 moonDir = lights.moonDir.normalized();
+      Vec3 firePos{0.f, -100.f, 0.f}, fireCol{0.f, 0.f, 0.f};
+      float fireInten = 0.f;
+      if(pc > 0){
+        firePos = lights.points[0].pos;
+        fireCol = lights.points[0].color;
+        fireInten = lights.points[0].intensity;
+      }
+      glUniform3f(W.fogCamPos, camPos.x, camPos.y, camPos.z);
+      glUniform1f(W.fogHeightFalloff, fogFalloff);
+      glUniform1f(W.fogHeight, 0.0f);
+      glUniform1f(W.fogStart, 0.0f);
+      glUniform1f(W.fogMaxOpacity, 0.92f);
+      glUniform1f(W.fogStrength, fogStrength);
+      glUniform3f(W.fogMoonDir, moonDir.x, moonDir.y, moonDir.z);
+      glUniform3f(W.fogMoonColor, lights.moonColor.x * 0.18f,
+                  lights.moonColor.y * 0.18f, lights.moonColor.z * 0.18f);
+      glUniform3f(W.fogFirePos, firePos.x, firePos.y, firePos.z);
+      float fs = std::min(fireInten, 8.f) * 0.035f;
+      glUniform3f(W.fogFireColor, fireCol.x * fs, fireCol.y * fs, fireCol.z * fs);
+      glUniform2f(W.aoInvSize, gtao.aoScaleX(), gtao.aoScaleY());
+      glUniform1f(W.aoStrength, aoStrength);
+      ibl.setMoonDir(moonDir);
+      if(pc > 0) ibl.setFireDir(firePos - camPos);
+      ibl.bindUniforms(progSolid);
+    }
   }
   if(progFlat){
     const FlatLocs& F = gFlatLocs;
@@ -2673,6 +2876,37 @@ void Renderer::beginFrame(const Mat4& viewProj, const Lights& lights){
     glUniform1f(X.exposure, lights.exposure);
   }
   glUseProgram(0);
+}
+
+void Renderer::applyAo(unsigned depthTex, int sceneW, int sceneH){
+  /* GtaoPass::resize() binds FBO 0 before its own state save, so save and
+     restore the caller's FBO/viewport around the whole call. */
+  GLint savedFbo = 0, savedVp[4] = {};
+  glGetIntegerv(GL_FRAMEBUFFER_BINDING, &savedFbo);
+  glGetIntegerv(GL_VIEWPORT, savedVp);
+  unsigned aoTex = 0;
+  if(progSolid && gtaoInit && depthTex && sceneW > 0 && sceneH > 0 && aoStrength > 0.f){
+    float inv[16];
+    if(invertMat4(frameViewProj.m, inv)){
+      Mat4 invVP;
+      std::memcpy(invVP.m, inv, sizeof(inv));
+      Vec3 camRight = Vec3{inv[0], inv[1], inv[2]}.normalized();
+      Vec3 camUp = Vec3{inv[4], inv[5], inv[6]}.normalized();
+      aoTex = gtao.render(depthTex, invVP, camRight, camUp, sceneW, sceneH);
+    }
+  }
+  glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)savedFbo);
+  glViewport(savedVp[0], savedVp[1], savedVp[2], savedVp[3]);
+  if(!aoTex) aoStrength = 0.f;
+  glActiveTexture(GL_TEXTURE8);
+  glBindTexture(GL_TEXTURE_2D, aoTex ? (GLuint)aoTex : gWhiteTex);
+  glActiveTexture(GL_TEXTURE0);
+  if(progSolid){
+    glUseProgram(progSolid);
+    glUniform2f(gW14Locs.aoInvSize, gtao.aoScaleX(), gtao.aoScaleY());
+    glUniform1f(gW14Locs.aoStrength, aoStrength);
+    glUseProgram(0);
+  }
 }
 
 void Renderer::drawSolid(const GpuMesh& gm, const Mat4& model, const Material& mat){
@@ -2713,6 +2947,8 @@ void Renderer::drawSolid(const GpuMesh& gm, const Mat4& model, const Material& m
                              && mat.metallic < 0.1f && mat.roughness >= 0.85f
                              && mat.albedoTint.z > mat.albedoTint.x
                              && mat.albedoTint.x < 0.02f) ? 1.f : 0.f);
+    glUniform4f(M.bannerUv, mat.fineWeave ? 1.f : 0.f, 4.f, 3.f,
+                mat.fineWeave ? 0.55f : 0.f);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, (mat.hasMap && mat.map) ? mat.map : gWhiteTex);
     glActiveTexture(GL_TEXTURE1);
@@ -2801,6 +3037,8 @@ void Renderer::drawSolid(const GpuMesh& gm, const Mat4& model, const Material& m
 #else
   glUniform1f(S.parallaxScale, (mat.parallaxScale > 0.f && hTex) ? mat.parallaxScale : 0.f);
 #endif
+  glUniform4f(S.bannerUv, mat.fineWeave ? 1.f : 0.f, 4.f, 3.f,
+              mat.fineWeave ? 0.55f : 0.f);
 
   glActiveTexture(GL_TEXTURE0);
   glBindTexture(GL_TEXTURE_2D, (mat.hasMap && mat.map) ? mat.map : gWhiteTex);
@@ -3136,6 +3374,29 @@ void Renderer::drawPost(float time, float vignette, float grain, float bloom, fl
   glBindVertexArray(postVao);
   glDrawArrays(GL_TRIANGLES, 0, 3);
   glBindVertexArray(0);
+  /* w14-wire: bloom + FXAA on the display-space graded frame (setInputIsDisplay
+     true). Re-copy the graded scene into postTex, run the quarter/half-res
+     PostFx chain, then blit its finalTexture back into the caller's FBO. */
+  if(fx.ready() && (bloomStrength > 0.f || fxaaStrength > 0.f)){
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)savedFBO);
+#ifdef __ANDROID__
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, postFbo);
+    glBlitFramebuffer(0, 0, W, H, 0, 0, W, H, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+#else
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, postTex);
+    glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, W, H);
+#endif
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)savedFBO);
+    unsigned finalTex = fx.render(postTex, W, H, frameExposure,
+                                  bloomStrength, fxaaStrength, time);
+    if(finalTex){
+      glBindFramebuffer(GL_READ_FRAMEBUFFER, fx.finalFbo());
+      glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)savedFBO);
+      glBlitFramebuffer(0, 0, W, H, 0, 0, W, H, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+      glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)savedFBO);
+    }
+  }
   /* Restore the pipeline's steady-state invariants (mirrors the restores
      in drawSolid/drawSprite/endShadowPass). Viewport untouched. */
   glUseProgram(0);

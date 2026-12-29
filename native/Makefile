@@ -10,6 +10,9 @@ SRCS := \
   src/render/geometry.cpp \
   src/render/renderer.cpp \
   src/render/foliage.cpp \
+  src/render/gtao.cpp \
+  src/render/ibl.cpp \
+  src/render/postfx.cpp \
   src/scene/fractal_tree.cpp \
   src/scene/environment.cpp \
   src/scene/ridge.cpp \
