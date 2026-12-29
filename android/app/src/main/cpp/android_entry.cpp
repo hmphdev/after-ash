@@ -54,10 +54,10 @@ int fboWidthFromProp() {
   return AA_FBO_W;
 }
 
-/* Simulation speed knob: `setprop debug.afterash.time_scale 0.5` (default,
-   cinematic), 0.75, 1.0 (real-time), etc. Applied to wall-clock dt so game
-   speed is independent of frame rate — at 10 fps the 0.05s dt clamp used to
-   run the world at half speed, while 60 fps ran at real time. */
+/* Optional global simulation-speed knob: `setprop debug.afterash.time_scale`
+   (default 1.0 = real-time). World speed is frame-rate-independent via the
+   wall-clock dt clamp; fire and particle FX rates are tuned separately in
+   world.cpp (debug.afterash.fx_rate), never by slowing locomotion/camera. */
 float timeScaleFromProp() {
   char buf[128] = {0};
   if (__system_property_get("debug.afterash.time_scale", buf) > 0) {
@@ -66,7 +66,7 @@ float timeScaleFromProp() {
     if (end && end != buf && *end == '\0' && s >= 0.1f && s <= 2.0f)
       return s;
   }
-  return 0.5f;
+  return 1.0f;
 }
 
 /* GPU-synchronising glFinish() is diagnostic only; gate it behind
@@ -234,8 +234,9 @@ Java_com_hmphdev_afterash_NativeEngine_nativeStep(JNIEnv*, jclass,
                                                   jboolean ridgeMode) {
   if (!g_world) return;
   refreshFboSize();
-  /* Wall-clock dt (no 0.05 s clamp that made low fps run in slow motion),
-     scaled by debug.afterash.time_scale so speed never depends on fps. */
+  /* Frame-rate-independent wall-clock dt (no 0.05 s clamp that made low fps
+     run in slow motion); real-time by default, optional debug.afterash.time_scale
+     override. Fire/particle FX have their own rate in world.cpp. */
   float dt = std::clamp(dtSec, 0.0001f, 0.25f) * timeScaleFromProp();
   bool ridge = ridgeMode == JNI_TRUE;
   if (ridge != g_world->ridgeMode) {

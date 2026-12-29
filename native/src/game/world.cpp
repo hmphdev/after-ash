@@ -4,6 +4,15 @@
 #include <cmath>
 #include <algorithm>
 #include <functional>
+#ifdef __ANDROID__
+#include <cstdlib>
+#if __has_include(<sys/system_properties.h>)
+#include <sys/system_properties.h>
+#else
+/* Host-side syntax-check stubs may omit the NDK property header. */
+extern "C" int __system_property_get(const char*, char*);
+#endif
+#endif
 
 namespace aa {
 
@@ -35,7 +44,26 @@ struct AndroidShadowGate {
   }
 };
 AndroidShadowGate gAndroidShadowGate;
+
+/* w13-fxrate: fire and snow/ember animation used to run ~2x slow at the old
+   10 fps build (0.05 s dt clamp). Now that wall-clock dt is frame-rate
+   independent, slow ONLY the FX clock back to that feel; locomotion,
+   walkPhase, camera and gust stay at real time. Tunable via
+   `adb shell setprop debug.afterash.fx_rate 0.45` (clamp 0.15..1.5). */
+constexpr float kAndroidFxRate = 0.45f;
+float fxRateFromProp() {
+  char buf[128] = {0};
+  if (__system_property_get("debug.afterash.fx_rate", buf) > 0) {
+    char* end = nullptr;
+    float r = std::strtof(buf, &end);
+    if (end && end != buf && *end == '\0' && r >= 0.15f && r <= 1.5f)
+      return r;
+  }
+  return kAndroidFxRate;
 }
+}
+#else
+constexpr float fxRateFromProp() { return 1.0f; }
 #endif
 
 /* v18 god-ray source projection: map a world point to GL screen UV
@@ -574,14 +602,17 @@ void World::advance(float dt){
      visible area, and the 300 dedicated cone particles wrap into a 7x7x5m
      box 2.6m ahead of the hero (inside the headlamp cone). */
   float g = gust;
+  const float fxRate = fxRateFromProp();
+  const float fxDt = dt * fxRate;
+  const float fxTime = simTime * fxRate;
   Vec3 facingW{-std::sin(heroYaw), 0.f, -std::cos(heroYaw)};
   Vec3 coneAnchor = heroPos + facingW*2.6f;
   auto stepSnow = [&](SnowP& p, float windScale, float cx, float cz, float hx, float hz, float yLo, float yHi){
     /* far layer (fallScale 0.55) falls slower and drifts at 0.6x wind speed;
        sway terms keep their full amplitude (they are not wind-driven). */
-    p.p.x += (p.vx*(.7f+g*2.2f)*windScale + std::sin(simTime*1.3f+p.phase)*.25f)*dt;
-    p.p.y -= p.vy*p.fallScale*dt*(1.f+g*.25f);
-    p.p.z += std::cos(simTime*.9f+p.phase)*.18f*dt;
+    p.p.x += (p.vx*(.7f+g*2.2f)*windScale + std::sin(fxTime*1.3f+p.phase)*.25f)*fxDt;
+    p.p.y -= p.vy*p.fallScale*fxDt*(1.f+g*.25f);
+    p.p.z += std::cos(fxTime*.9f+p.phase)*.18f*fxDt;
     if(p.p.y < yLo){
       p.p.y = yHi - std::fmod(p.phase*7.3f, yHi-yLo);
       p.p.x = cx + std::sin(p.phase*13.7f)*hx;
@@ -598,6 +629,8 @@ void World::advance(float dt){
 }
 
 void World::drawFlames(float t, float flick, float g){
+  /* t is the FX clock (simTime * fxRate), so all t*... flicker frequencies
+     below run at the tuned fire rate without touching the world clock. */
   /* v13: outer/mid HDR tints scaled x0.85 (v12 2.4..3.4 -> 2.05..2.90)
      and the gust-leaning tongues x0.85 to stop bloom flooding the lower
      frame; core + hot-core tongue tints stay at v12 levels so the visible
@@ -729,7 +762,8 @@ void World::drawLampCones(float t){
 }
 
 void World::drawParticles(float t, float g){
-  (void)t;
+  /* t is the FX clock (simTime * fxRate): ember life and turbulence slow with
+     the fire; snow streak/particle tinting below uses only positions/lights. */
   /* Two-speed wind-driven snow, tinted by LOCAL light (CPU, per particle):
      - FAR layer (fallScale .55, size .022): slow dim specks that sit in the
        exponential fog — constant cool tint, they never ignite.
@@ -884,18 +918,18 @@ void World::drawParticles(float t, float g){
   if(!ridgeMode){
     for(size_t i=0;i<emberDat.size();i++){
       auto& d = emberDat[i];
-      float life = std::fmod(simTime*d.speed + d.sway, 1.f);
+      float life = std::fmod(t*d.speed + d.sway, 1.f);
       float rise = life*3.1f;
-      /* v12 per-ember upward turbulence: sin(simTime + index) so the
+      /* v12 per-ember upward turbulence: sin(t + index) so the
          plume reads organic instead of a uniform column (no rng draws). */
       const float idx = (float)i;
-      float turbX = std::sin(simTime*1.1f + idx*2.399f) * (.10f + .22f*life);
-      float turbZ = std::cos(simTime*0.9f + idx*1.731f) * (.10f + .22f*life);
-      float turbY = std::sin(simTime*1.7f + idx*0.913f) * .05f;
+      float turbX = std::sin(t*1.1f + idx*2.399f) * (.10f + .22f*life);
+      float turbZ = std::cos(t*0.9f + idx*1.731f) * (.10f + .22f*life);
+      float turbY = std::sin(t*1.7f + idx*0.913f) * .05f;
       Vec3 c{
-        env.firePos.x + std::sin(d.sway+simTime*1.5f)*.12f + d.drift*life + g*life*2.4f + turbX,
+        env.firePos.x + std::sin(d.sway+t*1.5f)*.12f + d.drift*life + g*life*2.4f + turbX,
         .38f + rise + turbY,
-        env.firePos.z + std::cos(d.sway+simTime*1.2f)*.12f + g*life*.9f + turbZ
+        env.firePos.z + std::cos(d.sway+t*1.2f)*.12f + g*life*.9f + turbZ
       };
       renderer.drawSprite(quadMesh, c, .055f, .055f, {2.0f,.65f,.15f}, .65f-g*.10f, glowTexId);
     }
@@ -950,9 +984,10 @@ void World::stepAndDraw(float dt){
   }
   float t = simTime;
   float g = gust;
-  float flick = std::sin(t*11.3f)*.5f + std::sin(t*23.7f+1.7f)*.3f + std::sin(t*5.1f)*.2f;
+  const float fxT = t * fxRateFromProp(); /* fire/particle FX clock only */
+  float flick = std::sin(fxT*11.3f)*.5f + std::sin(fxT*23.7f+1.7f)*.3f + std::sin(fxT*5.1f)*.2f;
   /* fire light slot 0 */
-  lights.points[0].pos = {env.firePos.x + std::sin(t*7.f)*.03f, .75f+flick*.02f, env.firePos.z + std::cos(t*6.f)*.03f};
+  lights.points[0].pos = {env.firePos.x + std::sin(fxT*7.f)*.03f, .75f+flick*.02f, env.firePos.z + std::cos(fxT*6.f)*.03f};
   /* v14: tighten v13's range 6.8 -> 5.2 (init) while raising base 6.5 ->
      7.2 (cap 8.5) so warm concentrates near the brazier and the outer
      courtyard ground fades back to blue-slate; flame core tints unchanged. */
@@ -1251,8 +1286,8 @@ void World::stepAndDraw(float dt){
   }
   drawRope();
   drawLampCones(t);
-  if(!ridgeMode) drawFlames(t, flick, g);
-  drawParticles(t, g);
+  if(!ridgeMode) drawFlames(fxT, flick, g);
+  drawParticles(fxT, g);
   /* post (display-space vignette+grain) — after ALL scene draws,
      before renderToImage capture; never in the shadow pass */
   renderer.drawPost(simTime, .34f, .050f);
