@@ -39,6 +39,7 @@ struct Material {
   float coldMix = 0.f;        /* 0..1 cold ambient tint strength; ~0.75 recommended */
   float softFeather = 0.30f;  /* feather width as fraction of patch radius (0.25..0.35) */
   bool softPlanar = false;    /* false = makeRock spherical UVs; true = planar 0..1 UVs */
+  bool skin = false;
   bool fineWeave = false;     /* w14-wire: mirror-tile banner clean strip 4x3 for fine cloth */
 };
 
@@ -281,7 +282,7 @@ struct Renderer {
   Vec3 lastTint{0,0,0};
   float lastRoughness=-1.f, lastMetallic=-1.f, lastOpacity=-1.f;
   float lastNormalScale=-1.f, lastSnowSparkle=-1.f, lastIceSheen=-1.f;
-  int lastCoatDark=-1, lastBannerEnable=-1;
+  int lastSkin=-1, lastCoatDark=-1, lastBannerEnable=-1;
 #endif
   void applyAo(unsigned depthTex, int sceneW, int sceneH);
 };

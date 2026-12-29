@@ -260,7 +260,7 @@ bool World::init(int w, int h, uint64_t seed_, std::string* err, bool ridge) {
   materials.push_back(clothMat(L(0.22f,0.25f,0.32f), .88f)); /* 9 hero coat */
   materials.push_back(clothMat(L(0.40f,0.31f,0.16f), .9f));     /* 10 comp coat (muted ochre) */
   materials.push_back(clothMat(ridgeMode ? L(0.16f,0.18f,0.22f) : L(0.08f,0.09f,0.11f), .9f)); /* 11 dark cloth */
-  { Material m; m.albedoTint=L(0.91f,0.66f,0.56f); m.roughness=.68f; materials.push_back(m); } /* 12 skin */
+  { Material m; m.albedoTint=L(0.91f,0.66f,0.56f); m.roughness=.68f; m.skin=true; materials.push_back(m); } /* 12 skin */
   materials.push_back(clothMat(L(0.19f,0.12f,0.14f), .95f));  /* 13 hair */
   materials.push_back(clothMat(L(0.42f,0.26f,0.17f), .72f));  /* 14 leather */
   materials.push_back(clothMat(L(0.28f,0.23f,0.16f), .92f));  /* 15 pack hero */
@@ -524,7 +524,7 @@ static Pose poseForWalk(float phase, float speedNorm, float bobT){
   p.elbowL = .18f + std::max(0.f, std::sin(phase))*.25f*amp;
   p.elbowR = .18f + std::max(0.f,-std::sin(phase))*.25f*amp;
   p.bobY = std::abs(std::sin(phase))*.035f*amp + std::sin(bobT*1.4f)*.008f;
-  p.scarfSway = -.1f;
+  p.scarfSway = -.06f + .075f*std::sin(bobT*2.7f) + .032f*std::sin(bobT*4.3f);
   return p;
 }
 

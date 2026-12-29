@@ -970,10 +970,10 @@ Environment buildEnvironment(Rng& rng) {
       /* rail + banner pole/crossbar (dark wood) */
       darkWood.push_back(transformed(makeCylinder(.05f, .05f, 3.f, 6),
                                      {0, .8f, 0}, {0, 0, kPi / 2.f}, {1, 1, 1}));
-      darkWood.push_back(transformed(makeCylinder(.04f, .05f, 2.1f, 6),
-                                     {-1.5f, 1.05f, 0}, {0, 0, 0}, {1, 1, 1}));
-      darkWood.push_back(transformed(makeCylinder(.03f, .03f, .95f, 6),
-                                     {-1.5f, 1.95f, 0}, {0, 0, kPi / 2.f}, {1, 1, 1}));
+      darkWood.push_back(transformed(makeCylinder(.04f, .05f, 1.72f, 6),
+                                     {-1.5f, .86f, 0}, {0, 0, 0}, {1, 1, 1}));
+      darkWood.push_back(transformed(makeCylinder(.03f, .03f, .54f, 6),
+                                     {-1.5f, 1.58f, 0}, {0, 0, kPi / 2.f}, {1, 1, 1}));
       /* leaning broken stake + fallen cross-rail on the ground */
       {
         float lh = rng.range(.9f, 1.2f);
@@ -996,12 +996,12 @@ Environment buildEnvironment(Rng& rng) {
       addItem(env, merged(darkWood), origin, {0, p.yaw, 0}, {1, 1, 1}, kMatWoodDark);
 
       int clothIndex = (int)env.items.size();
-      Mesh cloth = transformed(makeBannerCloth(.85f, 1.25f, 8, 10),
-                               {-1.5f, 1.35f, .06f}, {0, 0, 0}, {1, 1, 1});
+      Mesh cloth = transformed(makeBannerCloth(.44f, .68f, 8, 10),
+                               {-1.5f, 1.24f, .06f}, {0, 0, 0}, {1, 1, 1});
       addItem(env, cloth, origin, {0, p.yaw, 0}, {1, 1, 1}, kMatBanner);
-      /* cloth top edge hangs at the crossbar (y~1.95) — keep the
+      /* cloth top edge hangs at the crossbar (y=1.58) — keep the
          recorded topPos exactly consistent with the cloth item. */
-      Vec3 top = localToWorld(origin, p.yaw, 1.f, {-1.5f, 1.975f, .06f});
+      Vec3 top = localToWorld(origin, p.yaw, 1.f, {-1.5f, 1.58f, .06f});
       env.banners.push_back({clothIndex, top});
       env.colliders.push_back({p.x, p.z, 1.6f});
     }
@@ -1788,9 +1788,9 @@ Environment buildEnvironment(Rng& rng) {
        three cloths never merge into a single beige wall (p2_fire_banners),
        while the cloth folds/frayed hems stay clearly readable. */
     const Pole poles[3] = {
-        {-1.95f, .42f, 1.96f, .42f, .92f,  .22f},
-        {-.98f, -.22f, 2.18f, .45f, 1.1f,  .14f},
-        {-3.45f, .65f, 1.78f, .40f, .85f,  .08f},
+        {-1.95f, .42f, 1.57f, .35f, .66f,  .22f},
+        {-.98f, -.22f, 1.79f, .37f, .72f,  .14f},
+        {-3.45f, .65f, 1.5f, .31f, .58f,  .08f},
     };
     Rng poleRng(0xACED0D01ull);
     std::vector<Mesh> wood;

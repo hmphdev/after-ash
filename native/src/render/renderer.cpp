@@ -947,7 +947,7 @@ vec4 aaComputeFogMobile(highp vec3 worldPos, highp float camDist) {
   /* Warm fire in-scatter: 1/(1+d^2) from the fragment to the fire, no
      ray projection divide, no exp/pow. */
   highp vec3 fd = worldPos - uFogFirePos;
-  fogRgb += uFogFireColor * (0.42 / (1.0 + dot(fd, fd) * 0.018));
+  fogRgb += uFogFireColor * (0.28 / (1.0 + dot(fd, fd) * 0.38));
   return vec4(fogRgb * opacity, opacity);
 }
 )GLSL";
@@ -1209,7 +1209,7 @@ void main(){
       float att = uFireIntensity * w / (1.0 + d2*(3.0/(rng*rng)));
       float ndl = max(dot(N, Lp/d), 0.0);
       float fvis = fireVis(vWorldPos, N);
-      vec3 fRad = uFireColor * att;
+      vec3 fRad = uFireColor * att * (1.0 - 0.42*uSkinShade);
       col += albedo * kdScale * fRad * ndl * fvis;
       col += fRad * albedo * fvis * (0.018 + 2.00*smoothstep(0.55, 0.92, N.y)*ndl);
     }
@@ -1237,6 +1237,8 @@ void main(){
     col += mix(vec3(0.010, 0.046, 0.058), vec3(0.032, 0.135, 0.145), f)
          * (0.42 + 0.95*f) * body;
   }
+  // Soft sky fill keeps skin legible under the fringe at phone resolution.
+  col += albedo * uSkinShade * vec3(0.13, 0.16, 0.23) * (0.55 + 0.45*ny);
   /* Compact cool moon rim on the charcoal coat (replaces the v20/v23 stacks). */
   col += uSkyAmbient * uAmbientIntensity * 0.9
        * vec3(0.22, 0.58, 1.80) * uCoatDark * max(dot(N, uMoonDir), 0.0);
@@ -2221,7 +2223,7 @@ struct MobileSolidLocs {
   GLint hasNormal=-1, hasRough=-1, hasHeight=-1, parallaxScale=-1, normalScale=-1;
   GLint snowSparkle=-1, useSnowMask=-1, maskOrigin=-1, maskCoverage=-1;
   GLint iceSheen=-1, softEdge=-1, coldMix=-1, softFeather=-1, softPlanar=-1;
-  GLint coatDark=-1;
+  GLint skinShade=-1, coatDark=-1;
   GLint camPos=-1, moonDir=-1, moonColor=-1, moonIntensity=-1;
   GLint skyAmbient=-1, groundAmbient=-1, ambientIntensity=-1;
   GLint fogColor=-1, fogDensity=-1, exposure=-1;
@@ -2534,6 +2536,7 @@ bool Renderer::init(std::string* err){
     M.coldMix = uloc(progSolid, "uColdMix");
     M.softFeather = uloc(progSolid, "uSoftFeather");
     M.softPlanar = uloc(progSolid, "uSoftPlanar");
+    M.skinShade = uloc(progSolid, "uSkinShade");
     M.coatDark = uloc(progSolid, "uCoatDark");
     M.camPos = uloc(progSolid, "uCamPos");
     M.moonDir = uloc(progSolid, "uMoonDir");
@@ -2891,7 +2894,7 @@ void Renderer::beginFrame(const Mat4& viewProj, const Lights& lights){
   resetTexCache(); /* shadow passes before beginFrame may bind arbitrary units */
   lastRoughness = lastMetallic = lastOpacity = -1.f;
   lastNormalScale = lastSnowSparkle = lastIceSheen = -1.f;
-  lastCoatDark = lastBannerEnable = -1;
+  lastSkin = lastCoatDark = lastBannerEnable = -1;
   if(debugProfileEnabled()){
     gTiming.sceneStart = Timing::Clock::now();
     gTiming.solidTimed = false;
@@ -3184,7 +3187,11 @@ void Renderer::drawSolid(const GpuMesh& gm, const Mat4& model, const Material& m
     int cd = (!mat.hasMap && !mat.hasRough && mat.hasNormal
               && mat.metallic < 0.1f && mat.roughness >= 0.85f
               && mat.albedoTint.z > mat.albedoTint.x
-              && mat.albedoTint.x < 0.02f) ? 1 : 0;
+              && mat.albedoTint.x < 0.05f) ? 1 : 0;
+    if(lastSkin != mat.skin){
+      glUniform1f(M.skinShade, mat.skin ? 1.f : 0.f);
+      lastSkin = mat.skin;
+    }
     if(lastCoatDark != cd){ glUniform1f(M.coatDark, (float)cd); lastCoatDark = cd; }
     if(lastBannerEnable != mat.fineWeave){
       glUniform4f(M.bannerUv, mat.fineWeave ? 1.f : 0.f, 4.f, 3.f,
@@ -3256,7 +3263,7 @@ void Renderer::drawSolid(const GpuMesh& gm, const Mat4& model, const Material& m
   float darkCloth = (!mat.hasMap && !mat.hasRough && mat.hasNormal
                      && mat.metallic < 0.1f && mat.roughness >= 0.85f
                      && mat.albedoTint.z > mat.albedoTint.x
-                     && mat.albedoTint.x < 0.02f) ? 1.f : 0.f;
+                     && mat.albedoTint.x < 0.05f) ? 1.f : 0.f;
   glUniform1f(S.coatDark, darkCloth);
   /* Snow mask: per-draw gate (material opt-in AND a valid mask published),
      frame uniforms from the last setSnowMask call. Black fallback on

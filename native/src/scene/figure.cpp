@@ -104,17 +104,17 @@ std::vector<Mat4> poseFigure(const Figure& f, const Vec3& origin, float yaw, con
    * a child joint appends T(childPivot-parentPivot)*Rx(childAngle).
    * Upper-body parts (incl. arms) ride `upper` for the contrapposto twist;
    * hips/legs stay on `base`, giving a hip/shoulder counter-twist. A small
-   * constant Rz(+/-.09) abducts the sleeves off the cinched waist so a
+   * constant outward roll abducts the sleeves off the cinched waist so a
    * visible gap breaks the rectangular torso/sleeve silhouette at 768x432. */
-  const Mat4 armLMat = base * upper * T(armLP) * Rx(p.armSwingL + .18f) * Rz(-.09f);
-  const Mat4 armRMat = base * upper * T(armRP) * Rx(p.armSwingR - .04f) * Rz(.09f);
+  const Mat4 armLMat = base * upper * T(armLP) * Rx(p.armSwingL + .18f) * Rz(-.12f);
+  const Mat4 armRMat = base * upper * T(armRP) * Rx(p.armSwingR - .04f) * Rz(.15f);
   const Mat4 elbowLMat = armLMat * T(elbLP - armLP) * Rx(p.elbowL + .37f);
   const Mat4 elbowRMat = armRMat * T(elbRP - armRP) * Rx(p.elbowR + .02f);
-  const Mat4 legLMat = base * T(legLP) * Rx(p.legSwingL + .12f);
-  const Mat4 legRMat = base * T(legRP) * Rx(p.legSwingR + kIdleLegR);
+  const Mat4 legLMat = base * T(legLP) * Rz(-.043f) * Rx(p.legSwingL + .12f);
+  const Mat4 legRMat = base * T(legRP) * Rz(.066f) * Rx(p.legSwingR + kIdleLegR);
   const Mat4 kneeLMat = legLMat * T(kneeLP - legLP) * Rx(p.kneeL - .10f);
   const Mat4 kneeRMat = legRMat * T(kneeRP - legRP) * Rx(p.kneeR);
-  const Mat4 scarfTailMat = base * upper * T(piv(f.scarfTail, Vec3(.075f, 1.462f, -.025f))) * Rx(p.scarfSway);
+  const Mat4 scarfTailMat = base * upper * T(piv(f.scarfTail, Vec3(.075f, 1.462f, -.025f))) * Rz(p.scarfSway) * Rx(p.scarfSway);
 
   for (int i = 0; i < n; ++i) {
     const FigurePart& part = f.parts[(size_t)i];
