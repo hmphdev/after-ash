@@ -273,6 +273,7 @@ struct Renderer {
   float bloomStrength = 0.f; // PostFx additive display-space bloom weight
   float fxaaStrength = 0.f;  // PostFx FXAA console blend
   float frameExposure = 1.f; // last beginFrame lights.exposure
+  bool gtaoInit = false;     // GtaoPass::init succeeded (aoTex_ allocated lazily)
   void applyAo(unsigned depthTex, int sceneW, int sceneH);
 };
 

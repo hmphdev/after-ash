@@ -1729,6 +1729,7 @@ struct W14Locs {
 W14Locs gW14Locs;
 
 #ifdef __ANDROID__
+extern "C" int __system_property_get(const char* name, char* value);
 /* w14-wire: Android runtime knobs (read once at init; setprop + restart app).
    Defaults target <=16.6 ms @576x324 on Adreno 610. */
 float w14Prop(const char* name, float def, float lo, float hi){
@@ -2009,7 +2010,6 @@ float srgbEncodef(float c){
 }
 
 #ifdef __ANDROID__
-extern "C" int __system_property_get(const char* name, char* value);
 /* Production path is fully async: zero glFinish(), zero chrono probes.
    Opt in to the legacy synchronised stage timings with
    `setprop debug.afterash.profile 1`. */
@@ -2284,7 +2284,8 @@ bool Renderer::init(std::string* err){
   ibl.setEnvUnit(7);
   std::string w14err;
   if(!ibl.init(&w14err)) ibl.shutdown();
-  if(!gtao.init(&w14err)) gtao.shutdown();
+  gtaoInit = gtao.init(&w14err); /* aoTex_ is allocated on first render() */
+  if(!gtaoInit) gtao.shutdown();
   fx.setInputIsDisplay(true); /* kSolidFS/Mobile output ACES+sRGB display values */
 #ifdef __ANDROID__
   fx.setHdrEnabled(false);    /* RGBA8 bloom targets save tiler bandwidth */
@@ -2586,6 +2587,7 @@ void Renderer::shutdown(){
   if(postVao){ glDeleteVertexArrays(1, &postVao); postVao = 0; }
   ibl.shutdown();
   gtao.shutdown();
+  gtaoInit = false;
   fx.shutdown();
   aoStrength = 0.f;
   gW14Locs = W14Locs{};
@@ -2877,8 +2879,13 @@ void Renderer::beginFrame(const Mat4& viewProj, const Lights& lights){
 }
 
 void Renderer::applyAo(unsigned depthTex, int sceneW, int sceneH){
+  /* GtaoPass::resize() binds FBO 0 before its own state save, so save and
+     restore the caller's FBO/viewport around the whole call. */
+  GLint savedFbo = 0, savedVp[4] = {};
+  glGetIntegerv(GL_FRAMEBUFFER_BINDING, &savedFbo);
+  glGetIntegerv(GL_VIEWPORT, savedVp);
   unsigned aoTex = 0;
-  if(progSolid && gtao.ready() && depthTex && sceneW > 0 && sceneH > 0 && aoStrength > 0.f){
+  if(progSolid && gtaoInit && depthTex && sceneW > 0 && sceneH > 0 && aoStrength > 0.f){
     float inv[16];
     if(invertMat4(frameViewProj.m, inv)){
       Mat4 invVP;
@@ -2888,6 +2895,8 @@ void Renderer::applyAo(unsigned depthTex, int sceneW, int sceneH){
       aoTex = gtao.render(depthTex, invVP, camRight, camUp, sceneW, sceneH);
     }
   }
+  glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)savedFbo);
+  glViewport(savedVp[0], savedVp[1], savedVp[2], savedVp[3]);
   if(!aoTex) aoStrength = 0.f;
   glActiveTexture(GL_TEXTURE8);
   glBindTexture(GL_TEXTURE_2D, aoTex ? (GLuint)aoTex : gWhiteTex);
