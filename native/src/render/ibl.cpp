@@ -232,7 +232,9 @@ vec3 getIBLIrradiance(highp vec3 normal) {
 vec3 getIBLRadiance(highp vec3 viewDir, highp vec3 normal, float roughness) {
   highp vec3 n = normalize(normal);
   highp vec3 v = normalize(viewDir);
-  highp vec3 r = normalize(mix(reflect(-v, n), n, roughness * roughness));
+  /* w16-shading: 0.78x bend keeps low-roughness stone/ice/metal reflections
+     crisper without adding a fetch or changing the uniform contract. */
+  highp vec3 r = normalize(mix(reflect(-v, n), n, roughness * roughness * 0.78));
   return aaIblSampleAtlas(aaIblRotateY(r), roughness) * uIblIntensity;
 }
 // Karis 2013 / Filament analytic split-sum DFG approximation (dfgA, dfgB).
