@@ -66,13 +66,16 @@ bool buildAttachments(unsigned& fbo, unsigned& color, unsigned& depth,
   glGenTextures(1, &depth);
   if (!depth) { deleteAttachments(fbo, color, depth); return false; }
   glBindTexture(GL_TEXTURE_2D, depth);
-  glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, w, h, 0,
-               GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, nullptr);
+  /* w14-wire: plain DEPTH_COMPONENT24 texture (instead of packed
+     DEPTH24_STENCIL8) so the half-res GTAO pass can sample depth as .r
+     without any stencil component or format conversion. */
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, w, h, 0,
+               GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, nullptr);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT,
+  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
                          GL_TEXTURE_2D, depth, 0);
 
   glBindTexture(GL_TEXTURE_2D, 0);

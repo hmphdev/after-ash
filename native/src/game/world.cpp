@@ -117,6 +117,10 @@ bool World::init(int w, int h, uint64_t seed_, std::string* err, bool ridge) {
   /* v18 god rays default to the warm courtyard fire tint; strength stays 0
      until stepAndDraw projects the active light source for the frame. */
   renderer.setGodRayTint({1.f, 0.62f, 0.30f});
+  /* w14-wire: Beer-Lambert height fog needs ~2.6x the courtyard extinction
+     on the high ridge camera (ridges start at fogDensity .055 vs .026) to
+     land at the locked v25 blue-grey snow look. */
+  if(ridgeMode) renderer.fogDensityScale *= 2.6f;
 
   tex = generateProceduralTextures(seed);
   /* Snow mask init before materials/rng use (init consumes no rng, so the
@@ -1304,6 +1308,10 @@ void World::stepAndDraw(float dt){
       }
   }
   drawRope();
+  /* w14-wire: half-res GTAO from the scene depth texture, after all opaque
+     solids so ambient occlusion sees the full scene and before alpha-cutout
+     foliage / additive sprites. Disabled cleanly when debug.afterash.ao=0. */
+  renderer.applyAo(gl.depthTex, W, H);
   /* w14-wire: 3 instanced alpha-cutout draws after opaque solids (depth-tested,
      depth-written), before additive flames/particles and post; full GL state
      save/restore inside FoliageSystem::draw. */
