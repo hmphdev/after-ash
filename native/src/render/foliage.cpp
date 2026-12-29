@@ -159,8 +159,14 @@ void main(){
     }
   }
 
+#ifdef __ANDROID__
+  /* w15-perf: rational fade instead of exp() on Adreno. */
+  float fd = uFogDensity * vDist;
+  float ff = clamp(fd * fd / (1.0 + fd * fd), 0.0, 1.0);
+#else
   float fd = uFogDensity * vDist;
   float ff = clamp(1.0 - exp(-fd * fd), 0.0, 1.0);
+#endif
   vec3 x = mix(col, uFogColor, ff) * uExposure;
   /* Narkowicz ACES + sRGB encode; sqrt() on Android (renderer.cpp mobile). */
   vec3 tm = clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
@@ -298,6 +304,29 @@ bool FoliageSystem::buildProgram(Kind kind, std::string* err) {
     return false;
   }
   prog_[kind] = p;
+#ifdef __ANDROID__
+  Locs& L = locs_[kind];
+  L.atlas = glGetUniformLocation(p, "uAtlas");
+  L.viewProj = glGetUniformLocation(p, "uViewProj");
+  L.windTime = glGetUniformLocation(p, "uWindTime");
+  L.gust = glGetUniformLocation(p, "uGust");
+  L.windScale = glGetUniformLocation(p, "uWindScale");
+  L.camPos = glGetUniformLocation(p, "uCamPos");
+  L.moonDir = glGetUniformLocation(p, "uMoonDir");
+  L.moonColor = glGetUniformLocation(p, "uMoonColor");
+  L.moonIntensity = glGetUniformLocation(p, "uMoonIntensity");
+  L.skyAmbient = glGetUniformLocation(p, "uSkyAmbient");
+  L.groundAmbient = glGetUniformLocation(p, "uGroundAmbient");
+  L.ambientIntensity = glGetUniformLocation(p, "uAmbientIntensity");
+  L.fogColor = glGetUniformLocation(p, "uFogColor");
+  L.fogDensity = glGetUniformLocation(p, "uFogDensity");
+  L.exposure = glGetUniformLocation(p, "uExposure");
+  L.firePos = glGetUniformLocation(p, "uFirePos");
+  L.fireColor = glGetUniformLocation(p, "uFireColor");
+  L.fireIntensity = glGetUniformLocation(p, "uFireIntensity");
+  L.fireRange = glGetUniformLocation(p, "uFireRange");
+  L.maxDist = glGetUniformLocation(p, "uMaxDist");
+#endif
   return true;
 }
 
@@ -391,6 +420,29 @@ void FoliageSystem::draw(const Mat4& viewProj, const Vec3& camPos,
     unsigned p = prog_[k];
     glUseProgram(p);
     glBindTexture(GL_TEXTURE_2D, atlas_[k]);
+#ifdef __ANDROID__
+    const Locs& L = locs_[k];
+    if (L.atlas >= 0) glUniform1i(L.atlas, 0);
+    if (L.viewProj >= 0) glUniformMatrix4fv(L.viewProj, 1, GL_FALSE, viewProj.m);
+    if (L.windTime >= 0) glUniform1f(L.windTime, windTime);
+    if (L.gust >= 0) glUniform1f(L.gust, gust);
+    if (L.windScale >= 0) glUniform1f(L.windScale, windScale[k]);
+    if (L.camPos >= 0) glUniform3fv(L.camPos, 1, &camPos.x);
+    if (L.moonDir >= 0) glUniform3fv(L.moonDir, 1, &lighting_.moonDir.x);
+    if (L.moonColor >= 0) glUniform3fv(L.moonColor, 1, &lighting_.moonColor.x);
+    if (L.moonIntensity >= 0) glUniform1f(L.moonIntensity, lighting_.moonIntensity);
+    if (L.skyAmbient >= 0) glUniform3fv(L.skyAmbient, 1, &lighting_.skyAmbient.x);
+    if (L.groundAmbient >= 0) glUniform3fv(L.groundAmbient, 1, &lighting_.groundAmbient.x);
+    if (L.ambientIntensity >= 0) glUniform1f(L.ambientIntensity, lighting_.ambientIntensity);
+    if (L.fogColor >= 0) glUniform3fv(L.fogColor, 1, &lighting_.fogColor.x);
+    if (L.fogDensity >= 0) glUniform1f(L.fogDensity, lighting_.fogDensity);
+    if (L.exposure >= 0) glUniform1f(L.exposure, lighting_.exposure);
+    if (L.firePos >= 0) glUniform3fv(L.firePos, 1, &lighting_.firePos.x);
+    if (L.fireColor >= 0) glUniform3fv(L.fireColor, 1, &lighting_.fireColor.x);
+    if (L.fireIntensity >= 0) glUniform1f(L.fireIntensity, lighting_.fireIntensity);
+    if (L.fireRange >= 0) glUniform1f(L.fireRange, lighting_.fireRange);
+    if (L.maxDist >= 0) glUniform1f(L.maxDist, lighting_.maxDistance);
+#else
     glUniform1i(glGetUniformLocation(p, "uAtlas"), 0);
     glUniformMatrix4fv(glGetUniformLocation(p, "uViewProj"), 1, GL_FALSE, viewProj.m);
     glUniform1f(glGetUniformLocation(p, "uWindTime"), windTime);
@@ -411,6 +463,7 @@ void FoliageSystem::draw(const Mat4& viewProj, const Vec3& camPos,
     glUniform1f(glGetUniformLocation(p, "uFireIntensity"), lighting_.fireIntensity);
     glUniform1f(glGetUniformLocation(p, "uFireRange"), lighting_.fireRange);
     glUniform1f(glGetUniformLocation(p, "uMaxDist"), lighting_.maxDistance);
+#endif
 
     glBindVertexArray(vao_[k]);
     glDrawElementsInstanced(GL_TRIANGLES, 12, GL_UNSIGNED_SHORT, nullptr,

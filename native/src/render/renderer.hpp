@@ -135,6 +135,7 @@ struct Renderer {
      0 = off (bit-identical to v17); coordinator sets ~0.45 (ridge lamp) ..
      0.8 (courtyard fire) and projects the light position to screen UV. */
   float godRayStrength = 0.f;
+  float godRaysScale = 1.f;      /* w15-perf: Android default 0 (v18 extra) */
   float godRayScreenU = 0.5f, godRayScreenV = 0.7f; /* GL UV: (0,0)=bottom-left */
   Vec3 godRayTint{1.0f, 0.62f, 0.30f};              /* warm courtyard fire */
   unsigned progGodOcc = 0, progGodBlur = 0;
@@ -274,6 +275,14 @@ struct Renderer {
   float fxaaStrength = 0.f;  // PostFx FXAA console blend
   float frameExposure = 1.f; // last beginFrame lights.exposure
   bool gtaoInit = false;     // GtaoPass::init succeeded (aoTex_ allocated lazily)
+#ifdef __ANDROID__
+  /* w15-perf: deduplicate per-draw uniform uploads on the compact mobile tier. */
+  float lastNormalMat[9] = {};
+  Vec3 lastTint{0,0,0};
+  float lastRoughness=-1.f, lastMetallic=-1.f, lastOpacity=-1.f;
+  float lastNormalScale=-1.f, lastSnowSparkle=-1.f, lastIceSheen=-1.f;
+  int lastCoatDark=-1, lastBannerEnable=-1;
+#endif
   void applyAo(unsigned depthTex, int sceneW, int sceneH);
 };
 

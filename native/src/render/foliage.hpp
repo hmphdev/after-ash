@@ -62,6 +62,17 @@ private:
   std::size_t counts_[KindCount] = {};
   FoliageLighting lighting_;
   bool init_ = false;
+#ifdef __ANDROID__
+  /* w15-perf: cache uniform locations once per program (3 x 20 lookups
+     per frame otherwise). */
+  struct Locs {
+    int atlas=-1, viewProj=-1, windTime=-1, gust=-1, windScale=-1;
+    int camPos=-1, moonDir=-1, moonColor=-1, moonIntensity=-1;
+    int skyAmbient=-1, groundAmbient=-1, ambientIntensity=-1;
+    int fogColor=-1, fogDensity=-1, exposure=-1;
+    int firePos=-1, fireColor=-1, fireIntensity=-1, fireRange=-1, maxDist=-1;
+  } locs_[KindCount];
+#endif
 
   bool buildProgram(Kind kind, std::string* err);
   void buildCardGeometry();

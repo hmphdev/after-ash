@@ -12,6 +12,9 @@ struct HeadlessGL {
   void* display = nullptr;   /* EGLDisplay */
   void* context = nullptr;   /* EGLContext */
   unsigned fbo = 0, colorTex = 0, depthTex = 0;
+#ifdef __ANDROID__
+  unsigned depthRb = 0; /* renderbuffer depth (AO off: cheaper on tiler) */
+#endif
   int width = 0, height = 0;
   bool create(int w, int h);
   void destroy();

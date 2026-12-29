@@ -69,7 +69,7 @@ struct World {
   CameraRig cam;
   int W = 360, H = 720;
   uint64_t seed = 12345;
-  bool lampOn = false;
+  bool lampOn = true; /* ridge defaults to lamp ON; init clears for courtyard */
   bool ridgeMode = false;
   float warm = 0;
   /* particles */
