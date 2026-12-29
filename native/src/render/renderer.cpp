@@ -3,6 +3,11 @@
 #include <cmath>
 #include <cstring>
 #include <string>
+#ifdef __ANDROID__
+#include <android/log.h>
+#include <chrono>
+#define AA_LOGI(...) __android_log_print(ANDROID_LOG_INFO, "AfterAsh", __VA_ARGS__)
+#endif
 
 namespace aa {
 namespace {
@@ -1489,6 +1494,22 @@ float srgbEncodef(float c){
   return 1.055f*std::pow(c, 0.41666666f) - 0.055f;
 }
 
+#ifdef __ANDROID__
+/* Diagnostic stage timings: glFinish() stalls the pipeline, so accumulate
+   per-frame costs and emit one averaged line every ~30 frames from drawPost. */
+struct Timing {
+  using Clock = std::chrono::steady_clock;
+  static double ms(Clock::time_point a, Clock::time_point b){
+    return std::chrono::duration<double, std::milli>(b - a).count();
+  }
+  int frames = 0;
+  double moonShadowMs = 0.0, solidSubmitMs = 0.0, sceneMs = 0.0;
+  double godRaysMs = 0.0, postMs = 0.0;
+  Clock::time_point sceneStart, shadowStart, solidStart, godStart, postStart;
+};
+Timing gTiming;
+#endif
+
 } // namespace
 
 /* ------------------------------ textures -------------------------------- */
@@ -1944,6 +1965,9 @@ void Renderer::clear(const Vec3& color, float exposure) const{
 }
 
 void Renderer::beginFrame(const Mat4& viewProj, const Lights& lights){
+#ifdef __ANDROID__
+  gTiming.sceneStart = Timing::Clock::now();
+#endif
   frameViewProj = viewProj;
   frustumValid = extractFrustumPlanes(viewProj, frustumPlanes);
   /* Camera basis/position from inverse viewProj. Columns 0/1 of inv(VP)
@@ -2058,6 +2082,9 @@ void Renderer::beginFrame(const Mat4& viewProj, const Lights& lights){
 
 void Renderer::drawSolid(const GpuMesh& gm, const Mat4& model, const Material& mat){
   if(!gm.valid() || !progSolid) return;
+#ifdef __ANDROID__
+  gTiming.solidStart = Timing::Clock::now();
+#endif
   const SolidLocs& S = gSolidLocs;
   glUseProgram(progSolid);
   glUniformMatrix4fv(S.model, 1, GL_FALSE, model.m);
@@ -2146,12 +2173,18 @@ void Renderer::drawSolid(const GpuMesh& gm, const Mat4& model, const Material& m
   glDepthMask(GL_TRUE);
   glDisable(GL_BLEND);
   glEnable(GL_CULL_FACE);
+#ifdef __ANDROID__
+  gTiming.solidSubmitMs += Timing::ms(gTiming.solidStart, Timing::Clock::now());
+#endif
 }
 
 /* ------------------------------ shadow pass ------------------------------ */
 
 bool Renderer::beginShadowPass(const Mat4& shadowVP_){
   if(!shadowReady || !progDepth || !shadowFBO) return false;
+#ifdef __ANDROID__
+  gTiming.shadowStart = Timing::Clock::now();
+#endif
   shadowVP = shadowVP_;
   setupDepthTarget(shadowFBO, shadowSize, shadowVP, progDepth,
                    gDepthLocs, savedViewport, savedFramebuffer);
@@ -2161,6 +2194,10 @@ bool Renderer::beginShadowPass(const Mat4& shadowVP_){
 
 void Renderer::endShadowPass(){
   if(!shadowActive) return;
+#ifdef __ANDROID__
+  glFinish();
+  gTiming.moonShadowMs += Timing::ms(gTiming.shadowStart, Timing::Clock::now());
+#endif
   shadowActive = false;
   restoreDepthTarget(savedViewport, savedFramebuffer);
   /* If a fire pass was nested inside, put depth state back on its FBO/VP. */
@@ -2252,6 +2289,9 @@ void Renderer::drawFlat(const GpuMesh& gm, const Mat4& model, const Vec3& color)
 
 void Renderer::drawGodRays(int W, int H){
   if(godRayStrength <= 0.f || godRaysDisabled || !progGodOcc || !progGodBlur || !postVao || !postTex) return;
+#ifdef __ANDROID__
+  gTiming.godStart = Timing::Clock::now();
+#endif
   int savedFBO = 0, savedVP[4] = {0,0,0,0};
   glGetIntegerv(GL_FRAMEBUFFER_BINDING, &savedFBO);
   glGetIntegerv(GL_VIEWPORT, savedVP);
@@ -2308,6 +2348,10 @@ void Renderer::drawGodRays(int W, int H){
   glEnable(GL_CULL_FACE);
   glCullFace(GL_BACK);
   glFrontFace(GL_CCW);
+#ifdef __ANDROID__
+  glFinish();
+  gTiming.godRaysMs += Timing::ms(gTiming.godStart, Timing::Clock::now());
+#endif
 }
 
 void Renderer::drawPost(float time, float vignette, float grain, float bloom, float stipple){
@@ -2315,6 +2359,13 @@ void Renderer::drawPost(float time, float vignette, float grain, float bloom, fl
   if(!progPost || !postVao) return;
   int W = vpW, H = vpH;
   if(W <= 0 || H <= 0) return;
+#ifdef __ANDROID__
+  /* Force all preceding scene/particle draws to finish, then measure post
+     separately with its own glFinish(). Log once per ~30 frames. */
+  glFinish();
+  gTiming.sceneMs += Timing::ms(gTiming.sceneStart, Timing::Clock::now());
+  gTiming.postStart = Timing::Clock::now();
+#endif
   if(!postTex || postTexW != W || postTexH != H){
     if(postTex){ glDeleteTextures(1, &postTex); postTex = 0; }
 #ifdef __ANDROID__
@@ -2401,6 +2452,19 @@ void Renderer::drawPost(float time, float vignette, float grain, float bloom, fl
   glEnable(GL_CULL_FACE);
   glCullFace(GL_BACK);
   glFrontFace(GL_CCW);
+#ifdef __ANDROID__
+  glFinish();
+  gTiming.postMs += Timing::ms(gTiming.postStart, Timing::Clock::now());
+  if(++gTiming.frames >= 30){
+    double n = (double)gTiming.frames;
+    AA_LOGI("gpu moonShadowMs %.1f solidSubmitMs %.1f sceneMs %.1f godRaysMs %.1f postMs %.1f",
+            gTiming.moonShadowMs/n, gTiming.solidSubmitMs/n,
+            gTiming.sceneMs/n, gTiming.godRaysMs/n, gTiming.postMs/n);
+    gTiming.frames = 0;
+    gTiming.moonShadowMs = gTiming.solidSubmitMs = gTiming.sceneMs = 0.0;
+    gTiming.godRaysMs = gTiming.postMs = 0.0;
+  }
+#endif
 }
 
 void Renderer::drawSprite(const GpuMesh& quad, const Vec3& center, float sizeX, float sizeY,

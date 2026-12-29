@@ -211,15 +211,39 @@ Java_com_hmphdev_afterash_NativeEngine_nativeStep(JNIEnv*, jclass,
   s.moveMag = mag;
   s.lampOn = lampOn == JNI_TRUE;
   s.warm = 0.f;
+#ifdef __ANDROID__
+  /* Diagnostic profiling: glFinish() gives honest GPU completion time, so
+     aggregate ~30 frames before printing (never stall/print every frame). */
+  using Clock = std::chrono::steady_clock;
+  static Clock::time_point stepStart;
+  static double stepSumMs = 0.0;
+  static int stepCount = 0;
+  stepStart = Clock::now();
+#endif
   /* applyScript sets pose/movement/lamp; stepAndDraw substeps advance()
      internally, so do not call advance() separately. */
   g_world->applyScript(s, dt);
   g_world->stepAndDraw(dt);
+#ifdef __ANDROID__
+  glFinish();
+  stepSumMs += std::chrono::duration<double, std::milli>(Clock::now() - stepStart).count();
+  if (++stepCount >= 30) {
+    AA_LOGI("step total %.1f ms", stepSumMs / stepCount);
+    stepCount = 0;
+    stepSumMs = 0.0;
+  }
+#endif
 }
 
 JNIEXPORT void JNICALL
 Java_com_hmphdev_afterash_NativeEngine_nativeRender(JNIEnv*, jclass) {
   if (!g_world || !g_world->gl.fbo || !ensureBlit()) return;
+#ifdef __ANDROID__
+  using Clock = std::chrono::steady_clock;
+  static double blitSumMs = 0.0;
+  static int blitCount = 0;
+  Clock::time_point blitStart = Clock::now();
+#endif
   glBindFramebuffer(GL_FRAMEBUFFER, 0);
   glViewport(0, 0, g_viewW, g_viewH);
   glDisable(GL_DEPTH_TEST);
@@ -232,6 +256,15 @@ Java_com_hmphdev_afterash_NativeEngine_nativeRender(JNIEnv*, jclass) {
   glBindVertexArray(g_blitVao);
   glDrawArrays(GL_TRIANGLES, 0, 3);
   glBindVertexArray(0);
+#ifdef __ANDROID__
+  glFinish();
+  blitSumMs += std::chrono::duration<double, std::milli>(Clock::now() - blitStart).count();
+  if (++blitCount >= 30) {
+    AA_LOGI("blit %.1f ms", blitSumMs / blitCount);
+    blitCount = 0;
+    blitSumMs = 0.0;
+  }
+#endif
 }
 
 JNIEXPORT void JNICALL
