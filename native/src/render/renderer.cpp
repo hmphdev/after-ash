@@ -860,13 +860,10 @@ vec4 aaComputeFogMobile(highp vec3 worldPos, highp float camDist) {
   highp float slope = clamp(1.0 + uFogHeightFalloff * view.y * 0.5, 0.35, 1.65);
   float optical = uFogDensCam * max(camDist - uFogStart, 0.0) * slope * 1.4427;
   float opacity = min(uFogMaxOpacity, 1.0 - exp2(-optical)) * uFogStrength;
-  float horizon = 1.0 - abs(view.y) / max(camDist, 1e-4);
-  vec3 fogRgb = uFogColor * (0.74 + 0.26 * horizon)
-              + uFogMoonColor * (0.18 * opacity);
-  /* Warm fire in-scatter with 1/(1+d^2), no exp/pow. */
-  highp vec3 toFire = uFogFirePos - uFogCamPos;
-  float along = clamp(dot(toFire, view) / max(dot(view, view), 1e-4), 0.0, 1.0);
-  highp vec3 fd = uFogCamPos + view * along - uFogFirePos;
+  vec3 fogRgb = uFogColor * 0.87 + uFogMoonColor * (0.18 * opacity);
+  /* Warm fire in-scatter: 1/(1+d^2) from the fragment to the fire, no
+     ray projection divide, no exp/pow. */
+  highp vec3 fd = worldPos - uFogFirePos;
   fogRgb += uFogFireColor * (0.42 / (1.0 + dot(fd, fd) * 0.018));
   return vec4(fogRgb * opacity, opacity);
 }

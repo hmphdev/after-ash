@@ -1187,6 +1187,17 @@ void World::stepAndDraw(float dt){
       for(size_t i=0;i<env.items.size();i++){
         auto& it = env.items[i];
         if(!it.castShadow || i>=gpuEnv.size() || !gpuEnv[i].valid()) continue;
+#ifdef __ANDROID__
+        /* w15-perf: fire shadow perspective far=9m — cull casters whose
+           bounding sphere cannot reach the light's depth frustum. */
+        {
+          float s = std::max(std::fabs(it.scale.x),
+                    std::max(std::fabs(it.scale.y), std::fabs(it.scale.z)));
+          float r = gpuEnv[i].boundRadius * s;
+          Vec3 d = it.pos - eye;
+          if(d.dot(d) > (9.5f + r) * (9.5f + r)) continue;
+        }
+#endif
         Mat4 m = Mat4::fromTRS(it.pos, it.euler, it.scale);
         renderer.drawDepth(gpuEnv[i], m);
       }
@@ -1222,6 +1233,17 @@ void World::stepAndDraw(float dt){
       for(size_t i=0;i<env.items.size();i++){
         auto& it = env.items[i];
         if(!it.castShadow || i>=gpuEnv.size() || !gpuEnv[i].valid()) continue;
+#ifdef __ANDROID__
+        /* w15-perf: moon ortho box is +/-17m around the hero; cull casters
+           outside a conservative 24m + bounding-radius sphere. */
+        {
+          float s = std::max(std::fabs(it.scale.x),
+                    std::max(std::fabs(it.scale.y), std::fabs(it.scale.z)));
+          float r = gpuEnv[i].boundRadius * s;
+          Vec3 d = it.pos - center;
+          if(d.dot(d) > (24.f + r) * (24.f + r)) continue;
+        }
+#endif
         Mat4 m = Mat4::fromTRS(it.pos, it.euler, it.scale);
         renderer.drawDepth(gpuEnv[i], m);
       }
