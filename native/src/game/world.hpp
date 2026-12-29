@@ -14,9 +14,9 @@
 namespace aa {
 
 struct CameraRig {
-  float az = -0.45f;     /* azimuth, rad (3/4 across the ruined courtyard) */
-  float el = 0.45f;      /* elevation ~26deg (high oblique, reveals ground depth) */
-  float dist = 8.5f;     /* landscape 768x432: wide ruin establishing shot */
+  float az = -0.18f;     /* azimuth, rad (0 = due south/+Z of target) */
+  float el = -0.14f;     /* elevation ~-8deg (low hero eye, full arch crowns) */
+  float dist = 3.6f;     /* landscape 768x432: hero ~44% frame height */
   float fovY = 46.f * 3.14159265f/180.f;
   void place(const Vec3& target, float t, Mat4& view, Mat4& proj, float aspect) const;
 };
