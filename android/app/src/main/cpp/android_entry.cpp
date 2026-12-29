@@ -34,12 +34,13 @@ extern "C" int __system_property_get(const char*, char*);
    surface size (AfterAshView.kt calls SurfaceHolder.setFixedSize with the same
    dimensions), so SurfaceFlinger upscales to the 2340x1080 display in hardware
    for free and the final blit writes only 187k pixels instead of 2.53M.
-   Default 576x324; override width at runtime via
-   `adb shell setprop debug.afterash.fbo_w 512` (clamp 320..1024,
-   height = w*9/16). AfterAshView polls the same prop and re-fixed-sizes the
-   surface on the UI thread, so live changes stay 1:1 with the FBO. */
-constexpr int AA_FBO_W = 576;
-constexpr int AA_FBO_H = 324;
+   Default 480x270 (w15-perf: 60 fps budget @Adreno 610 with fog+IBL on);
+   override width at runtime via `adb shell setprop debug.afterash.fbo_w 576`
+   (clamp 320..1024, height = w*9/16). AfterAshView polls the same prop and
+   re-fixed-sizes the surface on the UI thread, so live changes stay 1:1
+   with the FBO. */
+constexpr int AA_FBO_W = 480;
+constexpr int AA_FBO_H = 270;
 
 namespace {
 
