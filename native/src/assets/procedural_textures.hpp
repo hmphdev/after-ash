@@ -2,14 +2,19 @@
 #include "core/image.hpp"
 #include "core/rng.hpp"
 #include <cstdint>
+#include <string>
 
 namespace aa {
 
-/* Matched PBR set: albedo (sRGB) + tangent-space normal + roughness (linear). */
+/* Matched PBR set: albedo (sRGB) + tangent-space normal + roughness (linear).
+   height/ao are populated when a baked hypbr set is loaded; otherwise the
+   legacy seeded generators below fill the compat *Height fields. */
 struct PBRSet {
   Image albedo;
   Image normal;
   Image roughness; /* grayscale: value = roughness */
+  Image height;    /* baked 512 linear height (optional) */
+  Image ao;        /* baked 512 AO (optional; premultiplied into albedo) */
 };
 
 /* Everything generated in-memory, seeded. No asset files, no JS artifacts —
@@ -40,8 +45,20 @@ struct ProceduralTextures {
   /* Wood PBR completion (mat5/mat6) derived from woodHeight; linear upload. */
   Image woodNormal;   /* 256, tangent normal (heightToNormal strength 2.5) */
   Image woodRough;    /* 256, grayscale roughness .78-.95, smoother on hewn ridges */
+  /* Baked 256x384 banner PBR (linen weave + grime, frayed alpha in banner). */
+  Image bannerNormal;
+  Image bannerRough;
+  Image bannerAlpha;  /* grayscale copy of the frayed hem alpha silhouette */
 };
 ProceduralTextures generateProceduralTextures(uint64_t seed);
+
+/* Baked PBR asset loading (hypbr CLI output in assets/textures/<name>/).
+   On Android call setTextureAssetManager() once with the AAssetManager* from
+   AAssetManager_fromJava before World::init; on desktop the loader resolves
+   assets/textures relative to CWD, the executable, or setTextureBaseDir().
+   Missing or unreadable sets leave the seeded generators in place. */
+void setTextureAssetManager(void* assetManager);
+void setTextureBaseDir(const std::string& baseDir);
 
 /* Height (grayscale Image.red) -> tangent-space normal Image. Sobel, wraps. */
 Image heightToNormal(const Image& height, float strength);

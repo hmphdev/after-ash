@@ -2,10 +2,34 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstring>
 #include <vector>
+#if defined(__ANDROID__) && __has_include(<android/asset_manager.h>)
+#include <android/asset_manager.h>
+#define AA_HAS_ASSET_MANAGER 1
+#endif
+#if !defined(__ANDROID__)
+#include <unistd.h>
+#endif
+
+/* stb_image v2.34 — public domain / MIT, nothings/stb. Vendored single header;
+   STBI_NO_STDIO lets both desktop and Android APK feeds use the same
+   stbi_load_from_memory path (assets are read via std::ifstream or AAsset). */
+#define STBI_NO_STDIO
+#define STBI_NO_HDR
+#define STBI_NO_PSD
+#define STBI_NO_GIF
+#define STBI_NO_PIC
+#define STBI_NO_PNM
+#define STB_IMAGE_IMPLEMENTATION
+#include "stb_image.h"
 
 namespace aa {
 namespace {
+
+void* gTextureAssetManager = nullptr;
+std::string gTextureBaseDir;
 
 constexpr float kPi = 3.14159265f;
 
@@ -280,6 +304,215 @@ Image heightToNormal(const Image& height, float strength) {
   }
   return out;
 }
+
+/* ---------------------- baked hypbr PBR asset loader ----------------------
+   Assets are 512x512 RGB8/L8 PNGs produced by wrong-nebula/hypbr (MIT) via
+   .github/workflows/pbr-textures.yml. Missing assets leave the seeded
+   generators untouched, so headless/minimal builds still work offline. */
+void setTextureAssetManager(void* assetManager) { gTextureAssetManager = assetManager; }
+void setTextureBaseDir(const std::string& baseDir) { gTextureBaseDir = baseDir; }
+
+namespace {
+
+std::vector<uint8_t> readBakedBytes(const std::string& rel) {
+#ifdef AA_HAS_ASSET_MANAGER
+  if (gTextureAssetManager) {
+    /* APK assets live at assets/textures/...; AAssetManager paths are
+       relative to the APK's assets/ root. */
+    const std::string apkRel = rel.rfind("assets/", 0) == 0 ? rel.substr(7) : rel;
+    AAsset* a = AAssetManager_open((AAssetManager*)gTextureAssetManager,
+                                   apkRel.c_str(), AASSET_MODE_BUFFER);
+    if (!a) return {};
+    const void* buf = AAsset_getBuffer(a);
+    int len = AAsset_getLength(a);
+    std::vector<uint8_t> out;
+    if (buf && len > 0) out.assign((const uint8_t*)buf, (const uint8_t*)buf + len);
+    AAsset_close(a);
+    return out;
+  }
+#endif
+  std::vector<std::string> candidates;
+  if (!gTextureBaseDir.empty()) candidates.push_back(gTextureBaseDir + "/" + rel);
+  candidates.push_back(rel);
+  candidates.push_back("../" + rel);
+  candidates.push_back("../../" + rel);
+#if !defined(__ANDROID__)
+  char exe[1024];
+  ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+  if (n > 0) {
+    exe[n] = '\0';
+    std::string dir(exe);
+    size_t slash = dir.rfind('/');
+    if (slash != std::string::npos) dir.resize(slash);
+    candidates.push_back(dir + "/../" + rel);
+    candidates.push_back(dir + "/../../" + rel);
+  }
+#endif
+  for (const auto& path : candidates) {
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) continue;
+    std::fseek(f, 0, SEEK_END);
+    long len = std::ftell(f);
+    std::fseek(f, 0, SEEK_SET);
+    std::vector<uint8_t> out;
+    if (len > 0) {
+      out.resize((size_t)len);
+      size_t got = std::fread(out.data(), 1, out.size(), f);
+      if (got != out.size()) out.clear();
+    }
+    std::fclose(f);
+    if (!out.empty()) return out;
+  }
+  return {};
+}
+
+Image loadBakedImage(const std::string& name, const char* file) {
+  std::vector<uint8_t> bytes = readBakedBytes("assets/textures/" + name + "/" + file);
+  if (bytes.empty()) return Image{};
+  int w = 0, h = 0, comp = 0;
+  uint8_t* px = stbi_load_from_memory(bytes.data(), (int)bytes.size(), &w, &h, &comp, 4);
+  if (!px || w <= 0 || h <= 0) {
+    if (px) stbi_image_free(px);
+    return Image{};
+  }
+  Image im(w, h);
+  std::memcpy(im.rgba.data(), px, im.rgba.size());
+  stbi_image_free(px);
+  /* L8 / RGB maps load as RGBA8 with R=G=B; force grayscale channels so
+     both .r (height/AO) and .g (roughness) samplers read the same value. */
+  if (std::strcmp(file, "albedo.png") != 0 && std::strcmp(file, "normal.png") != 0) {
+    for (size_t i = 0; i < (size_t)w * h; ++i) {
+      uint8_t v = im.rgba[i * 4];
+      im.rgba[i * 4 + 1] = v;
+      im.rgba[i * 4 + 2] = v;
+      im.rgba[i * 4 + 3] = 255;
+    }
+  }
+  return im;
+}
+
+bool loadBakedSet(const std::string& name, PBRSet& set, Image& heightOut, Image& aoOut) {
+  Image a = loadBakedImage(name, "albedo.png");
+  Image n = loadBakedImage(name, "normal.png");
+  Image r = loadBakedImage(name, "roughness.png");
+  Image h = loadBakedImage(name, "height.png");
+  Image ao = loadBakedImage(name, "ao.png");
+  if (a.empty() || n.empty() || r.empty() || h.empty() || ao.empty()) return false;
+  /* Bake fine contact AO into albedo once on CPU: zero per-frame GPU taps. */
+  for (size_t i = 0; i < (size_t)a.w * a.h; ++i) {
+    float k = 0.72f + 0.28f * ((float)ao.rgba[i * 4] * (1.f / 255.f));
+    a.rgba[i * 4] = u8c(a.rgba[i * 4] * k);
+    a.rgba[i * 4 + 1] = u8c(a.rgba[i * 4 + 1] * k);
+    a.rgba[i * 4 + 2] = u8c(a.rgba[i * 4 + 2] * k);
+  }
+  set.albedo = std::move(a);
+  set.normal = std::move(n);
+  set.roughness = std::move(r);
+  set.height = h;
+  set.ao = std::move(ao);
+  heightOut = std::move(h);
+  return true;
+}
+
+/* Bilinear clamp resample used only to map baked 512 maps onto the 256x384
+   tattered banner and to keep its procedural frayed alpha silhouette. */
+Image resample(const Image& src, int tw, int th, bool nearest) {
+  if (src.empty() || tw <= 0 || th <= 0) return Image{};
+  Image out(tw, th);
+  for (int y = 0; y < th; ++y) {
+    float sy = ((float)y + 0.5f) * (float)src.h / (float)th - 0.5f;
+    int y0 = std::clamp((int)std::floor(sy), 0, src.h - 1);
+    int y1 = std::clamp(y0 + 1, 0, src.h - 1);
+    float fy = std::clamp(sy - (float)y0, 0.f, 1.f);
+    for (int x = 0; x < tw; ++x) {
+      float sx = ((float)x + 0.5f) * (float)src.w / (float)tw - 0.5f;
+      int x0 = std::clamp((int)std::floor(sx), 0, src.w - 1);
+      int x1 = std::clamp(x0 + 1, 0, src.w - 1);
+      float fx = std::clamp(sx - (float)x0, 0.f, 1.f);
+      const uint8_t* p00 = src.px(x0, y0);
+      const uint8_t* p10 = src.px(x1, y0);
+      const uint8_t* p01 = src.px(x0, y1);
+      const uint8_t* p11 = src.px(x1, y1);
+      uint8_t dst[4];
+      for (int c = 0; c < 4; ++c) {
+        float v = nearest ? (float)p00[c]
+                          : lerpf(lerpf((float)p00[c], (float)p10[c], fx),
+                                  lerpf((float)p01[c], (float)p11[c], fx), fy);
+        dst[c] = u8c(v);
+      }
+      out.set(x, y, dst[0], dst[1], dst[2], dst[3]);
+    }
+  }
+  return out;
+}
+
+/* Rotate a square baked map 90 deg CW so horizontal board grain aligns with
+   the vertical UV of palisade stakes / tree trunks. For tangent normals,
+   (T_new, B_new) = (-B_old, T_old), so (nx, ny) -> (ny, -nx). */
+Image rotate90CW(const Image& src, bool normalMap) {
+  if (src.empty() || src.w != src.h) return Image{};
+  const int W = src.w;
+  Image out(W, W);
+  for (int y = 0; y < W; ++y) {
+    for (int x = 0; x < W; ++x) {
+      const uint8_t* p = src.px(y, W - 1 - x);
+      if (normalMap) out.set(x, y, p[1], 255 - p[0], p[2], p[3]);
+      else out.set(x, y, p[0], p[1], p[2], p[3]);
+    }
+  }
+  return out;
+}
+
+void applyBakedTextures(ProceduralTextures& t) {
+  Image tmpH, tmpAO;
+  PBRSet baked;
+  if (loadBakedSet("stone", t.stone, t.stoneHeight, t.stone.ao)) t.stone.height = t.stoneHeight;
+  if (loadBakedSet("ground", t.ground, t.groundHeight, t.ground.ao)) t.ground.height = t.groundHeight;
+  if (loadBakedSet("snow", t.snow, t.snowHeight, t.snow.ao)) t.snow.height = t.snowHeight;
+  if (loadBakedSet("wood", baked, t.woodHeight, baked.ao)) {
+    t.wood = rotate90CW(baked.albedo, false);
+    t.woodHeight = rotate90CW(t.woodHeight, false);
+    t.woodNormal = rotate90CW(baked.normal, true);
+    t.woodRough = rotate90CW(baked.roughness, false);
+  }
+  if (loadBakedSet("ice", baked, tmpH, tmpAO)) {
+    t.iceAlbedo = baked.albedo;
+    t.iceNormal = baked.normal;
+    t.iceRough = baked.roughness;
+  }
+  /* Banner: keep the seeded tattered alpha + drape folds + sigil, overlay
+     baked woven linen albedo/normal/roughness at 256x384 (2:3 cloth aspect). */
+  Image alpha = resample(t.banner, 256, 384, true);
+  t.bannerAlpha = Image(256, 384, 255, 255, 255, 255);
+  for (int y = 0; y < 384; ++y)
+    for (int x = 0; x < 256; ++x)
+      t.bannerAlpha.set(x, y, alpha.px(x, y)[3], alpha.px(x, y)[3], alpha.px(x, y)[3], 255);
+  if (loadBakedSet("banner", baked, tmpH, tmpAO)) {
+    Image linen = resample(baked.albedo, 256, 384, false);
+    Image foldSrc = resample(t.banner, 256, 384, false);
+    t.banner.resize(256, 384, 0, 0, 0, 0);
+    for (int y = 0; y < 384; ++y) {
+      for (int x = 0; x < 256; ++x) {
+        uint8_t a = alpha.px(x, y)[3];
+        if (a == 0) continue;
+        const uint8_t* f = foldSrc.px(x, y);
+        const uint8_t* l = linen.px(x, y);
+        /* Keep half of the seeded drape/sigil shading so the woven linen
+           reads as soft cloth rather than high-contrast corduroy. */
+        float shade = 1.f + 0.5f * (clampf(((float)f[0] + f[1] + f[2]) / (3.f * 92.f),
+                                           0.72f, 1.28f) - 1.f);
+        t.banner.set(x, y, u8c(l[0] * shade), u8c(l[1] * shade), u8c(l[2] * shade), a);
+      }
+    }
+    t.bannerNormal = resample(baked.normal, 256, 384, false);
+    t.bannerRough = resample(baked.roughness, 256, 384, false);
+  } else {
+    t.bannerNormal = t.clothNormal;
+    t.bannerRough = Image(128, 128, 230, 230, 230, 255);
+  }
+}
+
+} // namespace
 
 ProceduralTextures generateProceduralTextures(uint64_t seed) {
   Rng rng(seed);
@@ -1689,6 +1922,8 @@ ProceduralTextures generateProceduralTextures(uint64_t seed) {
     t.dither = im;
   }
 
+  /* Override seeded generators with baked hypbr PBR maps when present. */
+  applyBakedTextures(t);
   return t;
 }
 

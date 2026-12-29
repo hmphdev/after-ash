@@ -7,6 +7,11 @@
 #include <GLES3/gl3.h>
 #include <android/log.h>
 #include <jni.h>
+#if __has_include(<android/asset_manager_jni.h>)
+#include <android/asset_manager.h>
+#include <android/asset_manager_jni.h>
+#define AA_HAS_ASSET_MANAGER 1
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -200,13 +205,43 @@ bool initWorld(int w, int h, bool ridge) {
   return true;
 }
 
+/* Resolve the APK's AssetManager via the current Application context so
+   aa::generateProceduralTextures can read assets/textures/** from the APK
+   without changing NativeEngine.kt's JNI signature. The global ref lives
+   for the process lifetime. */
+void attachBakedAssets(JNIEnv* env) {
+#ifdef AA_HAS_ASSET_MANAGER
+  static jobject gAssetObj = nullptr;
+  if (gAssetObj) return;
+  jclass at = env->FindClass("android/app/ActivityThread");
+  if (!at) return;
+  jmethodID cur = env->GetStaticMethodID(at, "currentApplication", "()Landroid/app/Application;");
+  if (!cur) { env->DeleteLocalRef(at); return; }
+  jobject app = env->CallStaticObjectMethod(at, cur);
+  env->DeleteLocalRef(at);
+  if (!app) return;
+  jclass ctx = env->GetObjectClass(app);
+  jmethodID getAssets = env->GetMethodID(ctx, "getAssets", "()Landroid/content/res/AssetManager;");
+  jobject assets = getAssets ? env->CallObjectMethod(app, getAssets) : nullptr;
+  env->DeleteLocalRef(ctx);
+  env->DeleteLocalRef(app);
+  if (!assets) return;
+  gAssetObj = env->NewGlobalRef(assets);
+  env->DeleteLocalRef(assets);
+  aa::setTextureAssetManager((void*)AAssetManager_fromJava(env, (jobject)gAssetObj));
+#else
+  (void)env;
+#endif
+}
+
 }  // namespace
 
 extern "C" {
 
 JNIEXPORT jboolean JNICALL
-Java_com_hmphdev_afterash_NativeEngine_nativeInit(JNIEnv*, jclass,
+Java_com_hmphdev_afterash_NativeEngine_nativeInit(JNIEnv* env, jclass,
                                                   jint w, jint h, jint seed) {
+  attachBakedAssets(env);
   g_seed = (uint64_t)(uint32_t)seed;
   bool ridge = g_world ? g_world->ridgeMode : false;
   return initWorld(w, h, ridge) ? JNI_TRUE : JNI_FALSE;
