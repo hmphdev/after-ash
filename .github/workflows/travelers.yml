@@ -1,0 +1,23 @@
+name: Blender travelers
+on:
+  push:
+    branches: [art/blender-travelers]
+    paths: ['tools/travelers.py', '.github/workflows/travelers.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  export:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends blender
+          blender -b -t 3 --factory-startup --python-exit-code 1 -P tools/travelers.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: travelers
+          path: |
+            Travelers.blend
+            native/src/scene/travelers.inc
