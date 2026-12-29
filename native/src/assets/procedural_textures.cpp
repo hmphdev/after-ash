@@ -306,8 +306,11 @@ Image heightToNormal(const Image& height, float strength) {
 }
 
 /* ---------------------- baked hypbr PBR asset loader ----------------------
-   Assets are 512x512 RGB8/L8 PNGs produced by wrong-nebula/hypbr (MIT) via
-   .github/workflows/pbr-textures.yml. Missing assets leave the seeded
+   Assets are 2048x2048 RGB8/L8 PNGs produced by wrong-nebula/hypbr (MIT) with
+   deterministic multi-scale micro-detail layering, via
+   .github/workflows/pbr-textures.yml. Desktop keeps the full 2048 maps; the
+   lean Android tier downsamples on load (1024 albedo / 512 normal / 256 aux)
+   so six sets fit the Adreno 610 VRAM budget. Missing assets leave the seeded
    generators untouched, so headless/minimal builds still work offline. */
 void setTextureAssetManager(void* assetManager) { gTextureAssetManager = assetManager; }
 void setTextureBaseDir(const std::string& baseDir) { gTextureBaseDir = baseDir; }
@@ -366,7 +369,55 @@ std::vector<uint8_t> readBakedBytes(const std::string& rel) {
   return {};
 }
 
-Image loadBakedImage(const std::string& name, const char* file) {
+/* Integer-factor box downsample; exact toroidal indexing keeps the tile
+   seamless. Normal maps are re-normalized in tangent space after averaging. */
+Image downscaleBaked(const Image& src, int div, bool normalMap) {
+  if (div <= 1 || src.w % div != 0 || src.h % div != 0) return src;
+  Image out(src.w / div, src.h / div);
+  const float inv = 1.f / (float)(div * div);
+  for (int y = 0; y < out.h; ++y) {
+    for (int x = 0; x < out.w; ++x) {
+      float c[4] = {0.f, 0.f, 0.f, 0.f};
+      for (int dy = 0; dy < div; ++dy) {
+        const int sy = wrapIdx(y * div + dy, src.h);
+        for (int dx = 0; dx < div; ++dx) {
+          const uint8_t* p = src.px(wrapIdx(x * div + dx, src.w), sy);
+          for (int k = 0; k < 4; ++k) c[k] += (float)p[k] * inv;
+        }
+      }
+      if (normalMap) {
+        /* Average tangent vectors then re-normalize: preserves unit length
+           and keeps meso + micro slope energy without flattening the map. */
+        float nx = c[0] / 127.5f - 1.f;
+        float ny = c[1] / 127.5f - 1.f;
+        float nz = std::max(0.12f, c[2] / 127.5f - 1.f);
+        float invLen = 1.f / std::sqrt(nx * nx + ny * ny + nz * nz);
+        out.set(x, y, u8unit(nx * invLen * 0.5f + 0.5f),
+                u8unit(ny * invLen * 0.5f + 0.5f),
+                u8unit(nz * invLen * 0.5f + 0.5f), 255);
+      } else {
+        out.set(x, y, u8c(c[0]), u8c(c[1]), u8c(c[2]), 255);
+      }
+    }
+  }
+  return out;
+}
+
+/* Lean Android tier: 2048 -> 1024 albedo, 512 normal, 256 aux.
+   uploadTexture uses RGBA8 + mipmaps (~4/3x): per set 5.75 MiB CPU and
+   ~7.0 MiB GPU for the maps actually uploaded (~38 MiB across six sets). */
+int bakedDownscaleDiv(const char* file) {
+#if defined(__ANDROID__)
+  if (std::strcmp(file, "albedo.png") == 0) return 2;
+  if (std::strcmp(file, "normal.png") == 0) return 4;
+  return 8; /* height / roughness / ao */
+#else
+  (void)file;
+  return 1;
+#endif
+}
+
+Image decodeBakedImage(const std::string& name, const char* file) {
   std::vector<uint8_t> bytes = readBakedBytes("assets/textures/" + name + "/" + file);
   if (bytes.empty()) return Image{};
   int w = 0, h = 0, comp = 0;
@@ -391,6 +442,26 @@ Image loadBakedImage(const std::string& name, const char* file) {
   return im;
 }
 
+Image loadBakedImage(const std::string& name, const char* file) {
+  Image im = decodeBakedImage(name, file);
+  if (im.empty()) return Image{};
+  /* Bake fine contact AO into albedo at FULL source resolution so micro
+     crevice dirt survives the Android downsample: zero per-frame GPU taps. */
+  if (std::strcmp(file, "albedo.png") == 0) {
+    Image ao = decodeBakedImage(name, "ao.png");
+    if (!ao.empty() && ao.w == im.w && ao.h == im.h) {
+      for (size_t i = 0; i < (size_t)im.w * im.h; ++i) {
+        float k = 0.72f + 0.28f * ((float)ao.rgba[i * 4] * (1.f / 255.f));
+        im.rgba[i * 4] = u8c(im.rgba[i * 4] * k);
+        im.rgba[i * 4 + 1] = u8c(im.rgba[i * 4 + 1] * k);
+        im.rgba[i * 4 + 2] = u8c(im.rgba[i * 4 + 2] * k);
+      }
+    }
+  }
+  return downscaleBaked(im, bakedDownscaleDiv(file),
+                        std::strcmp(file, "normal.png") == 0);
+}
+
 bool loadBakedSet(const std::string& name, PBRSet& set, Image& heightOut, Image& aoOut) {
   Image a = loadBakedImage(name, "albedo.png");
   Image n = loadBakedImage(name, "normal.png");
@@ -398,13 +469,6 @@ bool loadBakedSet(const std::string& name, PBRSet& set, Image& heightOut, Image&
   Image h = loadBakedImage(name, "height.png");
   Image ao = loadBakedImage(name, "ao.png");
   if (a.empty() || n.empty() || r.empty() || h.empty() || ao.empty()) return false;
-  /* Bake fine contact AO into albedo once on CPU: zero per-frame GPU taps. */
-  for (size_t i = 0; i < (size_t)a.w * a.h; ++i) {
-    float k = 0.72f + 0.28f * ((float)ao.rgba[i * 4] * (1.f / 255.f));
-    a.rgba[i * 4] = u8c(a.rgba[i * 4] * k);
-    a.rgba[i * 4 + 1] = u8c(a.rgba[i * 4 + 1] * k);
-    a.rgba[i * 4 + 2] = u8c(a.rgba[i * 4 + 2] * k);
-  }
   set.albedo = std::move(a);
   set.normal = std::move(n);
   set.roughness = std::move(r);
@@ -414,7 +478,7 @@ bool loadBakedSet(const std::string& name, PBRSet& set, Image& heightOut, Image&
   return true;
 }
 
-/* Bilinear clamp resample used only to map baked 512 maps onto the 256x384
+/* Bilinear clamp resample used only to map baked maps onto the 256x384
    tattered banner and to keep its procedural frayed alpha silhouette. */
 Image resample(const Image& src, int tw, int th, bool nearest) {
   if (src.empty() || tw <= 0 || th <= 0) return Image{};
