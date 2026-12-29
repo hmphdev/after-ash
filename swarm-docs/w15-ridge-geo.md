@@ -1,0 +1,17 @@
+# w15-ridge-geo — ridge geometry / depth rebuild
+
+Files: `native/src/scene/ridge.cpp`, `native/src/scene/ridge.hpp`.
+Item count/indices/material IDs (`4 4 23 23 3 3 3 3 3 2 2 23 2 3 4`) and the 5 rock colliders are unchanged; 7+14+5 main-stream Rng draws kept in order; all additions use `hash01` or local fixed-seed Rng.
+
+## Exact edits
+1. **Killed the bright sawtooth wall**: `strataNormal` uBias/lift 2.80/1.45 → smooth low-frequency `0.10..1.00` / `0.10..0.65`; `wallVertex` jitter ±0.31 cell / 0.10 m → ±0.23 cell / 0.04 m; wall grid extended to 149×31 on t `[-1.35, 2.35]` following the curved shoulder; `terraceStep` amplitudes/frequencies softened. Replaced binary `buildSnowMask()` (84×36 0/1) with continuous `snowCoverageAt()` (0..1 shoulder + 3 ribbons − 6 rock outcrops, `kSnowFeather = 2.5` cells) rendered as a shared-vertex indexed mesh whose vertex normals interpolate smoothly from dark rock to wind-drift snow (`snowCoverNormal`), ~13–19% wall coverage.
+2. **Narrow curved extending ledge**: corridor 1.06 m → 0.93 m (`kLipS -0.45`, `kInnerS 0.48`), lateral `crestBend` ±~0.7 m and vertical `crestArch` ±~1 m over 20–40 m sealed at `kAnchorAlong = 12.4` (figures), width variation in `sMaxAt`, wind-carved sastrugi in `analyticHeight`; `kFarT/kEndT` `-0.035/0.73` → `-1.50/2.50` (145 along samples) with end taper. `ridgeCrestHeightAt`/`ridgeSurfaceHeightAt` keep the exact same crest near the figures.
+3. **Deep polygonal ice cliff + clustered icicles + stepped canyon**: apron drop 3.7 → 8.9 m with 8 facet rings, flat-shaded `addQuadToned` per-facet normal variation + `appendCrackLine` hairlines; `appendIceColumn` 3×3×3 → 4×4×5 rings with reduced jitter, tone variation and cracks; `appendRockButtress` 4 → 6 rings and 8.6–9.5 m depth (11 buttresses along extended ridge); 26 uniform teeth → 11 clustered curtains (7–13 teeth each, 0.6–3.0 m including long fangs); abyss floor y −16 → stepped canyon −30..−45 m with 2–3 terrace shelves (65×65, gradient normals), fixed latent `kNZ-1` → `kNX-1` x-stride bug.
+4. **Layered distant world depth**: items 9/10's 2 tiny spires → 4 receding ridge/plateau bands at ~30/60/110/180 m plus faint broken-arch/pier silhouettes (no lore/text), oriented CCW toward the abyss and stepped lighter toward `fogColor`.
+5. **Ambient detail & sastrugi**: 46 → 120 grass/weed clusters + 24 brittle-stalk clusters along the full ledge, 32 scattered shoulder stones (item 13) and 34 ice chunks (item 11), all clear of the walkable corridor; deterministic wind-carved drift undulations on the snow shoulder.
+
+## Verification / before → after (current 16:9 camera, 768×432)
+- `make -j4`, `AA_SCENE=ridge ./afterash shot /tmp/opencode/geo_ridge_final.png 2 768 432`: no crashes; Android `-D__ANDROID__ -fsyntax-only src/scene/ridge.cpp` clean.
+- Upper-right wall p50 luminance 0.150 → 0.130, std 0.227 → 0.126, hard-edge >0.22 1.96% → 1.12%; wall-mid (main snow band) p50 0.479 → 0.347, std 0.241 → 0.177, hard-edge 2.10% → 1.01%. The giant bright white zigzag wall is gone; the slope reads as a continuously feathered moonlit snow/rock face.
+- Ice cliff now drops deep past the frame with polygonal teal facets, dark rock buttresses and clustered icicles; lower abyss reads as stepped canyon + receding plateau bands instead of a flat navy plane.
+- Also tested under the incoming high-angle 4:5 camera (`az -1.40, el 0.70, dist 13.0`, temporarily patched then restored): "/" diagonal ledge with both ends out of frame, deep ice cliff and dark feathered upper wall; no white sawtooth.

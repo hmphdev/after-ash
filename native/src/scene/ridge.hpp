@@ -4,90 +4,44 @@
 
 namespace aa {
 
-/* Deathzone snow precipice (IG Ref 2 / Ref 3, new refs p5 / p6 / p7):
-   a broad diagonal snow ledge runs NW-SE through the origin; a layered dark
-   rocky snow slope rises on one side and a faceted teal ice cliff broken by
-   dark rock buttresses + a navy abyss falls away on the other.
-   Crest axis: endpoints A(-10,-6) -> B(8,4) in XZ, shifted parallel so it
-   passes exactly through (0,0) (A'(-10.19,-5.66), B'(7.81,4.34),
-   |AB| = 20.5913 m). For a world point p:
-     t = dot(p-A', u)/|AB| along the crest, u = normalize(B-A) = (0.874,0.486);
-     s = dot(p-A', v), v = (u.z,-u.x) = (0.486,-0.874).
-   v23 precipice stations (s):
-     [-0.50, +0.56]  broad flat walkable snow ledge (1.06 m) at
-                     crestH(t) = lerp(0.8,2.6,t); both figures
-                     (s=-0.161/-0.273) seat exactly on it; smooth snowy
-                     shoulder continues to s ~= 0.72 +/- 0.10
-                     (ridge-frame sheet, no world-grid staircase);
-     s > +0.50       CONNECTED layered dark mat-3 mountain wall (85x37 shared
-                     jittered (t,s) grid, 4 stepped angular rock faces + 4
-                     embedded angular rock ribs, 4 moon-tilted dark-blue-grey
-                     strata facet tones with ~40% moon-grazed midtone faces)
-                     rising off the top/right frame edge; a broad connected
-                     mat-4 snow shoulder just above the ledge plus 4 elongated,
-                     diagonally drifting snow ribbons/gullies with jagged
-                     tapered tips and 8 elongated dark rock outcrops breaking
-                     through (shared wall grid +0.040..0.065 m, never floating)
-                     leave ~65% of the mountain face as dark textured rock
-                     (p5/p7), replacing v24's 49-tile checkerboard;
-     s < -0.50       sheer precipice: the snow sheet terminates at the s=-0.50
-                     lip; cornice lip and mat-23 ice apron share one lip height
-                     function lipYAt() with a 2 cm overlap (no black seam);
-                     the ice apron and 5 faceted ice columns yield to 4 dark
-                     mat-3 rock buttresses sharing the same lip edge, giving
-                     p5/p7's alternating teal ice / dark rock cliff faces;
-                     a fogged mat-2 abyss floor sits ~16 m down.
-   Both ends of the snow sheet are cut (t in [-0.035, 0.73]), removing v20's
-   giant smooth white slab in the upper-left and keeping the lower-right
-   foreground dark abyss with lower-band snow < 1%.
-   With the locked ridge camera (world.cpp az .48, el .50, dist 9.4) the eye
-   stands on the s<0 precipice side looking back along -u: the ledge projects
-   upper-left -> lower-right, with the ice/rock cliff + abyss BELOW the
-   diagonal and the rocky snow slope upper-right. See w20-ridge.md for the
-   world.cpp camera knob (az ~1.35 with the precipice sign flipped) that
-   mirrors this into p5's exact "/" diagonal.
-   Crest-safe value noise (three octaves: 0.22/m, 0.22/m, 0.83/m) is sealed
-   to 0 for |s| <= 1 m, tapered to full amplitude by |s| = 2.5 m and
-   negative-only outside, so the analytic crest is exact near the figures.
-   Items (15, exact mat order unchanged):
-     [0] ridge-frame snow ledge + snowy shoulder mat 4 (castShadow=false; keep
-         at index 0: World's draw loop never frustum-culls item 0 and its
-         distance-LOD must NOT swap this item for a sphere in ridge mode),
-     [1] cornice snow ledge mat 4 (s[-.50,.56], t[-.035,.73], non-negative lip),
-     [2] flat-faceted ice apron mat 23 (under the shared lip, segmented around
-         the 4 rock buttresses),
-     [3] merged ice slabs mat 23 (14 broad fins on the cliff face),
-     [4..8] rocks mat 3 (colliders r*1.05; unchanged from v12),
-     [9..10] spires mat 2,
-     [11] faceted hanging ice cliff (5 columns + icicle teeth + chunks) mat 23
-          (watertight CCW solids; s <= -0.232, never enters the corridor),
-     [12] dark navy abyss floor mat 2 (y ~= -16, 96x96 m),
-     [13] connected layered dark mountain wall (85x37 jittered grid, 4 moon-tilted
-          dark-blue-grey strata facet tones, 4 stepped angular rock faces + 4
-          embedded rock ribs) + 4 watertight CCW rock buttresses mat 3,
-     [14] connected wind-swept mat-4 snow shelf (broad shoulder above the ledge
-          + 4 elongated diagonal snow ribbons/gullies with jagged tapered tips
-          and 8 dark rock outcrops breaking through) on the exact wallVertex()
-          grid (+0.040..0.065 m above the +/-5 cm rock jitter, 4 connected
-          components, varied drift facet normals; no checkerboard or floating caps).
-   Exact mat order: 4 4 23 23 3 3 3 3 3 2 2 23 2 3 4.
+/* Deathzone snow precipice (IG Ref 2 / Ref 3, refs p5 / p7 / p10),
+   w15-ridge-geo rebuild for the high-angle "/" diagonal camera
+   (az -1.40, el 0.70, dist 13.0 in 4:5 portrait):
+   crest axis A'(-10.19,-5.66) -> B'(7.81,4.34), |AB| = 20.5913 m;
+   u = (0.874,0.486), v = (0.486,-0.874); s > 0 rises into the rocky mountain
+   wall, s < 0 is the faceted ice precipice + abyss.
+   Long-wavelength curvature (lateral bend +/- ~0.7 m, vertical arch +/- ~1 m
+   over 20-40 m) is sealed around the figure corridor (along ~= 12.4 m) so
+   figure seating / walking collision stay exact. Ridge t spans [-1.5, +2.5]
+   (82 m) so both ends leave the frame / dissolve into fog.
+   Walkable snow band ~0.93 m wide [lipSAt, innerSAt] with a narrow wind-
+   carved sastrugi shoulder to sMaxAt; the mountain wall uses a continuous
+   0..1 feathered snow coverage field (~12-20% wall coverage, >=2-cell soft
+   transition, blended rock<->snow normals) instead of a binary 0/1 mask.
+   The ice cliff drops ~9 m with 8 polygonal facet rings, 5x4x5 faceted ice
+   columns with crack seams, clustered 0.6-3 m icicle curtains and 11 dark
+   rock buttresses; the stepped canyon floor sits at -30..-45 m with 2-3
+   terrace shelves; 4 receding ridge/plateau bands (~30/60/110/180 m) with
+   faint broken-arch/pier silhouettes step lighter toward fogColor.
+   Items (15, exact mat order 4 4 23 23 3 3 3 3 3 2 2 23 2 3 4 unchanged):
+     [0] ridge-frame curved snow ledge + sastrugi shoulder mat 4,
+     [1] cornice snow ledge mat 4 (shares lipYAt with the ice apron),
+     [2] deep 8-ring polygonal ice apron mat 23,
+     [3] merged ice slabs mat 23 (14 rng slots unchanged),
+     [4..8] rocks mat 3 (colliders r*1.05; 5 colliders unchanged),
+     [9..10] layered distant ridge/plateau bands + broken piers mat 2,
+     [11] faceted hanging ice cliff + clustered icicles + ice chunks mat 23,
+     [12] stepped dark canyon floor mat 2,
+     [13] connected layered dark mountain wall + 11 rock buttresses +
+          scattered shoulder stones mat 3,
+     [14] continuous feathered snow coverage on the exact wall grid mat 4.
    firePos is {0,0,0} (unused; World treats the headlamp separately).
-   No colliders on the slope.
-   Zero Rng draws added before items 9/10: the 7 noise draws, 14 slab slots,
-   5 rock slots and 2 spires keep the v12 stream, so all 5 colliders are
-   byte-identical to v12. Items 13/14 are deterministic hash01-only (the 10
-   v21 crag Rng slots were removed at the end of the stream). Figure XZ and
-   seating Y are unchanged from v20 (hero 1.882205, companion 1.747630,
-   origin 1.818951).
-
-   MATERIAL 23 (NEW id) — REQUIRED World integration before ridge mode:
-   World::init builds materials[23] (teal ice) with ProceduralTextures
-   iceAlbedo/iceNormal/iceRough, doubleSide=true, iceSheen=1.0.
-   w20-ridge.md lists the recommended world.cpp lighting/color knobs. */
+   No colliders on the slope. All generation deterministic from seed.
+   MATERIAL 23 (id unchanged) — World builds materials[23] (teal ice). */
 Environment buildRidge(Rng& rng);
 
-/* Noiseless analytic heights (exact on the mesh for |s| <= 1 m, which
-   covers figure placement near the origin). World places figures and
+/* Noiseless analytic heights (exact on the mesh inside the walkable band,
+   which covers figure placement near the origin). World places figures and
    the lamp anchor at ridgeSurfaceHeightAt(x, z). */
 float ridgeCrestHeightAt(float x, float z);
 float ridgeSurfaceHeightAt(float x, float z);
