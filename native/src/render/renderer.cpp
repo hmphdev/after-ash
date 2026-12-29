@@ -1793,6 +1793,23 @@ GLuint gBlackTex = 0;      /* (0,0,0,255) linear: snow-mask fallback —
                               black, NOT white: R=1 would depress the whole
                               surface if ever sampled ungated */
 
+#ifdef __ANDROID__
+/* w15-perf: per-frame texture-unit cache for drawSolid's 7-unit layout.
+   Most consecutive draws share 5-6 of the 7 textures, so skipping redundant
+   glActiveTexture/glBindTexture calls removes ~700 driver state changes/frame. */
+unsigned gTexUnitBound[8] = {};
+inline void resetTexCache(){
+  for(int i=0;i<8;i++) gTexUnitBound[i] = 0;
+}
+inline void bindTexCached(int u, unsigned tex){
+  if(gTexUnitBound[u] != tex){
+    glActiveTexture(GL_TEXTURE0 + u);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    gTexUnitBound[u] = tex;
+  }
+}
+#endif
+
 GLuint makeSolidTex(uint8_t r, uint8_t g, uint8_t b, uint8_t a){
   GLuint tex = 0;
   glGenTextures(1, &tex);
@@ -2722,6 +2739,7 @@ void Renderer::clear(const Vec3& color, float exposure) const{
 
 void Renderer::beginFrame(const Mat4& viewProj, const Lights& lights){
 #ifdef __ANDROID__
+  resetTexCache(); /* shadow passes before beginFrame may bind arbitrary units */
   if(debugProfileEnabled()){
     gTiming.sceneStart = Timing::Clock::now();
     gTiming.solidTimed = false;
@@ -3008,22 +3026,15 @@ void Renderer::drawSolid(const GpuMesh& gm, const Mat4& model, const Material& m
                              && mat.albedoTint.x < 0.02f) ? 1.f : 0.f);
     glUniform4f(M.bannerUv, mat.fineWeave ? 1.f : 0.f, 4.f, 3.f,
                 mat.fineWeave ? 0.55f : 0.f);
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, (mat.hasMap && mat.map) ? mat.map : gWhiteTex);
-    glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_2D, (maskValid && maskTex) ? (GLuint)maskTex : gBlackTex);
-    glActiveTexture(GL_TEXTURE2);
-    glBindTexture(GL_TEXTURE_2D, shadowReady ? shadowTex : gWhiteTex);
-    glActiveTexture(GL_TEXTURE3);
-    glBindTexture(GL_TEXTURE_2D, fireShadowReady ? fireShadowTex : gWhiteTex);
-    glActiveTexture(GL_TEXTURE4);
-    glBindTexture(GL_TEXTURE_2D, (mat.hasNormal && mat.normal) ? mat.normal : gFlatNormalTex);
-    glActiveTexture(GL_TEXTURE5);
-    glBindTexture(GL_TEXTURE_2D, (mat.hasRough && mat.rough) ? mat.rough : gWhiteTex);
-    glActiveTexture(GL_TEXTURE6);
-    glBindTexture(GL_TEXTURE_2D, mHeight ? (GLuint)mHeight : gWhiteTex);
-    glActiveTexture(GL_TEXTURE7);
-    glBindTexture(GL_TEXTURE_2D, ibl.ready() ? ibl.envTexture() : gBlackTex);
+    /* w15-perf: cached texture binds; only changed units touch the driver. */
+    bindTexCached(0, (mat.hasMap && mat.map) ? (unsigned)mat.map : gWhiteTex);
+    bindTexCached(1, (maskValid && maskTex) ? (unsigned)maskTex : gBlackTex);
+    bindTexCached(2, shadowReady ? shadowTex : gWhiteTex);
+    bindTexCached(3, fireShadowReady ? fireShadowTex : gWhiteTex);
+    bindTexCached(4, (mat.hasNormal && mat.normal) ? (unsigned)mat.normal : gFlatNormalTex);
+    bindTexCached(5, (mat.hasRough && mat.rough) ? (unsigned)mat.rough : gWhiteTex);
+    bindTexCached(6, mHeight ? (unsigned)mHeight : gWhiteTex);
+    bindTexCached(7, ibl.ready() ? ibl.envTexture() : gBlackTex);
     glActiveTexture(GL_TEXTURE0);
     if(mat.additive){
       glEnable(GL_BLEND);
@@ -3519,8 +3530,13 @@ void Renderer::drawSpriteRoll(const GpuMesh& quad, const Vec3& center, float siz
   glUniform1f(X.roll, rollRad);
   glUniform3f(X.tint, tint.x, tint.y, tint.z);
   glUniform1f(X.opacity, opacity);
+#ifdef __ANDROID__
+  bindTexCached(0, tex ? (unsigned)tex : gWhiteTex);
+  glActiveTexture(GL_TEXTURE0);
+#else
   glActiveTexture(GL_TEXTURE0);
   glBindTexture(GL_TEXTURE_2D, tex ? (GLuint)tex : gWhiteTex);
+#endif
 
   glEnable(GL_BLEND);
   glBlendFunc(GL_SRC_ALPHA, GL_ONE);
