@@ -1,4 +1,5 @@
 #include "game/world.hpp"
+#include "game/look.hpp"
 #include "render/foliage.hpp"
 #include "scene/ridge.hpp"
 #include "core/rng.hpp"
@@ -255,27 +256,19 @@ bool World::init(int w, int h, uint64_t seed_, std::string* err, bool ridge) {
   auto clothMat = [&](Vec3 tint, float rough){
     Material m; m.albedoTint=tint; m.roughness=rough; m.normal=clothNid; m.hasNormal=true; m.normalScale=.45f; return m;
   };
-  /* v19: hero coat darkened again (v16 L(.10,.11,.14) -> L(.055,.065,.085))
-     so the close fire range 5.2 / base 7.2 reads charcoal rather than tan.
-     mat 11 is the dominant coat body/trim in buildFigure(9,11,...): darken it
-     in the courtyard too (L(.16,.18,.22) -> L(.08,.09,.11)) while leaving the
-     ridge scene's mat 11 byte-identical to v18. Skin cooled/desaturated
-     (L(.58,.43,.32) -> L(.52,.44,.40)); w24 rewarms skin to L(.47,.44,.58)
-     so tightFace B/R lands ~0.93 (p3 0.89) under the neutralised moon.
-     mat 20 scarf stays vivid red and
-     mat 13 hair stays near-black. */
-  materials.push_back(clothMat(L(0.055f,0.065f,0.085f), .88f)); /* 9 hero coat */
+  // Lift local colour for small silhouettes on the single-light Android path.
+  materials.push_back(clothMat(L(0.22f,0.25f,0.32f), .88f)); /* 9 hero coat */
   materials.push_back(clothMat(L(0.40f,0.31f,0.16f), .9f));     /* 10 comp coat (muted ochre) */
   materials.push_back(clothMat(ridgeMode ? L(0.16f,0.18f,0.22f) : L(0.08f,0.09f,0.11f), .9f)); /* 11 dark cloth */
-  { Material m; m.albedoTint=L(0.50f,0.44f,0.52f); m.roughness=.68f; materials.push_back(m); } /* 12 skin: w25 rewarm for tightFace B/R ~0.94 */
-  materials.push_back(clothMat(L(0.10f,0.08f,0.06f), .95f));  /* 13 hair */
-  materials.push_back(clothMat(L(0.29f,0.20f,0.13f), .72f));  /* 14 leather */
+  { Material m; m.albedoTint=L(0.91f,0.66f,0.56f); m.roughness=.68f; materials.push_back(m); } /* 12 skin */
+  materials.push_back(clothMat(L(0.19f,0.12f,0.14f), .95f));  /* 13 hair */
+  materials.push_back(clothMat(L(0.42f,0.26f,0.17f), .72f));  /* 14 leather */
   materials.push_back(clothMat(L(0.28f,0.23f,0.16f), .92f));  /* 15 pack hero */
   materials.push_back(clothMat(L(0.34f,0.29f,0.20f), .92f));  /* 16 pack comp */
   materials.push_back(clothMat(L(0.13f,0.10f,0.07f), .8f));   /* 17 boot */
   { Material m; m.albedoTint=L(0.73f,0.77f,0.83f); m.roughness=.28f; m.metallic=.9f; materials.push_back(m); } /* 18 metal */
   { Material m; m.albedoTint=L(0.54f,0.44f,0.23f); m.roughness=.45f; m.metallic=.8f; materials.push_back(m); } /* 19 brass */
-  materials.push_back(clothMat(L(0.62f,0.12f,0.14f), .85f));  /* 20 scarf hero red */
+  materials.push_back(clothMat(L(0.76f,0.08f,0.12f), .85f));  /* 20 scarf hero red */
   materials.push_back(clothMat(L(0.22f,0.25f,0.30f), .85f));  /* 21 scarf comp */
   /* coats/scarves are open shells (skirt/drape): render from all sides */
   materials[9].doubleSide = true; materials[10].doubleSide = true;
@@ -417,17 +410,7 @@ bool World::init(int w, int h, uint64_t seed_, std::string* err, bool ridge) {
   emberDat.clear();
   for(int i=0;i<emberCount;i++) emberDat.push_back({rng.f01(), rng.range(.25f,.6f), rng.range(-.25f,.25f), rng.range(0,6.28f)});
 
-  /* w24: ridge moon/ambient trimmed 1.05/0.82 -> 0.90/0.70 (v21 0.65/0.55)
-     so the bright snow wall and ice5 settle toward p5 without touching the
-     courtyard. When the headlamp is on, stepAndDraw dims these again so
-     the warm beam owns bright pixels and clips less. */
-  lights.moonIntensity = ridgeMode ? 0.30f : 1.2f;
-  /* v13 (w13-world): lift crushed blacks while keeping v12's neutral dark
-     slate cast. ambientIntensity .66 -> .82, moonColor/skyAmbient +~21%,
-     groundAmbient x1.5 from v12's halved floor; fogColor unchanged so sky
-     stays ~sRGB(13,19,29). Goal ridge %<12 ~2-6% / p10 15-18 and
-     courtyard p10 14-18 / %<12 3-6%. */
-  lights.ambientIntensity = ridgeMode ? 0.45f : 0.82f;
+  // Moon and ambient power are set per frame to allow lamp toggles.
   lights.moonColor = ridgeMode ? Vec3{0.46f, 0.52f, 0.61f} : Vec3{0.52f, 0.52f, 0.54f};
   lights.skyAmbient = ridgeMode ? Vec3{0.027f, 0.034f, 0.046f} : Vec3{0.032f, 0.033f, 0.036f};
   lights.groundAmbient = ridgeMode ? Vec3{0.0075f, 0.009f, 0.012f} : Vec3{0.0085f, 0.0095f, 0.011f};
@@ -445,6 +428,9 @@ bool World::init(int w, int h, uint64_t seed_, std::string* err, bool ridge) {
      tint; a short-range warm point at the lamp lifts the near snow into
      warm-white (R/B >= 1.05 at L>170). Unused in courtyard (pointCount 2). */
   lights.points[3].color = {1.0f, 0.66f, 0.32f}; lights.points[3].range=24.f;
+  const auto& shot = ridgeMode ? look::ridge : look::court;
+  cam = {shot.azimuth, shot.elevation, shot.distance, shot.fovDegrees * 3.14159265f / 180.f};
+  if(!ridgeMode) heroPos = {.78f, 0, 2.10f};
   lampOn = ridgeMode; /* ridge headlamp ON by default; courtyard OFF */
   lights.points[1].pos={env.firePos.x, .22f, env.firePos.z};
   lights.pointCount=1;
@@ -456,7 +442,7 @@ bool World::init(int w, int h, uint64_t seed_, std::string* err, bool ridge) {
     const float ru_x = 0.874f, ru_z = 0.486f; /* crest axis u (ridge.hpp) */
     heroYaw = -2.08f;     /* front=(-sin yaw,-cos yaw)=+u: walks into the beam */
     companionYaw = heroYaw;
-    companionPos = {heroPos.x - ru_x*1.35f, 0.f, heroPos.z - ru_z*1.35f};
+    companionPos = {heroPos.x - ru_x*look::ropeSpacing, 0.f, heroPos.z - ru_z*look::ropeSpacing};
     heroPos.y = ridgeSurfaceHeightAt(heroPos.x, heroPos.z);
     companionPos.y = ridgeSurfaceHeightAt(companionPos.x, companionPos.z);
     /* mid-walk ridge shot: pre-seed dotted tracks behind the roped pair,
@@ -482,20 +468,6 @@ bool World::init(int w, int h, uint64_t seed_, std::string* err, bool ridge) {
       stampTrail(heroPos, heroYaw, -1);
       stampTrail(companionPos, companionYaw, +1);
     }
-    /* v9 compromise (was az 1.02/el .66/dist 12, crest too vertical-narrow):
-       az .62 keeps the eye SE of the crest but less aligned with +u, so the
-       crest recedes diagonally and more of the s>0 ice face shows.
-       Proofs: camRight=(cos .62,0,-sin .62)=(.814,0,-.581); dot with
-       v=(.486,-.874) = .903 > 0 (ice s>0 stays frame-right);
-       forwardXZ=(-sin .62,-cos .62)=(-.581,-.814); dot with -u=(-.874,-.486)
-       = .903 > .75 (view still recedes along the crest). */
-    /* w15-instagram-look: flip the ledge from "\" to "/" diagonal with the
-       eye NW of the crest (az -1.40, el .70, dist 13.0) so the pair reads
-       ~11.5% of frame height in 4:5 portrait and ~50% of the frame is dark
-       void, matching ref2/ref3. */
-    cam.az = -1.40f;
-    cam.el = 0.70f;
-    cam.dist = 13.0f;
     lights.points[0].intensity = 0.f;
   }
   simTime=0;
@@ -621,8 +593,8 @@ void World::advance(float dt){
      draw, shadow caster, lamp spot/cone or rope when !ridgeMode. */
   if(ridgeMode){
     float fhx = -std::sin(heroYaw), fhz = -std::cos(heroYaw);
-    float ax = heroPos.x - fhx*1.35f;
-    float az = heroPos.z - fhz*1.35f;
+    float ax = heroPos.x - fhx*look::ropeSpacing;
+    float az = heroPos.z - fhz*look::ropeSpacing;
     float dx = ax - companionPos.x;
     float dz = az - companionPos.z;
     float dist = std::sqrt(dx*dx + dz*dz);
@@ -742,15 +714,7 @@ void World::drawFlames(float t, float flick, float g){
 }
 
 void World::drawLampCones(float t){
-  /* Volumetric headlamp cones: additive glow billboards stepped along each
-     lamp dir (pos/dir mirror the spots in stepAndDraw exactly, incl. the
-     -0.22 hero / -0.38 companion tilts). figPos.y is already surface-
-     seated in ridge mode, so lamp height (1.58 above it) is correct in
-     both scenes. Glow sprites are billboards, so the beam reads from any
-     camera angle; opacity decays exp(-t/3.2) while size grows linearly,
-     approximating a scattering cone. v14: warm volumetric tint toward ref2
-     (hero {1,.72,.38}, companion {1,.68,.34}); per-step opacity/size and
-     the v12 total additive budget (~0.08335) are unchanged, so no blowout. */
+  // Step the glow along the same axis used for surface lighting.
   if(!glowTexId) glowTexId = uploadTexture(tex.glow, true); /* member, set in init */
   if(!lampOn) return;
 #ifdef __ANDROID__
@@ -759,14 +723,9 @@ void World::drawLampCones(float t){
 #else
   const int STEPS = 7, CSTEPS = 7;
 #endif
-  /* hero cone (5.2m): v11 drastically cuts additive stacking — per-step
-     opacity .016*exp(-d/3.2) with 7 smaller sprites so the beam reads as a
-     soft warm haze ahead of the hero instead of a clipped white blob.
-     v12: .0135*exp(-d/3.2)*(1.40-0.70*u) -> sum ~0.0473 (v11 .0486). */
   {
-    Vec3 facing{-std::sin(heroYaw), 0, -std::cos(heroYaw)};
-    Vec3 lampPos = heroPos + facing*.18f + Vec3{0, 1.58f, 0};
-    Vec3 dir = (facing + Vec3{0, -.85f, 0}).normalized();
+    const Vec3 lampPos = lights.spots[0].pos;
+    const Vec3 dir = lights.spots[0].dir;
     for(int s=0;s<STEPS;s++){
       float d = 0.4f + (5.0f-0.4f) * (float)s/(float)(STEPS-1);
       float u = (float)s/(float)(STEPS-1);
@@ -775,7 +734,7 @@ void World::drawLampCones(float t){
          focused beam reads like ref2's billowing oasis instead of a hard slab. */
       float size = 1.10f + d*0.90f;
       float coreW = 1.10f - 0.28f*u;
-      float op = .055f * std::exp(-d/2.8f) * coreW;
+      float op = look::beamHaze * std::exp(-d/2.8f) * coreW;
       op *= 0.92f + 0.08f*std::sin(t*23.f + (float)s);
 #ifdef __ANDROID__
       op *= 1.75f; /* 7/4: preserve total additive haze */
@@ -830,12 +789,8 @@ void World::drawParticles(float t, float g){
   if(!glowTexId) glowTexId = uploadTexture(tex.glow, true); /* member, set in init */
   if(!streakTexId) streakTexId = uploadTexture(tex.streak, true); /* member, set in init */
 
-  /* mirror of the stepAndDraw hero spot (slot 0): same pos/dir math so
-     tinting matches the lit cone on the ground. heroPos.y is the ridge
-     surface height in ridge mode (hero already seated) — correct here. */
-  Vec3 facing{-std::sin(heroYaw), 0, -std::cos(heroYaw)};
-  Vec3 lampPos = heroPos + facing*.18f + Vec3{0, 1.58f, 0};
-  Vec3 lampDir = (facing + Vec3{0, -.70f, 0}).normalized();
+  const Vec3 lampPos = lights.spots[0].pos;
+  const Vec3 lampDir = lights.spots[0].dir;
   Vec3 fireC{env.firePos.x, .42f, env.firePos.z};
 
   /* Streak roll, once per call, from this frame's camera basis (set in
@@ -850,7 +805,7 @@ void World::drawParticles(float t, float g){
      (v13 was -28.8deg at wind3.y=-0.45); ref2/ref3 dashes sit at 40-50deg. */
   float streakRoll = 0.f, streakRollShallow = 0.f;
   {
-    Vec3 windXZ = Vec3{1.0f, 0.f, -0.35f}.normalized();
+    Vec3 windXZ = ridgeMode ? Vec3{.66f,0,.75f} : Vec3{1.0f, 0.f, -0.35f}.normalized();
     Vec3 wind3{windXZ.x, -0.55f, windXZ.z};
     streakRoll = std::atan2(wind3.dot(camUp), wind3.dot(camRight));
     /* v21: a slightly shallower subset plus +/-7deg per-particle
@@ -911,9 +866,9 @@ void World::drawParticles(float t, float g){
           renderer.drawSprite(quadMesh, p.p, p.size, p.size, tint, 0.42f, glowTexId);
           coneRoundN++;
         }
-        if((i%2)==0 && coneStreakN<kConeStreakCap){
+        if((ridgeMode || (i%2)==0) && coneStreakN<kConeStreakCap){
           float sx = (.10f + g*.10f);
-          renderer.drawSpriteRoll(quadMesh, p.p, sx, .038f, tint, 0.92f, streakTexId, streakRollFor((int)i));
+          renderer.drawSpriteRoll(quadMesh, p.p, sx, .038f, tint, ridgeMode ? 2.1f : .92f, streakTexId, streakRollFor((int)i));
           coneStreakN++;
         }
       }
@@ -946,7 +901,7 @@ void World::drawParticles(float t, float g){
       if(fd.length() < 6.5f) nearFire = true;
     }
     Vec3 tint; float roundOp, streakOp;
-    if(inCone){ tint={1.25f,0.84f,0.42f}; roundOp=0.42f; streakOp=0.72f; }
+    if(inCone){ tint={1.25f,0.84f,0.42f}; roundOp=0.42f; streakOp=ridgeMode ? 2.1f : .72f; }
     else if(nearFire){ tint={1.f,.62f,.26f}; roundOp=.36f; streakOp=.58f; }
     else { tint=(ridgeMode && lampOn) ? Vec3{0.88f,0.92f,1.0f} : Vec3{.60f,.74f,.95f}; roundOp=.40f; streakOp=ridgeMode?(lampOn?1.55f:1.25f):.60f; }
     /* round near flake: roll 0 (square-ish quad, rotation invisible) */
@@ -1057,7 +1012,7 @@ void World::stepAndDraw(float dt){
      (cap 6.5) so the amber pool concentrates at the brazier while the outer
      courtyard ground fades back to blue-slate; flame core tints unchanged. */
   lights.points[0].intensity = std::min(6.5f, std::max(1.f, 5.0f + flick*(1.4f*gFireFlicker) - g*1.4f + warm*1.6f));
-  if(ridgeMode) lights.points[0].intensity = 0.f;
+  lights.points[0].intensity *= ridgeMode ? 0.f : look::firePower;
   /* v13 slot 1: low warm bounce tightened 3.5 -> 1.2 (flick .9 -> .3,
      gust .8 -> .3, warm 1.1 -> .4; range 3.8), flicker-synced */
   if(!ridgeMode){
@@ -1075,47 +1030,47 @@ void World::stepAndDraw(float dt){
      courtyard arch-mist spot below restores archFog B/R ~1.26 locally.
      With the headlamp on, cold moon/ambient are dimmed so the warm cone
      owns bright pixels instead of clipping the snow. */
-  lights.fogDensity = (ridgeMode ? .055f : .038f) + g*.025f;
+  lights.fogDensity = (ridgeMode ? .055f : look::courtFog) + g*.025f;
   lights.fogColor = ridgeMode ? Vec3{0.025f, 0.030f, 0.040f}
-                              : Vec3{0.014f, 0.024f, 0.038f};
+                              : Vec3{0.010f, 0.023f, 0.043f};
   lights.exposure = 1.38f - std::min(.14f, g*.07f) + ((ridgeMode && lampOn) ? 0.02f : 0.f);
-  if(ridgeMode && lampOn){ lights.moonIntensity *= 0.40f; lights.ambientIntensity *= 0.58f; }
+  lights.moonIntensity = ridgeMode ? (lampOn ? .12f : .30f) : look::courtMoon;
+  lights.ambientIntensity = ridgeMode ? (lampOn ? .26f : .45f) : .32f;
 
-  /* Headlamp spots (hero slot 0, companion slot 1) — set BEFORE beginFrame.
-     w25 widens hero spot (.56-.26 -> .30-.01 at range 42, peak 2.02->1.30)
-     and companion spot (.62-.32 -> .40-.10, 0.25->0.45), pushing warm fill
-     points[3] ahead to 7.0m (0.07->0.55, range 14->34) so the cone sweeps
-     the snow shelf broadly with clipped CC <100 px and cone R/B ~1.22.
-     v24 notes:
-     widening the cone (.62-.32 -> .56-.26) and warming the tint; together
-     with the trimmed ridge snow/particle tints this keeps cone bright170
-     R/B ~1.18 and largest clipped CC ~77 px (v23 206 px). */
+  // Slot 2 supplies local fill in both scenes. Slot 3 lights the ridge snow.
   lights.pointCount = (ridgeMode && lampOn) ? 4 : (ridgeMode ? 1 : 3);
   if(lampOn){
     Vec3 facing{-std::sin(heroYaw),0,-std::cos(heroYaw)};
     lights.spots[0].pos = heroPos + facing*.18f + Vec3{0,1.58f,0};
-    lights.spots[0].dir = (facing + Vec3{0,-.85f,0}).normalized();
-    /* v21: warmer cream beam (blue cut) spread over a wider, flatter cone
-       so bright>170 R/B rises to ~1.18 without a huge clipped core. */
-    /* w15-instagram-look: focused 40-65deg beam (cos .92/.80) at 3.4,
-       range 20m so the warm pool sits in front of the pair without flooding
-       the entire snow wall. */
-    lights.spots[0].color={1.f,.72f,.36f}; lights.spots[0].intensity=5.2f; lights.spots[0].range=8.0f;
-    lights.spots[0].cosInner=.995f; lights.spots[0].cosOuter=.93f;
+    float slope = ridgeMode ? look::ridgeLampSlope : .85f;
+    lights.spots[0].dir = (facing + Vec3{0,-slope,0}).normalized();
+    lights.spots[0].color={1.f,.72f,.36f}; lights.spots[0].intensity=ridgeMode ? look::lampPower : 2.45f; lights.spots[0].range=8.0f;
+    lights.spots[0].cosInner=.97f; lights.spots[0].cosOuter=.77f;
     /* v15c: companion spot/cone belong only to the ridge scene. */
     if(ridgeMode){
       Vec3 facingC{-std::sin(companionYaw),0,-std::cos(companionYaw)};
       lights.spots[1].pos = companionPos + facingC*.18f + Vec3{0,1.58f,0};
       lights.spots[1].dir = (facingC + Vec3{0,-.38f,0}).normalized();
-      lights.spots[1].color={1.f,.72f,.36f}; lights.spots[1].intensity=0.45f; lights.spots[1].range=24.f;
+      lights.spots[1].color={1.f,.72f,.36f}; lights.spots[1].intensity=0.055f; lights.spots[1].range=24.f;
       lights.spots[1].cosInner=.55f; lights.spots[1].cosOuter=.20f;
       lights.spotCount=2;
     } else lights.spotCount=1;
     if(ridgeMode){
-      /* Mid-cone fill at 4.5m ahead, range 24m: warms the focused pool. */
+      // Warm spill from the near side of the beam onto the lead traveler.
+      Vec3 side{-facing.z, 0, facing.x};
+      lights.points[2].pos = heroPos + side*.58f + Vec3{0,1.43f,0};
+      lights.points[2].color = {1.f,.72f,.42f};
+      lights.points[2].intensity = 1.65f;
+      lights.points[2].range = 1.65f;
+#ifdef __ANDROID__
+      // The ridge has no brazier. Reuse the mobile shader's only point light.
+      lights.points[0] = lights.points[2];
+#endif
+
+
       lights.points[3].pos = heroPos + facing*2.0f + Vec3{0,1.8f,0};
       lights.points[3].color = {1.f,.66f,.32f};
-      lights.points[3].intensity = 0.90f;
+      lights.points[3].intensity = .72f;
       lights.points[3].range = 8.f;
     }
   } else if(!ridgeMode){
@@ -1123,7 +1078,7 @@ void World::stepAndDraw(float dt){
        arches (3x wider cone, 3x range, ~92% dimmer than v24's blue spot). */
     lights.spots[0].pos = {0.f,4.5f,-2.4f};
     lights.spots[0].dir = {0.f,-0.15f,-1.f};
-    lights.spots[0].color = {0.17f,0.29f,1.0f};
+    lights.spots[0].color = {0.28f,0.40f,0.52f};
     lights.spots[0].intensity = 1.10f;
     lights.spots[0].range = 45.f;
     lights.spots[0].cosInner = .25f;
@@ -1137,9 +1092,9 @@ void World::stepAndDraw(float dt){
      of pulling back the global blue cast; fire slot 0 range/intensity and
      moon directional light stay untouched. */
   if(!ridgeMode){
-    lights.points[2].pos = heroPos + Vec3{0.85f, 1.40f, 0.55f};
-    lights.points[2].color = {0.50f, 0.66f, 0.95f};
-    lights.points[2].intensity = 0.55f;
+    lights.points[2].pos = heroPos + Vec3{-.48f, 1.64f, .82f};
+    lights.points[2].color = {1.f, .72f, .53f};
+    lights.points[2].intensity = 1.65f;
     lights.points[2].range = 2.5f;
   }
 
@@ -1285,9 +1240,9 @@ void World::stepAndDraw(float dt){
     /* w15-instagram-look: shift aim (-1.25, +0.60, +1.90)m so the pair lands
        lower-left (hero feet ~0.37/0.50, companion ~0.27/0.57 in 4:5) and the
        bright cone + ice wall own the upper-right diagonal. */
-    tgt = Vec3{tgtX - 1.25f, ridgeSurfaceHeightAt(tgtX, tgtZ)+1.60f, tgtZ + 1.90f};
+    tgt = Vec3{tgtX + .87f, ridgeSurfaceHeightAt(tgtX, tgtZ)+.80f, tgtZ + .74f};
   } else {
-    tgt = Vec3{heroPos.x + (env.firePos.x-heroPos.x)*.83f, 1.30f, heroPos.z + (env.firePos.z-heroPos.z)*.83f};
+    tgt = Vec3{heroPos.x - .89f, 1.13f, heroPos.z - .83f};
   }
   /* gentle breathe */
   CameraRig c = cam;

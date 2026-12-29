@@ -756,7 +756,7 @@ Environment buildEnvironment(Rng& rng) {
       }
 
       /* seat whole arch on the relief (sink .06m so neither foot floats) */
-      float ay = groundHeight(a.x, a.z) - .06f;
+      float ay = groundHeight(a.x, a.z) - 1.65f;
       addItem(env, merged(parts), {a.x, ay, a.z}, {0, a.yaw, 0},
               {a.scale, a.scale, a.scale}, kMatStone);
       addItem(env, merged(darkParts), {a.x, ay, a.z}, {0, a.yaw, 0},
@@ -949,7 +949,7 @@ Environment buildEnvironment(Rng& rng) {
   /* ---- palisades + banners ---- */
   {
     struct Palisade { float x, z, yaw; };
-    const Palisade palisades[] = {{-2.8f, -1.0f, .7f}, {-1.3f, -2.6f, .2f}};
+    const Palisade palisades[] = {{-2.5f, .65f, .7f}, {-1.4f, -.63f, .26f}};
     for (const Palisade& p : palisades) {
       std::vector<Mesh> stakes;
       std::vector<Mesh> darkWood;
@@ -958,7 +958,7 @@ Environment buildEnvironment(Rng& rng) {
       for (int i = 0; i < 9; ++i) {
         /* v19: thicker, taller, more irregular pickets (same 4 main rng draws
            in the same order so every downstream collider stays bit-identical). */
-        float h = rng.range(1.50f, 2.20f);
+        float h = rng.range(.72f, 1.30f);
         float lx = (i - 4) * .34f + .055f * std::sin(i * 2.1f + p.x);
         float tilt = rng.range(-.28f, .28f);
         float yawJ = rng.range(-.08f, .08f);
@@ -1788,9 +1788,9 @@ Environment buildEnvironment(Rng& rng) {
        three cloths never merge into a single beige wall (p2_fire_banners),
        while the cloth folds/frayed hems stay clearly readable. */
     const Pole poles[3] = {
-        {-1.68f, -0.85f, 2.62f, .660f, 1.50f,  .22f},
-        {-0.86f, -1.25f, 2.86f, .710f, 1.68f,  .14f},
-        {-0.04f, -1.72f, 2.48f, .620f, 1.38f,  .08f},
+        {-1.95f, .42f, 1.96f, .42f, .92f,  .22f},
+        {-.98f, -.22f, 2.18f, .45f, 1.1f,  .14f},
+        {-3.45f, .65f, 1.78f, .40f, .85f,  .08f},
     };
     Rng poleRng(0xACED0D01ull);
     std::vector<Mesh> wood;
@@ -1860,9 +1860,9 @@ Environment buildEnvironment(Rng& rng) {
         {1.54f,  .34f, .92f,  .02f, .74f}, /* mid pair, forward lean */
         {1.48f, -.18f, .90f, -.06f, .60f}, /* mid pair, crossing brace */
     };
-    for (int side = 0; side < 2; ++side) {
-      const float sgn = side == 0 ? -1.f : 1.f;
-      const float extra = (side == 1) ? .06f : 0.f; /* keep hero boot clear */
+    { // Left-hand brace only; keep the hero's approach clear.
+      const float sgn = -1.f;
+      const float extra = 0.f; /* keep hero boot clear */
       std::vector<Mesh> braces;
       braces.reserve(28);
       for (int li = 0; li < 6; ++li) {
@@ -1893,7 +1893,7 @@ Environment buildEnvironment(Rng& rng) {
         braces.push_back(transformed(makeCone(.70f * r0, .18f, 6),
                                      head + d * .07f, eul, kOne));
         /* chipped bark knot / split stub halfway up the shaft */
-        Rng kr(0xACED5301ull + (uint64_t)(side * 16 + li) * 977ull);
+        Rng kr(0xACED5301ull + (uint64_t)li * 977ull);
         braces.push_back(transformed(makeShardRock(kr, r0 * .85f, .55f),
                                      mid, {0, kr.range(0.f, kPi), 0},
                                      {1.15f, 1.35f, 1.05f}));

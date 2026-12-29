@@ -1,4 +1,5 @@
 #include "scene/ridge.hpp"
+#include "game/look.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -39,7 +40,7 @@ constexpr float kSegLen = 20.5913f;
                             buttresses + clustered icicle curtains.
    Ridge t spans [-1.5, +2.5] (82 m) so both ends exit frame / dissolve into
    fog rather than ending in a blunt cut. */
-constexpr float kLipS = -0.45f;
+constexpr float kLipS = look::ridgeLip;
 constexpr float kInnerS = 0.48f;
 constexpr float kSlopeStartS = 0.48f;
 constexpr float kFarT = -1.50f;
