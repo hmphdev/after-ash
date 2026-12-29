@@ -907,7 +907,7 @@ void main(){
    at most 1 fire point + 1 lamp spot, 1 hardware-compared shadow tap per map,
    Narkowicz ACES + sqrt() sRGB encode. Desktop sources above/below are
    untouched and remain bit-identical. */
-const char* kSolidVSMobile = R"GLSL(#version 300 es
+const std::string kSolidVSMobile = std::string(R"GLSL(#version 300 es
 precision highp float;
 layout(location=0) in vec3 aPos;
 layout(location=1) in vec3 aNrm;
@@ -919,10 +919,19 @@ out highp vec3 vWorldPos;
 out mediump vec3 vNormal;
 out mediump vec2 vUv;
 out mediump vec3 vLocalPos;
+out mediump vec3 vIrradiance;
+uniform highp sampler2D uIblEnvMap;
+uniform mediump float uIblIntensity;
+)GLSL") + aa::IblEnv::glslChunk() + R"GLSL(
 void main(){
   highp vec4 wp = uModel * vec4(aPos, 1.0);
   vWorldPos = wp.xyz;
   vNormal = normalize(uNormalMat * aNrm);
+  // The sky irradiance is already low-pass filtered. Interpolate it across
+  // triangles and keep normal-mapped direct lighting at full pixel density.
+  vIrradiance = vec3(0.0);
+  if(uIblIntensity > 0.001)
+    vIrradiance = aaIblSampleAtlas(vNormal, 1.0) * uIblIntensity;
   vUv = aUv;
   vLocalPos = aPos;
   gl_Position = uViewProj * wp;
@@ -1027,8 +1036,9 @@ in highp vec3 vWorldPos;
 in mediump vec3 vNormal;
 in mediump vec2 vUv;
 in mediump vec3 vLocalPos;
+in mediump vec3 vIrradiance;
 out vec4 fragColor;
-)GLSL") + kFogChunkMobile + aa::IblEnv::glslChunk()
+)GLSL") + kFogChunkMobile
  + aa::GtaoPass::glslChunk() + R"GLSL(
 
 float dither12(vec2 p){
@@ -1044,12 +1054,8 @@ float shadowVis(highp vec3 wp, vec3 nrm){
   float bias = clamp(0.0012 + 0.004*slope, 0.0, 0.01);
   return texture(uShadowMap, vec3(uvz.xy, uvz.z - bias));
 }
-float fireVis(highp vec3 wp, vec3 nrm){
+float fireVis(highp vec3 wp, vec3 nrm, vec3 L){
   if(uFireShadowEnabled < 0.5 || uFireIntensity <= 0.0) return 1.0;
-  highp vec3 toFire = uFirePos - wp;
-  highp float d2 = dot(toFire, toFire);
-  if(d2 < 1e-6) return 1.0;
-  vec3 L = toFire * inversesqrt(d2);
   float slope = clamp(1.0 - abs(dot(nrm, L)), 0.0, 1.0);
   highp vec4 sc = uFireShadowVP * vec4(wp + nrm * (0.012 + 0.025*slope), 1.0);
   if(sc.w <= 0.0) return 1.0;
@@ -1130,22 +1136,6 @@ void main(){
   bool snow = uSnowSparkle > 0.001;
   if(max(step(0.001, uSnowSparkle), uUseSnowMask) > 0.5)
     albedo *= 0.965 + 0.07 * dither12(floor(vWorldPos.xz * 3.1));
-  /* w16-shading: world-space macro breakup (biome-neutral, textured PBR only,
-     0 fetches). Smooth 2x2 bilinear gradient noise at ~4 m scale breaks tile
-     repetition without hard cell edges or any new uniform. */
-  if(uHasRough > 0.5){
-    /* Fold highp world coords before the mediump hash so macro breakup stays
-       anchored (no swimming) even metres/centuries into an infinite world. */
-    highp vec2 wp = mod(vWorldPos.xz, 256.0);
-    highp float wy = mod(vWorldPos.y, 128.0);
-    mediump vec2 mp = wp * 0.24 + vec2(wy * 0.17, -wy * 0.13);
-    mediump vec2 mi = floor(mp), mf = fract(mp);
-    mf = mf * mf * (3.0 - 2.0 * mf);
-    mediump float m = mix(mix(dither12(mi), dither12(mi + vec2(1.0, 0.0)), mf.x),
-                          mix(dither12(mi + vec2(0.0, 1.0)), dither12(mi + vec2(1.0, 1.0)), mf.x),
-                          mf.y);
-    albedo *= 0.88 + 0.24 * m;
-  }
   if(uSoftEdge > 0.5){
     vec3 amb = uSkyAmbient + uGroundAmbient + vec3(0.008, 0.012, 0.022);
     albedo *= mix(vec3(1.0), amb * (0.86 / max(amb.b, 1e-4)), clamp(uColdMix, 0.0, 1.0));
@@ -1175,13 +1165,7 @@ void main(){
   vec3 F0 = mix(vec3(0.04), albedo, uMetallic);
   vec3 diffuseCol = albedo * kdScale;
   vec3 col = hemi * (diffuseCol + F0*(0.25 + 0.75*uMetallic));
-  /* w15-perf mobile IBL tier: 1 irradiance fetch at integer mip 4, no yaw
-     trig, no prefiltered specular fetch and no DFG math. Blended with the
-     existing hemisphere ambient via ao. */
-  if(uIblIntensity > 0.001){
-    col += aaIblSampleAtlas(N, 1.0) * uIblIntensity * diffuseCol
-         * (uAmbientIntensity * ao);
-  }
+  col += vIrradiance * diffuseCol * (uAmbientIntensity * ao);
 
   /* Moon directional + 1 hardware shadow compare. */
   float moonVis = shadowVis(vWorldPos, N);
@@ -1207,8 +1191,9 @@ void main(){
       float w = 1.0 - d/rng; w *= w;
       w *= mix(1.0, 1.0 - smoothstep(0.78, 1.0, d/rng), 0.7);
       float att = uFireIntensity * w / (1.0 + d2*(3.0/(rng*rng)));
-      float ndl = max(dot(N, Lp/d), 0.0);
-      float fvis = fireVis(vWorldPos, N);
+      vec3 L = Lp/d;
+      float ndl = max(dot(N, L), 0.0);
+      float fvis = fireVis(vWorldPos, N, L);
       vec3 fRad = uFireColor * att * (1.0 - 0.42*uSkinShade);
       col += albedo * kdScale * fRad * ndl * fvis;
       col += fRad * albedo * fvis * (0.018 + 2.00*smoothstep(0.55, 0.92, N.y)*ndl);
@@ -1225,7 +1210,7 @@ void main(){
       w *= mix(1.0, 1.0 - smoothstep(0.78, 1.0, d/rng), 0.7);
       float att = uSpotParam.x * w / (1.0 + d2*(3.0/(rng*rng)));
       float cone = smoothstep(uSpotParam.w, uSpotParam.z,
-                              dot(-Lp/d, normalize(uSpotDir)));
+                              dot(-Lp/d, uSpotDir));
       col += albedo * kdScale * uSpotColor * att * cone * max(dot(N, Lp/d), 0.0);
     }
   }
@@ -1244,7 +1229,7 @@ void main(){
        * vec3(0.22, 0.58, 1.80) * uCoatDark * max(dot(N, uMoonDir), 0.0);
   /* w15-instagram-look: compact warm headlamp rim on the ridge pair's
      lamp-facing edge (uSpotParam.x > 0 only). */
-  if(uSpotParam.x > 0.0){
+  if(uSpotParam.x > 0.0 && (uCoatDark + uSkinShade) > 0.0){
     highp vec3 Ls = uSpotPos - vWorldPos;
     float lampFace = max(dot(N, Ls/max(length(Ls), 1e-4)), 0.0);
     float fres = 1.0 - clamp(dot(N, V), 0.0, 1.0);

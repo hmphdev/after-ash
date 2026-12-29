@@ -18,6 +18,7 @@ import javax.microedition.khronos.egl.EGLDisplay
 import javax.microedition.khronos.opengles.GL10
 import kotlin.math.hypot
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /** Shared touch/button state polled by the GL render thread. */
 class InputState {
@@ -127,13 +128,23 @@ class AfterAshView(
     companion object {
         private const val FRAME_INTERVAL_NANOS = 16_600_000L
         private const val HINT_TARGET_NANOS = 16_666_667L
-        /* Must match AA_FBO_W / AA_FBO_H in android_entry.cpp: the EGL buffer
-           is fixed to 400x225 (16:9 landscape) so SurfaceFlinger upscales to
-           the display in hardware instead of the GPU blit writing millions
-           of pixels. */
-        private const val DEFAULT_FBO_W = 400
-        private const val MIN_FBO_W = 320
-        private const val MAX_FBO_W = 1024
+        private val AUTO_HEIGHTS = intArrayOf(480, 540, 600, 720)
+    }
+
+    private val prefs = context.getSharedPreferences("graphics", Context.MODE_PRIVATE)
+    @Volatile private var fixedHeight = prefs.getInt("height", 0)
+    val qualityLabel: String get() = if (fixedHeight == 0) "Auto" else "${fixedHeight}p"
+
+    fun cycleQuality() {
+        fixedHeight = when (fixedHeight) {
+            0 -> 720
+            720 -> 900
+            900 -> 1080
+            1080 -> 480
+            else -> 0
+        }
+        prefs.edit().putInt("height", fixedHeight).apply()
+        applyFixedSize()
     }
 
     /* Loosely typed for minSdk 26; PerformanceHintManager.Session requires API 31. */
@@ -164,25 +175,14 @@ class AfterAshView(
         pumpThread = null
     }
 
-    /** Best-effort mirror of `getprop debug.afterash.fbo_w`; falls back to
-        DEFAULT_FBO_W if hidden-API reflection is restricted. */
-    private fun fboWidthFromProp(): Int {
-        val value = runCatching {
-            val cls = Class.forName("android.os.SystemProperties")
-            val get = cls.getMethod("get", String::class.java, String::class.java)
-            get.invoke(null, "debug.afterash.fbo_w", "") as? String
-        }.getOrNull()
-        return value?.toIntOrNull()?.coerceIn(MIN_FBO_W, MAX_FBO_W) ?: DEFAULT_FBO_W
-    }
-
-    /** UI thread only: resize the GLES surface to the exact 16:9 FBO grid. */
-    fun applyFixedSize() {
-        val w = fboWidthFromProp()
-        val h = w * 9 / 16
-        val frame = holder.surfaceFrame
-        if (frame.width() != w || frame.height() != h) {
+    // Use the laid-out content area, including any cutout insets. Keep Auto's
+    // output surface stable when the internal scene resolution changes.
+    private fun applyFixedSize() {
+        if (width <= 0 || height <= 0) return
+        val h = min(height, maxOf(720, fixedHeight))
+        val w = (width.toDouble() * h / height).roundToInt().coerceAtLeast(1)
+        if (holder.surfaceFrame.width() != w || holder.surfaceFrame.height() != h)
             holder.setFixedSize(w, h)
-        }
     }
 
     private fun closeHintSession() {
@@ -197,8 +197,40 @@ class AfterAshView(
         private var lastNanos = System.nanoTime()
         private var frames = 0
         private var accNanos = 0L
-        private var propTick = 0
-        private var lastPropW = DEFAULT_FBO_W
+        private var surfaceW = 0
+        private var surfaceH = 0
+        private var renderH = 0
+        private var mode = -1
+        private var level = AUTO_HEIGHTS.lastIndex
+        private var slowWindows = 0
+        private var fastWindows = 0
+
+        private fun resize() {
+            mode = fixedHeight
+            val target = if (mode == 0) AUTO_HEIGHTS[level] else mode
+            renderH = NativeEngine.nativeResize(surfaceW, surfaceH, target)
+            slowWindows = 0
+            fastWindows = 0
+            frames = 0
+            accNanos = 0
+        }
+
+        // Two slow samples to step down, four with enough headroom to step
+        // up. A single hitch or a scene change shouldn't soften the image.
+        private fun adapt(fps: Float) {
+            if (mode != 0 || renderH != AUTO_HEIGHTS[level]) return
+            slowWindows = if (fps < 28f) slowWindows + 1 else 0
+            val next = AUTO_HEIGHTS.getOrNull(level + 1)
+            val ratio = (next ?: renderH).toFloat() / renderH
+            fastWindows = if (fps > 32f * ratio * ratio) fastWindows + 1 else 0
+            if (slowWindows >= 2 && level > 0) {
+                level--
+                resize()
+            } else if (fastWindows >= 4 && next != null && next <= surfaceH) {
+                level++
+                resize()
+            }
+        }
 
         override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
             /* The render thread is the frame: display priority keeps it on a
@@ -220,12 +252,14 @@ class AfterAshView(
             lastNanos = System.nanoTime()
             frames = 0
             accNanos = 0L
-            lastPropW = fboWidthFromProp()
+            mode = -1
             startPump()
         }
 
         override fun onSurfaceChanged(gl: GL10?, w: Int, h: Int) {
-            if (w > 0 && h > 0) NativeEngine.nativeResize(w, h)
+            surfaceW = w
+            surfaceH = h
+            if (ready && w > 0 && h > 0) resize()
         }
 
         override fun onDrawFrame(gl: GL10?) {
@@ -237,6 +271,10 @@ class AfterAshView(
                nativeStep so simulation speed never depends on frame rate. */
             val dt = min(elapsed / 1_000_000_000f, 0.25f)
             if (!ready) return
+            if (mode != fixedHeight) {
+                level = AUTO_HEIGHTS.lastIndex
+                resize()
+            }
 
             NativeEngine.nativeStep(dt, input.moveX, input.moveZ, input.lampOn, input.ridgeMode)
             NativeEngine.nativeRender()
@@ -246,20 +284,10 @@ class AfterAshView(
             if (accNanos >= 800_000_000L) {
                 val fps = frames * 1_000_000_000f / accNanos.coerceAtLeast(1L)
                 val scene = if (input.ridgeMode) "RIDGE" else "COURTYARD"
-                val lamp = if (input.ridgeMode) " LAMP:${if (input.lampOn) "ON" else "OFF"}" else ""
-                onStatus("%s%s  %.0f fps".format(scene, lamp, fps))
+                onStatus("%s  %dp  %.0f fps".format(scene, renderH, fps))
                 frames = 0
                 accNanos = 0L
-            }
-            /* Live `setprop debug.afterash.fbo_w` (checked ~2 Hz): nativeStep
-               already resized the FBO; mirror it to the surface on UI thread. */
-            if (++propTick >= 30) {
-                propTick = 0
-                val propW = fboWidthFromProp()
-                if (propW != lastPropW) {
-                    lastPropW = propW
-                    post { applyFixedSize() }
-                }
+                adapt(fps)
             }
             /* Schedule the next vsync: subtract this frame's work so pacing
                stays at 60 Hz without queuing duplicate renders. */
@@ -311,16 +339,13 @@ class AfterAshView(
         setRenderer(EngineRenderer())
         renderMode = RENDERMODE_WHEN_DIRTY
         keepScreenOn = true
-        /* Lock the GLES buffer to the FBO grid before the first surface is
-           created, so it is never allocated at full 2340x1080. */
-        applyFixedSize()
         /* GLSurfaceView.surfaceDestroyed is final, so hook surface teardown
            via a second SurfaceHolder callback (runs after GLSurfaceView's own).
            nativeShutdown must execute on the GL thread while its EGL context
            is still current, hence queueEvent. */
         holder.addCallback(object : SurfaceHolder.Callback2 {
             override fun surfaceCreated(holder: SurfaceHolder) {
-                /* Re-check after surface recreation (e.g. fixed-size prop change). */
+                /* Re-check after surface recreation. */
                 post { applyFixedSize() }
             }
             override fun surfaceChanged(holder: SurfaceHolder, format: Int, w: Int, h: Int) = Unit

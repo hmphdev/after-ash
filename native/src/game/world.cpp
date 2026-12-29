@@ -1296,7 +1296,13 @@ void World::stepAndDraw(float dt){
                                    std::cos(c.az)*std::cos(c.el)*c.dist};
 
   /* environment (frustum-cull + distance LOD; ground passes cull as usual) */
-  for(size_t i=0;i<env.items.size();i++){
+  for(size_t draw=0;draw<env.items.size();draw++){
+#ifdef __ANDROID__
+    // Submit the expansive terrain after its occluders for early depth rejection.
+    const size_t i = draw+1 == env.items.size() ? 0 : draw+1;
+#else
+    const size_t i = draw;
+#endif
     auto& it = env.items[i];
     if(it.materialId<0||it.materialId>=(int)materials.size()) continue;
     if(i>=gpuEnv.size() || !gpuEnv[i].valid()) continue;

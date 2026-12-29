@@ -1,7 +1,7 @@
 /* JNI bridge for com.hmphdev.afterash.NativeEngine.
    All calls happen on GLSurfaceView's render thread, where an EGL GLES3 context
    is already current. World renders into HeadlessGL's offscreen FBO at the same
-   grid size as the fixed-size EGL surface; nativeRender blits that texture to
+   aspect ratio as the EGL surface; nativeRender blits that texture to
    the default framebuffer and SurfaceFlinger scales it to the display. */
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
@@ -30,33 +30,13 @@ extern "C" int __system_property_get(const char*, char*);
 #define AA_LOGI(...) __android_log_print(ANDROID_LOG_INFO, "AfterAsh", __VA_ARGS__)
 #define AA_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "AfterAsh", __VA_ARGS__)
 
-/* Mobile quality tier: render a 16:9 landscape offscreen grid that matches
-   the EGL surface size (AfterAshView.kt calls SurfaceHolder.setFixedSize with
-   the same dimensions), so SurfaceFlinger upscales to the 2340x1080 display
-   in hardware for free. Default 400x225 (~60 fps @Adreno 610 with fog+IBL+
-   GTAO); override width via `adb shell setprop debug.afterash.fbo_w 576`
-   (clamp 320..1024, height = w*9/16). The game is always landscape — the
-   Instagram Reels portrait crop was a platform frame, not the game aspect. */
-constexpr int AA_FBO_W = 400;
-constexpr int AA_FBO_H = 225;
-
 namespace {
 
 aa::World* g_world = nullptr;
 uint64_t g_seed = 12345;
-int g_viewW = AA_FBO_W, g_viewH = AA_FBO_H; /* actual EGL surface / blit viewport */
-int g_fboW = AA_FBO_W, g_fboH = AA_FBO_H;   /* offscreen World FBO */
-
-int fboWidthFromProp() {
-  char buf[128] = {0};
-  if (__system_property_get("debug.afterash.fbo_w", buf) > 0) {
-    char* end = nullptr;
-    long w = std::strtol(buf, &end, 10);
-    if (end && end != buf && *end == '\0' && w >= 320 && w <= 1024)
-      return (int)w;
-  }
-  return AA_FBO_W;
-}
+// The EGL surface tracks the phone aspect. Auto may shade fewer pixels.
+int g_viewW = 0, g_viewH = 0;
+int g_fboW = 0, g_fboH = 0;
 
 /* Optional global simulation-speed knob: `setprop debug.afterash.time_scale`
    (default 1.0 = real-time). World speed is frame-rate-independent via the
@@ -82,26 +62,16 @@ bool profilingEnabled() {
          buf[0] == '1' && buf[1] == '\0';
 }
 
-/* Landscape 16:9 in both scenes (game aspect, independent of Reels crops). */
-int fboHeightFor(int w, bool ridge) {
-  (void)ridge;
-  return w * 9 / 16;
-}
-
-/* Re-read the property and apply a live FBO resize when it or ridge mode changed. */
-bool refreshFboSize(bool ridge) {
-  int w = fboWidthFromProp();
-  int h = fboHeightFor(w, ridge);
-  if (w == g_fboW && h == g_fboH) return false;
-  g_fboW = w;
-  g_fboH = h;
-  if (g_world) {
-    g_world->W = w;
-    g_world->H = h;
-    g_world->gl.resize(w, h);
+// Read debug overrides here so the UI needs no hidden Android APIs.
+int renderWidth(int w, int h, int targetHeight) {
+  char buf[128] = {};
+  if (__system_property_get("debug.afterash.fbo_w", buf) > 0) {
+    char* end = nullptr;
+    long width = std::strtol(buf, &end, 10);
+    if (end != buf && *end == 0 && width >= 320 && width <= 2560)
+      return std::min(w, int(width));
   }
-  AA_LOGI("FBO -> %dx%d ridge=%d", g_fboW, g_fboH, ridge ? 1 : 0);
-  return true;
+  return std::max(1, int(std::lround(double(w) * std::min(targetHeight, h) / h)));
 }
 
 /* Fullscreen blit (engine FBO colorTex -> GLSurfaceView default framebuffer). */
@@ -158,7 +128,23 @@ bool ensureBlit() {
       "in vec2 vUv;\n"
       "uniform sampler2D uTex;\n"
       "out vec4 fragColor;\n"
-      "void main(){ fragColor = texture(uTex, vUv); }\n";
+      R"GLSL(
+      void main(){
+        // Reconstruct and lightly sharpen in the existing output pass.
+        // Bound the correction so high-contrast snow and faces don't halo.
+        highp vec2 delta = 1.0 / vec2(textureSize(uTex, 0));
+        mediump vec3 c = texture(uTex, vUv).rgb;
+        mediump vec3 l = texture(uTex, vUv - vec2(delta.x,0)).rgb;
+        mediump vec3 r = texture(uTex, vUv + vec2(delta.x,0)).rgb;
+        mediump vec3 u = texture(uTex, vUv - vec2(0,delta.y)).rgb;
+        mediump vec3 d = texture(uTex, vUv + vec2(0,delta.y)).rgb;
+        mediump vec3 detail = c - (l+r+u+d)*0.25;
+        mediump vec3 lo = min(min(l,r),min(u,d));
+        mediump vec3 hi = max(max(l,r),max(u,d));
+        mediump vec3 crisp = c + clamp(detail*0.42, -0.035, 0.035);
+        fragColor = vec4(clamp(crisp, min(lo,c), max(hi,c)), 1.0);
+      }
+      )GLSL";
 
   GLuint vs = compileShader(GL_VERTEX_SHADER, kVert);
   GLuint fs = compileShader(GL_FRAGMENT_SHADER, kFrag);
@@ -201,7 +187,6 @@ bool ensureBlit() {
 bool initWorld(int w, int h, bool ridge) {
   g_viewW = std::max(1, w);
   g_viewH = std::max(1, h);
-  refreshFboSize(ridge);
   EGLContext cur = eglGetCurrentContext();
   if (g_world) {
     /* Only delete GL objects if the owning context is still current. */
@@ -263,6 +248,8 @@ Java_com_hmphdev_afterash_NativeEngine_nativeInit(JNIEnv* env, jclass,
                                                   jint w, jint h, jint seed) {
   attachBakedAssets(env);
   g_seed = (uint64_t)(uint32_t)seed;
+  g_fboW = std::max(1, int(w));
+  g_fboH = std::max(1, int(h));
   bool ridge = g_world ? g_world->ridgeMode : false;
   return initWorld(w, h, ridge) ? JNI_TRUE : JNI_FALSE;
 }
@@ -274,7 +261,6 @@ Java_com_hmphdev_afterash_NativeEngine_nativeStep(JNIEnv*, jclass,
                                                   jboolean ridgeMode) {
   if (!g_world) return;
   bool ridge = ridgeMode == JNI_TRUE;
-  refreshFboSize(ridge);
   /* Frame-rate-independent wall-clock dt (no 0.05 s clamp that made low fps
      run in slow motion); real-time by default, optional debug.afterash.time_scale
      override. Fire/particle FX have their own rate in world.cpp. */
@@ -356,9 +342,7 @@ Java_com_hmphdev_afterash_NativeEngine_nativeRender(JNIEnv*, jclass) {
   static double blitSumMs = 0.0;
   static int blitCount = 0;
 #endif
-  /* Always blit into the actual default framebuffer: with
-     SurfaceHolder.setFixedSize it is the ~576x324 EGL surface, not the
-     2340x1080 display, so SurfaceFlinger does the upscale for free. */
+  // The actual surface may change during an Android layout transition.
   EGLDisplay dpy = eglGetCurrentDisplay();
   EGLSurface surf = eglGetCurrentSurface(EGL_DRAW);
   EGLint sw = 0, sh = 0;
@@ -393,16 +377,21 @@ Java_com_hmphdev_afterash_NativeEngine_nativeRender(JNIEnv*, jclass) {
 #endif
 }
 
-JNIEXPORT void JNICALL
+JNIEXPORT jint JNICALL
 Java_com_hmphdev_afterash_NativeEngine_nativeResize(JNIEnv*, jclass,
-                                                    jint w, jint h) {
-  g_viewW = std::max(1, w);
-  g_viewH = std::max(1, h);
-  refreshFboSize(g_world ? g_world->ridgeMode : false);
-  /* Never resize the World FBO to display size; keep the lookdev grid that
-     matches the fixed-size EGL surface (HeadlessGL::resize is a no-op when
-     dimensions are unchanged). */
-  if (g_world) g_world->gl.resize(g_fboW, g_fboH);
+                                                    jint w, jint h, jint targetHeight) {
+  if (!g_world || w <= 0 || h <= 0) return 0;
+  g_viewW = w;
+  g_viewH = h;
+  const int width = renderWidth(w, h, targetHeight);
+  const int height = std::max(1, int(std::lround(double(width) * h / w)));
+  if (width != g_fboW || height != g_fboH) {
+    g_world->gl.resize(width, height);
+    g_world->W = g_fboW = g_world->gl.width;
+    g_world->H = g_fboH = g_world->gl.height;
+  }
+  AA_LOGI("Scene %dx%d -> surface %dx%d", g_fboW, g_fboH, w, h);
+  return g_fboH;
 }
 
 JNIEXPORT void JNICALL

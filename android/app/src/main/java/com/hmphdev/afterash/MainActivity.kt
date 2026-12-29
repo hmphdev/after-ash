@@ -14,7 +14,7 @@ import android.widget.TextView
 class MainActivity : Activity() {
 
     private lateinit var glView: AfterAshView
-    private val input = InputState().apply { lampOn = true }
+    private val input = InputState()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -56,27 +56,34 @@ class MainActivity : Activity() {
             leftMargin = 24
         })
 
-        val lampButton = makeButton("LAMP: ON")
-        val sceneButton = makeButton("SCENE: COURTYARD")
+        val lampButton = makeButton("Lamp off")
+        val sceneButton = makeButton("Ridge")
         lampButton.setOnClickListener {
             input.lampOn = !input.lampOn
-            lampButton.text = if (input.lampOn) "LAMP: ON" else "LAMP: OFF"
+            lampButton.text = if (input.lampOn) "Lamp on" else "Lamp off"
         }
         sceneButton.setOnClickListener {
             input.ridgeMode = !input.ridgeMode
-            /* Both scenes stay 16:9 landscape (the Reels portrait crop was
-               Instagram's frame, not the game's aspect). */
-            if (input.ridgeMode) input.lampOn = true
-            sceneButton.text = if (input.ridgeMode) "SCENE: RIDGE" else "SCENE: COURTYARD"
-            lampButton.text = if (input.lampOn) "LAMP: ON" else "LAMP: OFF"
+            input.lampOn = input.ridgeMode
+            sceneButton.text = if (input.ridgeMode) "Court" else "Ridge"
+            lampButton.text = if (input.lampOn) "Lamp on" else "Lamp off"
             status.text = if (input.ridgeMode) "RIDGE" else "COURTYARD"
         }
 
+        val qualityButton = makeButton(glView.qualityLabel)
+        qualityButton.setOnClickListener {
+            glView.cycleQuality()
+            qualityButton.text = glView.qualityLabel
+        }
         val buttons = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.END
             addView(sceneButton)
             addView(lampButton, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = 14 })
+            addView(qualityButton, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = 14 })
