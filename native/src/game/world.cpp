@@ -1,4 +1,5 @@
 #include "game/world.hpp"
+#include "render/foliage.hpp"
 #include "scene/ridge.hpp"
 #include "core/rng.hpp"
 #include <cmath>
@@ -15,6 +16,11 @@ extern "C" int __system_property_get(const char*, char*);
 #endif
 
 namespace aa {
+
+/* w14-wire: GPU-instanced alpha-cutout foliage (grass/weed/needles), owned by
+   world.cpp so it shares the World lifetime without exposing GL types in
+   world.hpp. Three static instance VBOs -> 3 instanced draws per frame. */
+namespace { aa::FoliageSystem gFoliage; }
 
 #ifdef __ANDROID__
 /* w13-sprites: Android (Adreno 610 / SD665) particle + shadow budgets.
@@ -122,6 +128,11 @@ bool World::init(int w, int h, uint64_t seed_, std::string* err, bool ridge) {
 
   /* environment (materials ids 0..8 per environment.hpp contract) */
   env = ridgeMode ? buildRidge(rng) : buildEnvironment(rng);
+  /* w14-wire: upload static foliage instance buffers from Environment/Ridge. */
+  if(!gFoliage.init(err)) return false;
+  gFoliage.upload(FoliageSystem::Grass,   env.grassInstances);
+  gFoliage.upload(FoliageSystem::Weed,    env.weedInstances);
+  gFoliage.upload(FoliageSystem::Needles, env.needleInstances);
   materials.assign(9, Material{});
   auto tex3 = [&](unsigned t){ return t; };
   (void)tex3;
@@ -483,6 +494,7 @@ void World::shutdown(){
   releaseTexture(woodRoughTex);
   renderer.setSnowMask(0, 0.f, 0.f, 14.f); /* maskValid off before renderer shutdown */
   renderer.setHeightMap(0);                /* default height off before renderer shutdown */
+  gFoliage.shutdown();
   renderer.shutdown();
   flameTexId = glowTexId = streakTexId = 0; /* avoid stale ids if init() is called again */
   gl.destroy();
@@ -1292,6 +1304,26 @@ void World::stepAndDraw(float dt){
       }
   }
   drawRope();
+  /* w14-wire: 3 instanced alpha-cutout draws after opaque solids (depth-tested,
+     depth-written), before additive flames/particles and post; full GL state
+     save/restore inside FoliageSystem::draw. */
+  {
+    FoliageLighting fl;
+    fl.moonDir = lights.moonDir; fl.moonColor = lights.moonColor;
+    fl.moonIntensity = lights.moonIntensity;
+    fl.skyAmbient = lights.skyAmbient; fl.groundAmbient = lights.groundAmbient;
+    fl.ambientIntensity = lights.ambientIntensity;
+    fl.fogColor = lights.fogColor; fl.fogDensity = lights.fogDensity;
+    fl.exposure = lights.exposure;
+    if(lights.pointCount > 0){
+      fl.firePos = lights.points[0].pos;
+      fl.fireColor = lights.points[0].color;
+      fl.fireIntensity = lights.points[0].intensity;
+      fl.fireRange = lights.points[0].range;
+    }
+    gFoliage.setLighting(fl);
+    gFoliage.draw(vp, camPos, t, 1.f);
+  }
   drawLampCones(t);
   if(!ridgeMode) drawFlames(fxT, flick, g);
   drawParticles(fxT, g);
