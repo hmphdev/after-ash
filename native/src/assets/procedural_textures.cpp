@@ -308,19 +308,26 @@ Image heightToNormal(const Image& height, float strength) {
 /* ---------------------- baked hypbr PBR asset loader ----------------------
    Assets are 2048x2048 RGB8/L8 PNGs produced by wrong-nebula/hypbr (MIT) with
    deterministic multi-scale micro-detail layering, via
-   .github/workflows/pbr-textures.yml. Desktop keeps the full 2048 maps; the
-   lean Android tier downsamples on load (1024 albedo / 512 normal / 256 aux)
-   so six sets fit the Adreno 610 VRAM budget. Missing assets leave the seeded
+   .github/workflows/pbr-textures.yml. Desktop loads the full 2048 maps from
+   assets/textures/; Android loads a pre-baked lean tier from
+   assets/textures_mobile/ (1024 albedo / 512 normal / 256 aux) with zero
+   startup downscale or AO premultiply work. Missing assets leave the seeded
    generators untouched, so headless/minimal builds still work offline. */
 void setTextureAssetManager(void* assetManager) { gTextureAssetManager = assetManager; }
 void setTextureBaseDir(const std::string& baseDir) { gTextureBaseDir = baseDir; }
 
 namespace {
 
+#if defined(__ANDROID__)
+constexpr const char* kBakedAssetDir = "assets/textures_mobile/";
+#else
+constexpr const char* kBakedAssetDir = "assets/textures/";
+#endif
+
 std::vector<uint8_t> readBakedBytes(const std::string& rel) {
 #ifdef AA_HAS_ASSET_MANAGER
   if (gTextureAssetManager) {
-    /* APK assets live at assets/textures/...; AAssetManager paths are
+    /* APK assets live at assets/textures_mobile/...; AAssetManager paths are
        relative to the APK's assets/ root. */
     const std::string apkRel = rel.rfind("assets/", 0) == 0 ? rel.substr(7) : rel;
     AAsset* a = AAssetManager_open((AAssetManager*)gTextureAssetManager,
@@ -369,56 +376,8 @@ std::vector<uint8_t> readBakedBytes(const std::string& rel) {
   return {};
 }
 
-/* Integer-factor box downsample; exact toroidal indexing keeps the tile
-   seamless. Normal maps are re-normalized in tangent space after averaging. */
-Image downscaleBaked(const Image& src, int div, bool normalMap) {
-  if (div <= 1 || src.w % div != 0 || src.h % div != 0) return src;
-  Image out(src.w / div, src.h / div);
-  const float inv = 1.f / (float)(div * div);
-  for (int y = 0; y < out.h; ++y) {
-    for (int x = 0; x < out.w; ++x) {
-      float c[4] = {0.f, 0.f, 0.f, 0.f};
-      for (int dy = 0; dy < div; ++dy) {
-        const int sy = wrapIdx(y * div + dy, src.h);
-        for (int dx = 0; dx < div; ++dx) {
-          const uint8_t* p = src.px(wrapIdx(x * div + dx, src.w), sy);
-          for (int k = 0; k < 4; ++k) c[k] += (float)p[k] * inv;
-        }
-      }
-      if (normalMap) {
-        /* Average tangent vectors then re-normalize: preserves unit length
-           and keeps meso + micro slope energy without flattening the map. */
-        float nx = c[0] / 127.5f - 1.f;
-        float ny = c[1] / 127.5f - 1.f;
-        float nz = std::max(0.12f, c[2] / 127.5f - 1.f);
-        float invLen = 1.f / std::sqrt(nx * nx + ny * ny + nz * nz);
-        out.set(x, y, u8unit(nx * invLen * 0.5f + 0.5f),
-                u8unit(ny * invLen * 0.5f + 0.5f),
-                u8unit(nz * invLen * 0.5f + 0.5f), 255);
-      } else {
-        out.set(x, y, u8c(c[0]), u8c(c[1]), u8c(c[2]), 255);
-      }
-    }
-  }
-  return out;
-}
-
-/* Lean Android tier: 2048 -> 1024 albedo, 512 normal, 256 aux.
-   uploadTexture uses RGBA8 + mipmaps (~4/3x): per set 5.75 MiB CPU and
-   ~7.0 MiB GPU for the maps actually uploaded (~38 MiB across six sets). */
-int bakedDownscaleDiv(const char* file) {
-#if defined(__ANDROID__)
-  if (std::strcmp(file, "albedo.png") == 0) return 2;
-  if (std::strcmp(file, "normal.png") == 0) return 4;
-  return 8; /* height / roughness / ao */
-#else
-  (void)file;
-  return 1;
-#endif
-}
-
 Image decodeBakedImage(const std::string& name, const char* file) {
-  std::vector<uint8_t> bytes = readBakedBytes("assets/textures/" + name + "/" + file);
+  std::vector<uint8_t> bytes = readBakedBytes(std::string(kBakedAssetDir) + name + "/" + file);
   if (bytes.empty()) return Image{};
   int w = 0, h = 0, comp = 0;
   uint8_t* px = stbi_load_from_memory(bytes.data(), (int)bytes.size(), &w, &h, &comp, 4);
@@ -445,8 +404,10 @@ Image decodeBakedImage(const std::string& name, const char* file) {
 Image loadBakedImage(const std::string& name, const char* file) {
   Image im = decodeBakedImage(name, file);
   if (im.empty()) return Image{};
-  /* Bake fine contact AO into albedo at FULL source resolution so micro
-     crevice dirt survives the Android downsample: zero per-frame GPU taps. */
+#if !defined(__ANDROID__)
+  /* Desktop: bake fine contact AO into albedo at FULL 2048 resolution so
+     micro crevice dirt survives mipmapping: zero per-frame GPU taps. Android
+     already has this premultiplied into the pre-baked mobile albedo PNG. */
   if (std::strcmp(file, "albedo.png") == 0) {
     Image ao = decodeBakedImage(name, "ao.png");
     if (!ao.empty() && ao.w == im.w && ao.h == im.h) {
@@ -458,8 +419,10 @@ Image loadBakedImage(const std::string& name, const char* file) {
       }
     }
   }
-  return downscaleBaked(im, bakedDownscaleDiv(file),
-                        std::strcmp(file, "normal.png") == 0);
+#endif
+  /* No runtime downscale: desktop assets are 2048, Android assets are
+     pre-baked at 1024 albedo / 512 normal / 256 aux in assets/textures_mobile. */
+  return im;
 }
 
 bool loadBakedSet(const std::string& name, PBRSet& set, Image& heightOut, Image& aoOut) {

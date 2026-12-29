@@ -4,7 +4,9 @@ name: PBR textures
 # native/src/assets/procedural_textures.cpp. Base maps are synthesized by
 # wrong-nebula/hypbr (MIT, pinned commit); deterministic NumPy/PIL micro-detail
 # layering adds coherent meso+micro cracks, grit, weave and frost relief.
-# Desktop loads full 2048; Android downsamples on load to a lean tier.
+# Desktop loads full 2048 from assets/textures; a lean pre-baked mobile tier
+# (1024 albedo / 512 normal / 256 height+roughness+AO) is derived from the exact
+# 2048 maps into assets/textures_mobile for direct Android loading at startup.
 on:
   workflow_dispatch:
   push:
@@ -399,7 +401,119 @@ jobs:
 
           PY
           du -sh assets/textures
+      - name: Pre-bake lean mobile PBR set into assets/textures_mobile
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+
+          import numpy as np
+          from PIL import Image
+
+
+          MAT = ('stone', 'ground', 'snow', 'wood', 'banner', 'ice')
+          DIV = {'albedo.png': 2, 'normal.png': 4, 'height.png': 8,
+                 'roughness.png': 8, 'ao.png': 8}
+          F32 = np.float32
+
+
+          def u8c(v: np.ndarray) -> np.ndarray:
+              """C++ u8c: clampf(v + 0.5f, 0, 255) truncated to uint8."""
+              return np.clip(np.floor(v + F32(0.5)), 0, 255).astype(np.uint8)
+
+
+          def u8unit(v01: np.ndarray) -> np.ndarray:
+              return u8c(v01 * F32(255.0))
+
+
+          def rgba(src: Path) -> np.ndarray:
+              """stb_image req_comp=4 equivalent: RGB or L -> RGBA8 float32."""
+              im = Image.open(src)
+              arr = np.asarray(im.convert('RGBA') if im.mode in ('RGBA', 'LA')
+                               else im.convert('RGB'), dtype=np.uint8)
+              out = np.empty((arr.shape[0], arr.shape[1], 4), dtype=np.float32)
+              out[..., :3] = arr
+              out[..., 3] = 255.0
+              return out
+
+
+          def box_downscale(src: np.ndarray, div: int, normal_map: bool) -> np.ndarray:
+              """Exact mirror of downscaleBaked() in procedural_textures.cpp."""
+              H, W, _ = src.shape
+              assert H == 2048 and W == 2048 and H % div == 0 and W % div == 0
+              # div is a power of two -> 1/(div*div) is exact in float32, so
+              # the block sum is bit-identical to the C++ dy/dx accumulation.
+              s = src.reshape(H // div, div, W // div, div, 4).sum(
+                  axis=(1, 3), dtype=np.float32)
+              c = s * F32(1.0 / (div * div))
+              out = np.empty_like(c, dtype=np.uint8)
+              if normal_map:
+                  # Average tangent vectors then re-normalize: preserves unit
+                  # length and keeps meso + micro slope energy.
+                  nx = c[..., 0] * F32(1.0 / 127.5) - F32(1.0)
+                  ny = c[..., 1] * F32(1.0 / 127.5) - F32(1.0)
+                  nz = np.maximum(F32(0.12), c[..., 2] * F32(1.0 / 127.5) - F32(1.0))
+                  inv = F32(1.0) / np.sqrt(nx * nx + ny * ny + nz * nz)
+                  out[..., 0] = u8unit(nx * inv * F32(0.5) + F32(0.5))
+                  out[..., 1] = u8unit(ny * inv * F32(0.5) + F32(0.5))
+                  out[..., 2] = u8unit(nz * inv * F32(0.5) + F32(0.5))
+              else:
+                  out[..., 0] = u8c(c[..., 0])
+                  out[..., 1] = u8c(c[..., 1])
+                  out[..., 2] = u8c(c[..., 2])
+              out[..., 3] = 255
+              return out
+
+
+          def premul_ao(alb: np.ndarray, ao: np.ndarray) -> np.ndarray:
+              """Exact mirror of loadBakedImage() AO premul at full resolution."""
+              k = F32(0.72) + F32(0.28) * (ao[..., 0] * F32(1.0 / 255.0))
+              alb[..., 0] = u8c(alb[..., 0] * k)
+              alb[..., 1] = u8c(alb[..., 1] * k)
+              alb[..., 2] = u8c(alb[..., 2] * k)
+              return alb
+
+
+          def mobile_seam_check(dst: Path) -> None:
+              """Same wrap criterion as hypbr verify on the final mobile maps."""
+              for name in MAT:
+                  for f in ('albedo.png', 'normal.png', 'height.png'):
+                      x = np.asarray(Image.open(dst / name / f).convert('RGB'),
+                                     dtype=np.float32) / 255.0
+                      for axis in (0, 1):
+                          j = np.abs(x - np.roll(x, 1, axis=axis)).mean(
+                              axis=tuple(i for i in range(x.ndim) if i != axis))
+                          border, others = float(j[0]), j[1:]
+                          outlier = border / max(float(np.percentile(others, 99)), 1e-4)
+                          assert outlier <= 1.3 or border <= 1.5 / 255.0, (
+                              f'mobile seam on {name}/{f} axis={axis}: '
+                              f'border={border:.5f} outlier={outlier:.3f}')
+                  print(f'mobile seam ok: {name}', flush=True)
+
+
+          SRC = Path('assets/textures')
+          DST = Path('assets/textures_mobile')
+          for name in MAT:
+              src, dst = SRC / name, DST / name
+              dst.mkdir(parents=True, exist_ok=True)
+              maps = {f: rgba(src / f) for f in DIV}
+              # AO is premultiplied into albedo at FULL 2048 resolution before downscale.
+              premul_ao(maps['albedo.png'], maps['ao.png'])
+              for f, div in DIV.items():
+                  out = box_downscale(maps[f], div, normal_map=(f == 'normal.png'))
+                  mode = 'RGB' if f in ('albedo.png', 'normal.png') else 'L'
+                  Image.fromarray(out[..., 0] if mode == 'L' else out[..., :3], mode).save(
+                      dst / f, optimize=True)
+                  print(f'{name}/{f}: {out.shape[1]}x{out.shape[0]} '
+                        f'{(dst / f).stat().st_size} bytes', flush=True)
+          mobile_seam_check(DST)
+
+          PY
+          du -sh assets/textures_mobile
       - uses: actions/upload-artifact@v4
         with:
           name: pbr-textures-2048
           path: assets/textures/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pbr-textures-mobile
+          path: assets/textures_mobile/

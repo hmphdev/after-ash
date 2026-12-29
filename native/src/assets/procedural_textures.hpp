@@ -52,12 +52,13 @@ struct ProceduralTextures {
 };
 ProceduralTextures generateProceduralTextures(uint64_t seed);
 
-/* Baked PBR asset loading (2048 hypbr + layered micro-detail in
-   assets/textures/<name>/). Desktop loads full 2048; Android downsamples on
-   load to 1024 albedo / 512 normal / 256 height+roughness+AO (~38 MiB GPU).
-   On Android call setTextureAssetManager() once with the AAssetManager* from
+/* Baked PBR asset loading (2048 hypbr + layered micro-detail). Desktop loads
+   full 2048 from assets/textures/<name>/; Android loads the pre-baked lean tier
+   from assets/textures_mobile/<name>/ (1024 albedo / 512 normal / 256 aux,
+   ~38 MiB GPU) with no runtime downscale. On Android call
+   setTextureAssetManager() once with the AAssetManager* from
    AAssetManager_fromJava before World::init; on desktop the loader resolves
-   assets/textures relative to CWD, the executable, or setTextureBaseDir().
+   assets relative to CWD, the executable, or setTextureBaseDir().
    Missing or unreadable sets leave the seeded generators in place. */
 void setTextureAssetManager(void* assetManager);
 void setTextureBaseDir(const std::string& baseDir);
