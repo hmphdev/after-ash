@@ -135,6 +135,7 @@ struct Renderer {
      0 = off (bit-identical to v17); coordinator sets ~0.45 (ridge lamp) ..
      0.8 (courtyard fire) and projects the light position to screen UV. */
   float godRayStrength = 0.f;
+  float godRaysScale = 1.f;      /* w15-perf: Android default 0 (v18 extra) */
   float godRayScreenU = 0.5f, godRayScreenV = 0.7f; /* GL UV: (0,0)=bottom-left */
   Vec3 godRayTint{1.0f, 0.62f, 0.30f};              /* warm courtyard fire */
   unsigned progGodOcc = 0, progGodBlur = 0;

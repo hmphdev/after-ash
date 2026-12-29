@@ -987,10 +987,12 @@ void main(){
     if(smoothstep(0.0, clamp(uSoftFeather, 0.10, 0.60), core) < dither12(gl_FragCoord.xy)) discard;
   }
   highp vec3 camVec = uCamPos - vWorldPos;
-  highp float camDist = sqrt(dot(camVec, camVec));
+  highp float camD2 = dot(camVec, camVec);
+  highp float invCamDist = inversesqrt(camD2);
+  highp float camDist = camD2 * invCamDist;
   vec3 N0 = normalize(vNormal);
   if(!gl_FrontFacing) N0 = -N0;
-  vec3 V = normalize(camVec);
+  vec3 V = camVec * invCamDist;
   /* Derivative cotangent frame lifted from ashfall-native shaders.h:497-509
      (author's prior project; identical to three.js r180 MIT
      normalmap_pars_fragment.glsl.js getTangentFrame). Evaluated ONLY when
@@ -999,14 +1001,15 @@ void main(){
   mediump vec3 B = vec3(0.0, 1.0, 0.0);
   bool nearRelief = (uHasHeight > 0.5 && uParallaxScale > 0.0 && camDist < 8.0);
   if(uHasNormal > 0.5 || nearRelief){
-    highp vec3 dp1 = dFdx(vWorldPos), dp2 = dFdy(vWorldPos);
-    highp vec2 duv1 = dFdx(vUv), duv2 = dFdy(vUv);
-    highp vec3 dp2perp = cross(dp2, N0), dp1perp = cross(N0, dp1);
-    highp vec3 t = dp2perp * duv1.x + dp1perp * duv2.x;
-    highp vec3 b = dp2perp * duv1.y + dp1perp * duv2.y;
-    highp float m = max(dot(t, t), dot(b, b));
-    if(m > 1e-20){
-      highp float inv = inversesqrt(m);
+    /* w15-perf: fp16 cotangent frame (Adreno 610 half-rate highp ALU). */
+    mediump vec3 dp1 = dFdx(vWorldPos), dp2 = dFdy(vWorldPos);
+    mediump vec2 duv1 = dFdx(vUv), duv2 = dFdy(vUv);
+    mediump vec3 dp2perp = cross(dp2, N0), dp1perp = cross(N0, dp1);
+    mediump vec3 t = dp2perp * duv1.x + dp1perp * duv2.x;
+    mediump vec3 b = dp2perp * duv1.y + dp1perp * duv2.y;
+    mediump float m = max(dot(t, t), dot(b, b));
+    if(m > 1e-10){
+      mediump float inv = inversesqrt(m);
       T = t * inv; B = b * inv;
     }
   }
@@ -2136,7 +2139,9 @@ unsigned uploadTexture(const Image& img, bool srgb){
     }
     if(maxAniso > 1.f){
 #ifdef __ANDROID__
-      const float want = 4.f;
+      /* w15-perf: 1x aniso on Adreno 610 — oblique ground/stone planes
+         dominate the courtyard and 4x aniso multiplied their texel fetches. */
+      const float want = 1.f;
 #else
       const float want = 16.f;
 #endif
@@ -2325,6 +2330,7 @@ bool Renderer::init(std::string* err){
   fogStrength   = w14Prop("debug.afterash.fog", 1.0f, 0.f, 2.f);
   fogDensityScale = w14Prop("debug.afterash.fog_dens", 0.55f, 0.f, 3.f);
   fogFalloff    = w14Prop("debug.afterash.fog_falloff", 0.04f, 0.f, 1.f);
+  godRaysScale  = w14Prop("debug.afterash.godrays", 0.f, 0.f, 1.f);
 #else
   gtao.setStrength(1.f);
   aoStrength    = w14Env("AA_AO", 0.85f);
@@ -2680,7 +2686,7 @@ void Renderer::setAurora(float strength){
 
 void Renderer::setGodRays(float strength){
   /* No GL calls: drawPost uploads uGodRay from godRayStrength. */
-  godRayStrength = strength > 0.f ? strength : 0.f;
+  godRayStrength = strength > 0.f ? strength * godRaysScale : 0.f;
 }
 
 void Renderer::setGodRayScreenPos(float u, float v){
