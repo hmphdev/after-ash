@@ -194,7 +194,26 @@ float softPatchAlpha(){
 vec3 directLight(vec3 L, vec3 radiance, vec3 N, vec3 V,
                  vec3 albedo, float roughness, float metallic, vec3 F0,
                  float specMul){
-  float ndl = dot(N, L);
+)GLSL"
+#ifdef __ANDROID__
+  + R"GLSL(
+  /* Android fast path: Lambert + capped Blinn-Phong (pow 16) instead of
+     GGX D/G/F and snow half-Lambert/subsurface/rim. */
+  float ndl = max(dot(N, L), 0.0);
+  if(ndl <= 0.0) return vec3(0.0);
+  vec3 kd = (vec3(1.0) - F0) * (1.0 - metallic);
+  vec3 col = (kd * albedo / PI) * radiance * ndl;
+  if(roughness < 0.95){
+    vec3 H = normalize(L + V);
+    vec3 Fspec = mix(vec3(0.04), albedo, metallic);
+    float spec = min(pow(max(dot(N, H), 0.0), 16.0)
+                     * (1.0 - roughness) * 2.0, 0.5);
+    col += Fspec * spec * specMul * radiance * ndl;
+  }
+  return col;
+)GLSL"
+#else
+  + R"GLSL(  float ndl = dot(N, L);
   bool snow = isSnowMaterial();
   /* Half-Lambert wrap (snow only): light bleeds past the terminator so
      curved drifts roll smoothly. Non-snow keeps the raw ndl<=0 cutoff. */
@@ -229,7 +248,9 @@ vec3 directLight(vec3 L, vec3 radiance, vec3 N, vec3 V,
     return diffuse + spec*radiance*ndlSpec + rim;
   }
   return (kd*albedo/PI + spec) * radiance * ndl;
-}
+)GLSL"
+#endif
+  + R"GLSL(}
 /* Deterministic per-cell hash (no texture): fract(sin(dot(...))*big).
    Offsets decorrelate the channels. Cell coords stay moderate near the
    origin; distant cells rely on fract() only — precision is acceptable
@@ -329,18 +350,11 @@ float shadowVisibility(vec3 worldPos, vec3 nrm){
   float wsum = 0.0;
 )GLSL"
 #ifdef __ANDROID__
-  /* Mobile tier: 3x3 tent PCF (9 taps, weights 2-|i|) instead of 5x5 (25);
-     combined with the 512^2 moon map this cuts shadow traffic ~7x. */
+  /* Android fast path: single shadow-map tap, no PCF loop. Keeps the moon
+     shadow silhouettes while cutting 9 texture fetches to 1 per fragment. */
   + R"GLSL(
-  for(int ix=-1; ix<=1; ix++){
-    float wx = 2.0 - abs(float(ix));
-    for(int iy=-1; iy<=1; iy++){
-      float w = wx * (2.0 - abs(float(iy)));
-      float d = texture(uShadowMap, clamp(uvz.xy + vec2(float(ix), float(iy))*tx, 0.0, 1.0)).x;
-      vis += w * ((z > d) ? 0.0 : 1.0);
-      wsum += w;
-    }
-  }
+  float d = texture(uShadowMap, clamp(uvz.xy, 0.0, 1.0)).x;
+  return (z > d) ? 0.0 : 1.0;
 )GLSL"
 #else
   + R"GLSL(  for(int ix=-2; ix<=2; ix++){
@@ -379,7 +393,15 @@ float fireVisibility(vec3 worldPos, vec3 nrm){
      ~17mm at 3m, so this bias is ~0.3-1.6mm on ground and ~5-21mm high up. */
   float bias = clamp(0.0003 + 0.0012*slope, 0.0, 0.004);
   float z = uvz.z - bias;
-  vec2 tx = vec2(uFireShadowTexel) * 1.35;
+)GLSL"
+#ifdef __ANDROID__
+  /* Android fast path: 1-tap fire shadow (radial shadow fan stays visible). */
+  + R"GLSL(
+  float sd = texture(uFireShadowMap, clamp(uvz.xy, 0.0, 1.0)).x;
+  return (z > sd) ? 0.0 : 1.0;
+)GLSL"
+#else
+  + R"GLSL(  vec2 tx = vec2(uFireShadowTexel) * 1.35;
   float vis = 0.0;
   float wsum = 0.0;
   for(int ix=-1; ix<=1; ix++){
@@ -392,7 +414,9 @@ float fireVisibility(vec3 worldPos, vec3 nrm){
     }
   }
   return vis / wsum;
-}
+)GLSL"
+#endif
+  + R"GLSL(}
 void main(){
   vec3 N0 = normalize(vNormal);
   if(!gl_FrontFacing) N0 = -N0;
@@ -469,7 +493,17 @@ void main(){
     nmap.xy *= uNormalScale;
     if(hasTB) N = perturbNormal(N, nmap, T, B);
   }
-  /* FBM snow/ground detail (snow mat4 sparkle=1 and ground mat0
+)GLSL"
+#ifdef __ANDROID__
+  /* Android fast path: 1 sin-hash for subtle albedo variation, no 3x snowFBM
+     gradient and no 3x snowValueNoise micro-relief normal perturbation. */
+  + R"GLSL(
+  float snowDetail = max(step(0.001, uSnowSparkle), uUseSnowMask);
+  if(snowDetail > 0.5)
+    albedo *= 0.965 + 0.07 * snowHash(floor(vWorldPos.xz * 3.1));
+)GLSL"
+#else
+  + R"GLSL(  /* FBM snow/ground detail (snow mat4 sparkle=1 and ground mat0
      useSnowMask=1; stone/rock unaffected). Insertion point: AFTER the
      mask compositing above and AFTER normal-map perturb, so the wrapped
      snow diffuse picks up the perturbed N. Three FBM evaluations
@@ -502,7 +536,9 @@ void main(){
     N = normalize(N - micro * 0.06);
     albedo *= (0.975 + 0.05*g0);
   }
-  /* Crevice AO from height: darkens albedo in mortar seams (affecting both
+)GLSL"
+#endif
+  + R"GLSL(  /* Crevice AO from height: darkens albedo in mortar seams (affecting both
      direct and ambient) and is multiplied into hemi below. */
   albedo *= mix(0.82, 1.0, creviceAO);
   /* v16 cold ambient grounding (soft ground snow patches only): multiply
@@ -528,12 +564,22 @@ void main(){
   float moonVis = shadowVisibility(vWorldPos, N);
   col += directLight(uMoonDir, uMoonColor*uMoonIntensity*PI,
                      N, V, albedo, roughness, metallic, F0, 1.0) * moonVis;
-  if(isSnowMaterial()){
+)GLSL"
+#ifdef __ANDROID__
+  /* Android: keep the cheap blue hemi shadow tint, skip snowScatter. */
+  + R"GLSL(
+  if(isSnowMaterial())
+    col += hemi * vec3(0.06, 0.09, 0.16) * (1.0 - moonVis);
+)GLSL"
+#else
+  + R"GLSL(  if(isSnowMaterial()){
     col += snowScatter(uMoonDir, uMoonColor*uMoonIntensity*PI, N, albedo) * moonVis;
     /* Cool blue-grey subsurface scatter in moon-shadowed snow troughs. */
     col += hemi * vec3(0.06, 0.09, 0.16) * (1.0 - moonVis);
   }
-  for(int i=0;i<4;i++){
+)GLSL"
+#endif
+  + R"GLSL(  for(int i=0;i<4;i++){
     if(i >= uPointCount) break;
     float inten = uPointIntensity[i];
     if(inten <= 0.0) continue;
@@ -573,11 +619,15 @@ void main(){
     if(i == 0)
       col += uPointColor[i] * att * albedo * max(dot(N, Lp/d), 0.0)
            * vis * 2.0 * smoothstep(0.55, 0.92, N.y);
-    if(isSnowMaterial()){
+)GLSL"
+#ifndef __ANDROID__
+  + R"GLSL(    if(isSnowMaterial()){
       col += min(snowScatter(Lp/d, uPointColor[i]*att*PI, N, albedo) * vis,
                  vec3(0.20));
     }
-    /* v20 shadow- and albedo-weighted fire in-scatter (point slot 0 only),
+)GLSL"
+#endif
+  + R"GLSL(    /* v20 shadow- and albedo-weighted fire in-scatter (point slot 0 only),
        plus v21 wide upward-ground warm bounce: the old unshadowed
        albedo-independent 0.025 wash orange-washed dark charcoal cloth/skin.
        Upright faces now get only 0.008 * vis, further weighted by albedo
@@ -1505,6 +1555,8 @@ struct Timing {
   int frames = 0;
   double moonShadowMs = 0.0, solidSubmitMs = 0.0, sceneMs = 0.0;
   double godRaysMs = 0.0, postMs = 0.0;
+  double solidDrawMs = 0.0, spriteDrawMs = 0.0, frameSolidMs = 0.0;
+  bool solidTimed = false;
   Clock::time_point sceneStart, shadowStart, solidStart, godStart, postStart;
 };
 Timing gTiming;
@@ -1967,6 +2019,8 @@ void Renderer::clear(const Vec3& color, float exposure) const{
 void Renderer::beginFrame(const Mat4& viewProj, const Lights& lights){
 #ifdef __ANDROID__
   gTiming.sceneStart = Timing::Clock::now();
+  gTiming.solidTimed = false;
+  gTiming.frameSolidMs = 0.0;
 #endif
   frameViewProj = viewProj;
   frustumValid = extractFrustumPlanes(viewProj, frustumPlanes);
@@ -1987,6 +2041,10 @@ void Renderer::beginFrame(const Mat4& viewProj, const Lights& lights){
   int pc = lights.pointCount;
   if(pc < 0) pc = 0;
   if(pc > 4) pc = 4;
+#ifdef __ANDROID__
+  /* Android fast path: cap dynamic point lights at 2 in the solid shader. */
+  if(pc > 2) pc = 2;
+#endif
   cachedFireIntensity = (pc > 0) ? lights.points[0].intensity : 0.f;
   float ptPos[12] = {0};
   float ptCol[12] = {0};
@@ -2363,7 +2421,13 @@ void Renderer::drawPost(float time, float vignette, float grain, float bloom, fl
   /* Force all preceding scene/particle draws to finish, then measure post
      separately with its own glFinish(). Log once per ~30 frames. */
   glFinish();
-  gTiming.sceneMs += Timing::ms(gTiming.sceneStart, Timing::Clock::now());
+  double sceneThis = Timing::ms(gTiming.sceneStart, Timing::Clock::now());
+  gTiming.sceneMs += sceneThis;
+  /* Split scene into solid (moon shadow + solid geometry, timed at the first
+     drawSpriteRoll) vs sprites/particles (the remainder up to drawPost). */
+  double solidThis = gTiming.solidTimed ? gTiming.frameSolidMs : sceneThis;
+  gTiming.solidDrawMs += solidThis;
+  gTiming.spriteDrawMs += (sceneThis - solidThis);
   gTiming.postStart = Timing::Clock::now();
 #endif
   if(!postTex || postTexW != W || postTexH != H){
@@ -2457,11 +2521,13 @@ void Renderer::drawPost(float time, float vignette, float grain, float bloom, fl
   gTiming.postMs += Timing::ms(gTiming.postStart, Timing::Clock::now());
   if(++gTiming.frames >= 30){
     double n = (double)gTiming.frames;
-    AA_LOGI("gpu moonShadowMs %.1f solidSubmitMs %.1f sceneMs %.1f godRaysMs %.1f postMs %.1f",
+    AA_LOGI("gpu moonShadowMs %.1f solidSubmitMs %.1f sceneMs %.1f solidDrawMs %.1f spriteDrawMs %.1f godRaysMs %.1f postMs %.1f",
             gTiming.moonShadowMs/n, gTiming.solidSubmitMs/n,
-            gTiming.sceneMs/n, gTiming.godRaysMs/n, gTiming.postMs/n);
+            gTiming.sceneMs/n, gTiming.solidDrawMs/n, gTiming.spriteDrawMs/n,
+            gTiming.godRaysMs/n, gTiming.postMs/n);
     gTiming.frames = 0;
     gTiming.moonShadowMs = gTiming.solidSubmitMs = gTiming.sceneMs = 0.0;
+    gTiming.solidDrawMs = gTiming.spriteDrawMs = 0.0;
     gTiming.godRaysMs = gTiming.postMs = 0.0;
   }
 #endif
@@ -2475,6 +2541,15 @@ void Renderer::drawSprite(const GpuMesh& quad, const Vec3& center, float sizeX, 
 void Renderer::drawSpriteRoll(const GpuMesh& quad, const Vec3& center, float sizeX, float sizeY,
                               const Vec3& tint, float opacity, unsigned tex, float rollRad){
   if(!quad.valid() || !progSprite) return;
+#ifdef __ANDROID__
+  /* First sprite of the frame: drain GPU so solidDrawMs = moon shadow +
+     all solid geometry before any billboard/particle draws. */
+  if(!gTiming.solidTimed){
+    glFinish();
+    gTiming.frameSolidMs = Timing::ms(gTiming.sceneStart, Timing::Clock::now());
+    gTiming.solidTimed = true;
+  }
+#endif
   const SpriteLocs& X = gSpriteLocs;
   glUseProgram(progSprite);
   glUniform3f(X.center, center.x, center.y, center.z);

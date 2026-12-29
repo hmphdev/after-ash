@@ -10,19 +10,22 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <string>
+#include <sys/system_properties.h>
 
 #include "game/world.hpp"
 
 #define AA_LOGI(...) __android_log_print(ANDROID_LOG_INFO, "AfterAsh", __VA_ARGS__)
 #define AA_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "AfterAsh", __VA_ARGS__)
 
-/* Mobile quality tier: render the exact 16:9 lookdev pixel grid offscreen
-   (768x432 = 331k shaded px) and bilinearly blit to the full display.
-   On a 2340x1080 display this is 7.6x fewer shaded fragments than the
-   desktop-resolution path while preserving the chunky lookdev look. */
-constexpr int AA_FBO_W = 768;
-constexpr int AA_FBO_H = 432;
+/* Mobile quality tier: render a 16:9 offscreen grid and bilinearly blit to
+   the full display. Default 640x360 (230k shaded px, 44% fewer fragments than
+   768x432); override width at runtime via
+   `adb shell setprop debug.afterash.fbo_w 512` (clamp 320..1024,
+   height = w*9/16) with no rebuild or app restart. */
+constexpr int AA_FBO_W = 640;
+constexpr int AA_FBO_H = 360;
 
 namespace {
 
@@ -30,6 +33,33 @@ aa::World* g_world = nullptr;
 uint64_t g_seed = 12345;
 int g_viewW = 768, g_viewH = 432;   /* display / blit viewport */
 int g_fboW = AA_FBO_W, g_fboH = AA_FBO_H; /* offscreen World FBO */
+
+int fboWidthFromProp() {
+  char buf[PROPERTY_VALUE_MAX] = {0};
+  if (__system_property_get("debug.afterash.fbo_w", buf) > 0) {
+    char* end = nullptr;
+    long w = std::strtol(buf, &end, 10);
+    if (end && end != buf && *end == '\0' && w >= 320 && w <= 1024)
+      return (int)w;
+  }
+  return AA_FBO_W;
+}
+
+/* Re-read the property and apply a live FBO resize when it changed. */
+bool refreshFboSize() {
+  int w = fboWidthFromProp();
+  int h = w * 9 / 16;
+  if (w == g_fboW && h == g_fboH) return false;
+  g_fboW = w;
+  g_fboH = h;
+  if (g_world) {
+    g_world->W = w;
+    g_world->H = h;
+    g_world->gl.resize(w, h);
+  }
+  AA_LOGI("FBO property -> %dx%d", g_fboW, g_fboH);
+  return true;
+}
 
 /* Fullscreen blit (engine FBO colorTex -> GLSurfaceView default framebuffer). */
 EGLContext g_blitContext = EGL_NO_CONTEXT;
@@ -128,6 +158,7 @@ bool ensureBlit() {
 bool initWorld(int w, int h, bool ridge) {
   g_viewW = std::max(1, w);
   g_viewH = std::max(1, h);
+  refreshFboSize();
   EGLContext cur = eglGetCurrentContext();
   if (g_world) {
     /* Only delete GL objects if the owning context is still current. */
@@ -169,6 +200,7 @@ Java_com_hmphdev_afterash_NativeEngine_nativeStep(JNIEnv*, jclass,
                                                   jfloat moveZ, jboolean lampOn,
                                                   jboolean ridgeMode) {
   if (!g_world) return;
+  refreshFboSize();
   float dt = std::clamp(dtSec, 0.0001f, 0.05f);
   bool ridge = ridgeMode == JNI_TRUE;
   if (ridge != g_world->ridgeMode) {
@@ -272,6 +304,7 @@ Java_com_hmphdev_afterash_NativeEngine_nativeResize(JNIEnv*, jclass,
                                                     jint w, jint h) {
   g_viewW = std::max(1, w);
   g_viewH = std::max(1, h);
+  refreshFboSize();
   /* Never resize the World FBO to display size; keep the capped lookdev grid
      (HeadlessGL::resize is a no-op when dimensions are unchanged). */
   if (g_world) g_world->gl.resize(g_fboW, g_fboH);
