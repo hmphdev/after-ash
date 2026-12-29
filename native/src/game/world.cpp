@@ -61,9 +61,25 @@ float fxRateFromProp() {
   }
   return kAndroidFxRate;
 }
+/* w14-fire: calm the 60 fps Android fire pulse. Scopes only oscillating
+   flame/light terms, never the base intensity, warm bounce or gust response.
+   `adb shell setprop debug.afterash.fire_flicker 0.25` (clamp 0..1; 0=steady). */
+constexpr float kAndroidFireFlicker = 0.25f;
+float fireFlickerFromProp() {
+  char buf[128] = {0};
+  if (__system_property_get("debug.afterash.fire_flicker", buf) > 0) {
+    char* end = nullptr;
+    float f = std::strtof(buf, &end);
+    if (end && end != buf && *end == '\0' && f >= 0.f && f <= 1.f)
+      return f;
+  }
+  return kAndroidFireFlicker;
+}
+float gFireFlicker = kAndroidFireFlicker;
 }
 #else
 constexpr float fxRateFromProp() { return 1.0f; }
+constexpr float gFireFlicker = 1.0f;
 #endif
 
 /* v18 god-ray source projection: map a world point to GL screen UV
@@ -660,17 +676,17 @@ void World::drawFlames(float t, float flick, float g){
 #endif
   for(int i=0;i<nMain;i++){
     float ph = (float)i*1.7f;
-    float sc = defs[i].s * (1.f + std::sin(t*9.f+ph)*.18f + flick*.1f - g*.1f);
-    Vec3 c = Vec3{env.firePos.x + std::sin(t*7.f+ph)*.02f, defs[i].y + std::sin(t*7.f+ph)*.03f, env.firePos.z};
+    float sc = defs[i].s * (1.f + std::sin(t*9.f+ph)*.18f*gFireFlicker + flick*.1f*gFireFlicker - g*.1f);
+    Vec3 c = Vec3{env.firePos.x + std::sin(t*7.f+ph)*.02f*gFireFlicker, defs[i].y + std::sin(t*7.f+ph)*.03f*gFireFlicker, env.firePos.z};
     renderer.drawSprite(quadMesh, c, sc, sc*1.45f, defs[i].tint, defs[i].op, flameTexId);
   }
   /* 2 hot-core tongues (0.12-0.22m): extra HDR punch for a >=300px >=220 core */
   for(int i=0;i<nCore;i++){
     float ph = 5.3f + (float)i*2.1f;
-    float sc = (i==0 ? .22f : .12f) * (1.f + std::sin(t*11.f+ph)*.20f + flick*.12f);
-    Vec3 c{ env.firePos.x + std::sin(t*8.f+ph)*.035f,
-            .46f + (float)i*.055f + std::sin(t*9.f+ph)*.025f,
-            env.firePos.z + std::cos(t*7.f+ph)*.03f };
+    float sc = (i==0 ? .22f : .12f) * (1.f + std::sin(t*11.f+ph)*.20f*gFireFlicker + flick*.12f*gFireFlicker);
+    Vec3 c{ env.firePos.x + std::sin(t*8.f+ph)*.035f*gFireFlicker,
+            .46f + (float)i*.055f + std::sin(t*9.f+ph)*.025f*gFireFlicker,
+            env.firePos.z + std::cos(t*7.f+ph)*.03f*gFireFlicker };
     renderer.drawSprite(quadMesh, c, sc, sc*1.60f, {3.8f,2.20f,.85f}, .95f, flameTexId);
   }
   /* 2 gust-leaning licking tongues: roll toward projected wind (+X/-Z, down) */
@@ -680,10 +696,10 @@ void World::drawFlames(float t, float flick, float g){
     float leanRoll = std::atan2(wind3.dot(camUp), wind3.dot(camRight)) * (0.35f + g*.45f);
     for(int i=0;i<nLick;i++){
       float ph = 3.1f + (float)i*2.7f;
-      float sc = (.30f + .12f*std::sin(t*8.f+ph)) * (1.f + g*.25f);
-      Vec3 c{ env.firePos.x + .06f + std::sin(t*9.f+ph)*.04f + g*.10f,
-              .48f + .04f*(float)i + std::cos(t*10.f+ph)*.03f,
-              env.firePos.z + std::cos(t*6.f+ph)*.04f };
+      float sc = (.30f + .12f*std::sin(t*8.f+ph)*gFireFlicker) * (1.f + g*.25f);
+      Vec3 c{ env.firePos.x + .06f + std::sin(t*9.f+ph)*.04f*gFireFlicker + g*.10f,
+              .48f + .04f*(float)i + std::cos(t*10.f+ph)*.03f*gFireFlicker,
+              env.firePos.z + std::cos(t*6.f+ph)*.04f*gFireFlicker };
       renderer.drawSpriteRoll(quadMesh, c, sc*.75f, sc*1.35f, {2.38f,1.15f,.32f}, .80f - g*.12f, flameTexId, leanRoll);
     }
   }
@@ -693,11 +709,11 @@ void World::drawFlames(float t, float flick, float g){
   if(!glowTexId) glowTexId = uploadTexture(tex.glow, true); /* member, set in init */
   Mat4 gmIn = Mat4::fromTRS({env.firePos.x, .03f, env.firePos.z}, { -3.14159265f/2.f,0,0 }, {.30f,.30f,.30f});
   Material em; em.map=glowTexId; em.hasMap=true; em.additive=true;
-  em.opacity = .20f + flick*.035f + warm*.06f;
+  em.opacity = .20f + flick*.035f*gFireFlicker + warm*.06f;
   em.albedoTint = {2.2f,.95f,.28f};
   renderer.drawSolid(discMesh, gmIn, em);
   Mat4 gmOut = Mat4::fromTRS({env.firePos.x, .025f, env.firePos.z}, { -3.14159265f/2.f,0,0 }, {.9333f,.9333f,.9333f});
-  em.opacity = .07f + flick*.02f + warm*.03f;
+  em.opacity = .07f + flick*.02f*gFireFlicker + warm*.03f;
   em.albedoTint = {1.8f,.62f,.16f};
   renderer.drawSolid(discMesh, gmOut, em);
 }
@@ -992,18 +1008,32 @@ void World::stepAndDraw(float dt){
   float t = simTime;
   float g = gust;
   const float fxT = t * fxRateFromProp(); /* fire/particle FX clock only */
+#ifdef __ANDROID__
+  gFireFlicker = fireFlickerFromProp();
+  /* w14-fire: slow 2-sine organic breath (strobe fix also needs a static
+     fire light below, so the 1-tap 16-bit fire shadow compare never snaps). */
+  float flick = std::sin(fxT*3.1f)*.65f + std::sin(fxT*5.7f+1.7f)*.35f;
+#else
   float flick = std::sin(fxT*11.3f)*.5f + std::sin(fxT*23.7f+1.7f)*.3f + std::sin(fxT*5.1f)*.2f;
-  /* fire light slot 0 */
+#endif
+  /* fire light slot 0: static position on Android — w13-sprites caches the
+     shadow depth passes behind AndroidShadowGate, so a jittering light against
+     a 256^2 1-tap 16-bit sampler2DShadow makes the radial palisade fan pop
+     on/off discontinuously. Desktop keeps its original jitter. */
+#ifdef __ANDROID__
+  lights.points[0].pos = {env.firePos.x, .75f, env.firePos.z};
+#else
   lights.points[0].pos = {env.firePos.x + std::sin(fxT*7.f)*.03f, .75f+flick*.02f, env.firePos.z + std::cos(fxT*6.f)*.03f};
+#endif
   /* v14: tighten v13's range 6.8 -> 5.2 (init) while raising base 6.5 ->
      7.2 (cap 8.5) so warm concentrates near the brazier and the outer
      courtyard ground fades back to blue-slate; flame core tints unchanged. */
-  lights.points[0].intensity = std::min(8.5f, std::max(2.f, 7.2f + flick*1.8f - g*1.8f + warm*2.0f));
+  lights.points[0].intensity = std::min(8.5f, std::max(2.f, 7.2f + flick*(1.8f*gFireFlicker) - g*1.8f + warm*2.0f));
   if(ridgeMode) lights.points[0].intensity = 0.f;
   /* v13 slot 1: low warm bounce tightened 3.5 -> 1.2 (flick .9 -> .3,
      gust .8 -> .3, warm 1.1 -> .4; range 3.8), flicker-synced */
   if(!ridgeMode){
-    lights.points[1].intensity = std::max(.6f, 1.2f + flick*0.3f - g*0.3f + warm*0.4f);
+    lights.points[1].intensity = std::max(.6f, 1.2f + flick*(0.3f*gFireFlicker) - g*0.3f + warm*0.4f);
   }
   /* w25: ridge fog trimmed {0.018,.026,.040} to hold lower-band L ~38 with
      the lifted rock tint; courtyard fog B .058->.068 and sky B .042->.048
@@ -1127,11 +1157,11 @@ void World::stepAndDraw(float dt){
      depth target with its own saved viewport/FBO, so the moon pass below is
      undisturbed. Courtyard only (ridge mode sets points[0].intensity=0).
      Runs BEFORE beginFrame/clear; needs no camera state. */
-  if(!ridgeMode && lights.pointCount > 0 && lights.points[0].intensity > 0.f
-#ifdef __ANDROID__
-     && shadowDue
-#endif
-     ){
+  /* w14-fire: on Android run the fire shadow pass every frame despite the
+     cached moon pass (256^2 depth is cheap). The static fire light gives a
+     constant fireVP, so the radial shadow fan never snaps with gate cadence,
+     while the moving heroine's fire shadow stays in sync each frame. */
+  if(!ridgeMode && lights.pointCount > 0 && lights.points[0].intensity > 0.f){
     Vec3 eye = lights.points[0].pos;
     Vec3 target{env.firePos.x, 0.f, env.firePos.z};
     Mat4 fireVP = Mat4::perspective(158.f*3.14159265f/180.f, 1.f, 0.06f, 9.f)
