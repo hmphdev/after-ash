@@ -35,7 +35,7 @@ int g_viewW = 768, g_viewH = 432;   /* display / blit viewport */
 int g_fboW = AA_FBO_W, g_fboH = AA_FBO_H; /* offscreen World FBO */
 
 int fboWidthFromProp() {
-  char buf[PROPERTY_VALUE_MAX] = {0};
+  char buf[128] = {0};
   if (__system_property_get("debug.afterash.fbo_w", buf) > 0) {
     char* end = nullptr;
     long w = std::strtol(buf, &end, 10);
