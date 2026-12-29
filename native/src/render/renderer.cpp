@@ -778,7 +778,7 @@ void main(){
     /* Cyan-teal linear sheen (G/B = 0.92, Fresnel-boosted) so ice facets
        satisfy strict-cyan G>1.25R && B>1.4R && G>0.85B after ACES +
        split-tone grade, instead of reading blue-dominant. */
-    col += vec3(0.018, 0.115, 0.125) * (0.50 + 0.70*fres);
+    col += vec3(0.014, 0.078, 0.090) * (0.50 + 0.70*fres);
   }
   /* v20 charcoal moon rim: in the fire courtyard only (point slot 0 active,
      so ridge is bit-identical), dark upright cloth/skin gets a restrained

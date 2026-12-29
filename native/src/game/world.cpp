@@ -212,7 +212,7 @@ bool World::init(int w, int h, uint64_t seed_, std::string* err, bool ridge) {
   materials[4].map=snowMap; materials[4].normal=snowN; materials[4].rough=snowR;
   materials[4].hasMap=materials[4].hasNormal=materials[4].hasRough=true;
   /* raw linear, NOT L(): snow albedo already decodes ~(0.65,0.72,0.83) linear */
-  materials[4].albedoTint=ridgeMode ? Vec3{0.90f,0.96f,1.10f} : Vec3{0.85f,0.90f,1.0f}; materials[4].normalScale=1.0f;
+  materials[4].albedoTint=ridgeMode ? Vec3{0.78f,0.82f,0.90f} : Vec3{0.85f,0.90f,1.0f}; materials[4].normalScale=1.0f;
   materials[4].metallic=0.f; materials[4].snowSparkle=1.0f;
   /* 5 wood — bark/rough-hewn timber (snow-tree bark halves use mat 5/6 too).
      v15c: raw LINEAR bark tints (1.6-2.8x brighter in linear than the old
@@ -292,7 +292,7 @@ bool World::init(int w, int h, uint64_t seed_, std::string* err, bool ridge) {
     /* v12 cyan recalibration: iceAlbedo has G/B ~0.791 (blue-dominant);
        tint G/B ~1.29 -> linear G/B ~1.02 so ice reads strict cyan
        (G>1.25R, B>1.4R, G>0.85B) instead of pure blue. */
-    m.albedoTint=ridgeMode ? Vec3{0.032f,0.205f,0.160f} : Vec3{0.042f,0.265f,0.205f}; m.normalScale=1.6f;
+    m.albedoTint=ridgeMode ? Vec3{0.028f,0.150f,0.122f} : Vec3{0.042f,0.265f,0.205f}; m.normalScale=1.6f;
     m.roughness=.22f; m.metallic=0.f; m.doubleSide=true; m.iceSheen=1.0f;
     materials.push_back(m);
   }
@@ -375,8 +375,8 @@ bool World::init(int w, int h, uint64_t seed_, std::string* err, bool ridge) {
   const int coneCount = 120;
   const int emberCount = 40;
 #else
-  const int snowCount = ridgeMode ? 6600 : 2400;
-  const int coneCount = 420;
+  const int snowCount = ridgeMode ? 22000 : 2400;
+  const int coneCount = ridgeMode ? 700 : 420;
   const int emberCount = 110;
 #endif
   snow.reserve(snowCount);
@@ -765,16 +765,16 @@ void World::drawLampCones(float t){
   {
     Vec3 facing{-std::sin(heroYaw), 0, -std::cos(heroYaw)};
     Vec3 lampPos = heroPos + facing*.18f + Vec3{0, 1.58f, 0};
-    Vec3 dir = (facing + Vec3{0, -.70f, 0}).normalized();
+    Vec3 dir = (facing + Vec3{0, -.85f, 0}).normalized();
     for(int s=0;s<STEPS;s++){
-      float d = 0.8f + (7.0f-0.8f) * (float)s/(float)(STEPS-1);
+      float d = 0.4f + (5.0f-0.4f) * (float)s/(float)(STEPS-1);
       float u = (float)s/(float)(STEPS-1);
       Vec3 c = lampPos + dir*d;
-      /* w15-instagram-look: broad soft warm haze over a 7.0m throw so the
+      /* w15-instagram-look: broad soft warm haze over a 5.0m throw so the
          focused beam reads like ref2's billowing oasis instead of a hard slab. */
-      float size = 0.60f + d*0.75f;
-      float coreW = 1.05f - 0.25f*u;
-      float op = .070f * std::exp(-d/3.6f) * coreW;
+      float size = 1.10f + d*0.90f;
+      float coreW = 1.10f - 0.28f*u;
+      float op = .055f * std::exp(-d/2.8f) * coreW;
       op *= 0.92f + 0.08f*std::sin(t*23.f + (float)s);
 #ifdef __ANDROID__
       op *= 1.75f; /* 7/4: preserve total additive haze */
@@ -875,9 +875,9 @@ void World::drawParticles(float t, float g){
     return dv.dot(camFwd) > 0.1f && dv.dot(dv) < 26.f*26.f;
   };
 #else
-  const int kConeRoundCap = 160, kConeStreakCap = 170;
-  const int kFarCap = 220, kRoundCap = ridgeMode ? 180 : 210;
-  const int kStreakCap = ridgeMode ? 1700 : 580;
+  const int kConeRoundCap = 160, kConeStreakCap = ridgeMode ? 220 : 170;
+  const int kFarCap = 220, kRoundCap = ridgeMode ? 220 : 210;
+  const int kStreakCap = ridgeMode ? 7500 : 580;
 #endif
 
   /* v21 budget + w25 dash trim: dedicated cone layer (round<=160 + streak<=170) drawn
@@ -905,9 +905,9 @@ void World::drawParticles(float t, float g){
           renderer.drawSprite(quadMesh, p.p, p.size, p.size, tint, 0.42f, glowTexId);
           coneRoundN++;
         }
-        if((i%3)==0 && coneStreakN<kConeStreakCap){
-          float sx = (.12f + g*.10f);
-          renderer.drawSpriteRoll(quadMesh, p.p, sx, .045f, tint, 0.72f, streakTexId, streakRollFor((int)i));
+        if((i%2)==0 && coneStreakN<kConeStreakCap){
+          float sx = (.10f + g*.10f);
+          renderer.drawSpriteRoll(quadMesh, p.p, sx, .038f, tint, 0.92f, streakTexId, streakRollFor((int)i));
           coneStreakN++;
         }
       }
@@ -942,7 +942,7 @@ void World::drawParticles(float t, float g){
     Vec3 tint; float roundOp, streakOp;
     if(inCone){ tint={1.25f,0.84f,0.42f}; roundOp=0.42f; streakOp=0.72f; }
     else if(nearFire){ tint={1.f,.62f,.26f}; roundOp=.36f; streakOp=.58f; }
-    else { tint=(ridgeMode && lampOn) ? Vec3{1.25f,0.82f,0.36f} : Vec3{.60f,.74f,.95f}; roundOp=.34f; streakOp=ridgeMode?(lampOn?1.15f:1.25f):.60f; }
+    else { tint=(ridgeMode && lampOn) ? Vec3{0.88f,0.92f,1.0f} : Vec3{.60f,.74f,.95f}; roundOp=.40f; streakOp=ridgeMode?(lampOn?1.55f:1.25f):.60f; }
     /* round near flake: roll 0 (square-ish quad, rotation invisible) */
     if(roundN<kRoundCap){
       renderer.drawSprite(quadMesh, p.p, p.size, p.size, tint, roundOp, glowTexId);
@@ -953,9 +953,9 @@ void World::drawParticles(float t, float g){
        jittered shallow+diagonal rolls; courtyard keeps the v14 v20 budget. */
     if(ridgeMode ? ((i%2)==0 && p.p.y<18.f && streakN<kStreakCap && (p.p-camEye).length()>5.5f)
                  : ((i%3)==0 && p.p.y<16.f && streakN<kStreakCap)){
-      float sx = ridgeMode ? (0.13f + g*0.12f) * (0.70f + 0.60f * (float)(i & 15) / 15.f)
+      float sx = ridgeMode ? (0.10f + g*0.10f) * (0.65f + 0.55f * (float)(i & 15) / 15.f)
                            : (0.25f + g*0.26f);
-      float sy = ridgeMode ? 0.048f : 0.062f;
+      float sy = ridgeMode ? 0.038f : 0.062f;
       renderer.drawSpriteRoll(quadMesh, p.p, sx, sy, tint, streakOp, streakTexId, streakRollFor((int)i));
       streakN++;
     }
@@ -1070,9 +1070,9 @@ void World::stepAndDraw(float dt){
      With the headlamp on, cold moon/ambient are dimmed so the warm cone
      owns bright pixels instead of clipping the snow. */
   lights.fogDensity = (ridgeMode ? .055f : .038f) + g*.025f;
-  lights.fogColor = ridgeMode ? Vec3{0.036f, 0.042f, 0.054f}
+  lights.fogColor = ridgeMode ? Vec3{0.025f, 0.030f, 0.040f}
                               : Vec3{0.014f, 0.024f, 0.038f};
-  lights.exposure = 1.38f - std::min(.14f, g*.07f) + ((ridgeMode && lampOn) ? 0.08f : 0.f);
+  lights.exposure = 1.38f - std::min(.14f, g*.07f) + ((ridgeMode && lampOn) ? 0.02f : 0.f);
   if(ridgeMode && lampOn){ lights.moonIntensity *= 0.40f; lights.ambientIntensity *= 0.58f; }
 
   /* Headlamp spots (hero slot 0, companion slot 1) — set BEFORE beginFrame.
@@ -1088,14 +1088,14 @@ void World::stepAndDraw(float dt){
   if(lampOn){
     Vec3 facing{-std::sin(heroYaw),0,-std::cos(heroYaw)};
     lights.spots[0].pos = heroPos + facing*.18f + Vec3{0,1.58f,0};
-    lights.spots[0].dir = (facing + Vec3{0,-.70f,0}).normalized();
+    lights.spots[0].dir = (facing + Vec3{0,-.85f,0}).normalized();
     /* v21: warmer cream beam (blue cut) spread over a wider, flatter cone
        so bright>170 R/B rises to ~1.18 without a huge clipped core. */
     /* w15-instagram-look: focused 40-65deg beam (cos .92/.80) at 3.4,
        range 20m so the warm pool sits in front of the pair without flooding
        the entire snow wall. */
-    lights.spots[0].color={1.f,.72f,.36f}; lights.spots[0].intensity=3.4f; lights.spots[0].range=20.f;
-    lights.spots[0].cosInner=.92f; lights.spots[0].cosOuter=.80f;
+    lights.spots[0].color={1.f,.72f,.36f}; lights.spots[0].intensity=5.2f; lights.spots[0].range=8.0f;
+    lights.spots[0].cosInner=.995f; lights.spots[0].cosOuter=.93f;
     /* v15c: companion spot/cone belong only to the ridge scene. */
     if(ridgeMode){
       Vec3 facingC{-std::sin(companionYaw),0,-std::cos(companionYaw)};
@@ -1107,10 +1107,10 @@ void World::stepAndDraw(float dt){
     } else lights.spotCount=1;
     if(ridgeMode){
       /* Mid-cone fill at 4.5m ahead, range 24m: warms the focused pool. */
-      lights.points[3].pos = heroPos + facing*4.5f + Vec3{0,2.2f,0};
+      lights.points[3].pos = heroPos + facing*2.0f + Vec3{0,1.8f,0};
       lights.points[3].color = {1.f,.66f,.32f};
-      lights.points[3].intensity = 0.78f;
-      lights.points[3].range = 24.f;
+      lights.points[3].intensity = 0.90f;
+      lights.points[3].range = 8.f;
     }
   } else if(!ridgeMode){
     /* w25: broad, low-saturation blue-grey arch haze aimed into the fogged
