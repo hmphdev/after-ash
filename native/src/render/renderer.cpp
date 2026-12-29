@@ -2737,6 +2737,9 @@ void Renderer::clear(const Vec3& color, float exposure) const{
 void Renderer::beginFrame(const Mat4& viewProj, const Lights& lights){
 #ifdef __ANDROID__
   resetTexCache(); /* shadow passes before beginFrame may bind arbitrary units */
+  lastRoughness = lastMetallic = lastOpacity = -1.f;
+  lastNormalScale = lastSnowSparkle = lastIceSheen = -1.f;
+  lastCoatDark = lastBannerEnable = -1;
   if(debugProfileEnabled()){
     gTiming.sceneStart = Timing::Clock::now();
     gTiming.solidTimed = false;
@@ -2995,11 +2998,20 @@ void Renderer::drawSolid(const GpuMesh& gm, const Mat4& model, const Material& m
     glUniformMatrix4fv(M.model, 1, GL_FALSE, model.m);
     float nm[9];
     normalMatrixFromModel(model, nm);
-    glUniformMatrix3fv(M.normalMat, 1, GL_FALSE, nm);
-    glUniform3f(M.tint, mat.albedoTint.x, mat.albedoTint.y, mat.albedoTint.z);
-    glUniform1f(M.roughness, mat.roughness);
-    glUniform1f(M.metallic, mat.metallic);
-    glUniform1f(M.opacity, mat.opacity);
+    if(std::memcmp(nm, lastNormalMat, sizeof(nm)) != 0){
+      glUniformMatrix3fv(M.normalMat, 1, GL_FALSE, nm);
+      std::memcpy(lastNormalMat, nm, sizeof(nm));
+    }
+    /* w15-perf: skip redundant scalar uniform uploads between consecutive
+       draws sharing a material (saves ~20 glUniform calls/frame per field). */
+    if(lastTint.x != mat.albedoTint.x || lastTint.y != mat.albedoTint.y ||
+       lastTint.z != mat.albedoTint.z){
+      glUniform3f(M.tint, mat.albedoTint.x, mat.albedoTint.y, mat.albedoTint.z);
+      lastTint = mat.albedoTint;
+    }
+    if(lastRoughness != mat.roughness){ glUniform1f(M.roughness, mat.roughness); lastRoughness = mat.roughness; }
+    if(lastMetallic != mat.metallic){ glUniform1f(M.metallic, mat.metallic); lastMetallic = mat.metallic; }
+    if(lastOpacity != mat.opacity){ glUniform1f(M.opacity, mat.opacity); lastOpacity = mat.opacity; }
     /* Per-draw PBR gates: materials without maps pay zero extra taps. */
     glUniform1f(M.hasNormal, (mat.hasNormal && mat.normal) ? 1.f : 0.f);
     glUniform1f(M.hasRough, (mat.hasRough && mat.rough) ? 1.f : 0.f);
@@ -3007,9 +3019,9 @@ void Renderer::drawSolid(const GpuMesh& gm, const Mat4& model, const Material& m
     bool mRelief = (mat.hasHeight && mHeight && mat.parallaxScale > 0.f);
     glUniform1f(M.hasHeight, mRelief ? 1.f : 0.f);
     glUniform1f(M.parallaxScale, mRelief ? mat.parallaxScale : 0.f);
-    glUniform1f(M.normalScale, mat.normalScale);
-    glUniform1f(M.snowSparkle, mat.snowSparkle);
-    glUniform1f(M.iceSheen, mat.iceSheen);
+    if(lastNormalScale != mat.normalScale){ glUniform1f(M.normalScale, mat.normalScale); lastNormalScale = mat.normalScale; }
+    if(lastSnowSparkle != mat.snowSparkle){ glUniform1f(M.snowSparkle, mat.snowSparkle); lastSnowSparkle = mat.snowSparkle; }
+    if(lastIceSheen != mat.iceSheen){ glUniform1f(M.iceSheen, mat.iceSheen); lastIceSheen = mat.iceSheen; }
     glUniform1f(M.softEdge, mat.softEdge ? 1.f : 0.f);
     glUniform1f(M.coldMix, mat.coldMix);
     glUniform1f(M.softFeather, mat.softFeather);
@@ -3017,12 +3029,16 @@ void Renderer::drawSolid(const GpuMesh& gm, const Mat4& model, const Material& m
     glUniform1f(M.useSnowMask, (mat.useSnowMask && maskValid) ? 1.f : 0.f);
     glUniform2f(M.maskOrigin, maskOriginX, maskOriginZ);
     glUniform1f(M.maskCoverage, maskCoverage);
-    glUniform1f(M.coatDark, (!mat.hasMap && !mat.hasRough && mat.hasNormal
-                             && mat.metallic < 0.1f && mat.roughness >= 0.85f
-                             && mat.albedoTint.z > mat.albedoTint.x
-                             && mat.albedoTint.x < 0.02f) ? 1.f : 0.f);
-    glUniform4f(M.bannerUv, mat.fineWeave ? 1.f : 0.f, 4.f, 3.f,
-                mat.fineWeave ? 0.55f : 0.f);
+    int cd = (!mat.hasMap && !mat.hasRough && mat.hasNormal
+              && mat.metallic < 0.1f && mat.roughness >= 0.85f
+              && mat.albedoTint.z > mat.albedoTint.x
+              && mat.albedoTint.x < 0.02f) ? 1 : 0;
+    if(lastCoatDark != cd){ glUniform1f(M.coatDark, (float)cd); lastCoatDark = cd; }
+    if(lastBannerEnable != mat.fineWeave){
+      glUniform4f(M.bannerUv, mat.fineWeave ? 1.f : 0.f, 4.f, 3.f,
+                  mat.fineWeave ? 0.55f : 0.f);
+      lastBannerEnable = mat.fineWeave;
+    }
     /* w15-perf: cached texture binds; only changed units touch the driver. */
     bindTexCached(0, (mat.hasMap && mat.map) ? (unsigned)mat.map : gWhiteTex);
     bindTexCached(1, (maskValid && maskTex) ? (unsigned)maskTex : gBlackTex);
@@ -3217,11 +3233,25 @@ void Renderer::endFireShadowPass(){
   }
 }
 
+#ifdef __ANDROID__
+/* w15-perf: skip unchanged depth-pass model matrices across shadow draws. */
+static Mat4 gLastDepthModel;
+static bool gLastDepthValid = false;
+#endif
 void Renderer::drawDepth(const GpuMesh& gm, const Mat4& model){
   if(!(shadowActive || fireShadowActive) || !progDepth || !gm.valid()) return;
   glUseProgram(progDepth);
-  if(gDepthLocs.model >= 0)
+  if(gDepthLocs.model >= 0){
+#ifdef __ANDROID__
+    if(!gLastDepthValid || std::memcmp(model.m, gLastDepthModel.m, sizeof(model.m)) != 0){
+      glUniformMatrix4fv(gDepthLocs.model, 1, GL_FALSE, model.m);
+      gLastDepthModel = model;
+      gLastDepthValid = true;
+    }
+#else
     glUniformMatrix4fv(gDepthLocs.model, 1, GL_FALSE, model.m);
+#endif
+  }
   glDepthMask(GL_TRUE);
   drawMesh(gm);
 }

@@ -275,6 +275,14 @@ struct Renderer {
   float fxaaStrength = 0.f;  // PostFx FXAA console blend
   float frameExposure = 1.f; // last beginFrame lights.exposure
   bool gtaoInit = false;     // GtaoPass::init succeeded (aoTex_ allocated lazily)
+#ifdef __ANDROID__
+  /* w15-perf: deduplicate per-draw uniform uploads on the compact mobile tier. */
+  float lastNormalMat[9] = {};
+  Vec3 lastTint{0,0,0};
+  float lastRoughness=-1.f, lastMetallic=-1.f, lastOpacity=-1.f;
+  float lastNormalScale=-1.f, lastSnowSparkle=-1.f, lastIceSheen=-1.f;
+  int lastCoatDark=-1, lastBannerEnable=-1;
+#endif
   void applyAo(unsigned depthTex, int sceneW, int sceneH);
 };
 
