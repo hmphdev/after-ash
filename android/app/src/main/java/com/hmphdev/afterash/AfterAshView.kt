@@ -127,10 +127,10 @@ class AfterAshView(
     companion object {
         private const val FRAME_INTERVAL_NANOS = 16_600_000L
         private const val HINT_TARGET_NANOS = 16_666_667L
-        /* Must match AA_FBO_W / AA_FBO_H in android_entry.cpp: courtyard is
-           fixed to 400x225 (16:9), ridge to 400x500 (4:5 portrait, Instagram
-           look), so SurfaceFlinger upscales in hardware instead of the GPU
-           blit writing millions of pixels. */
+        /* Must match AA_FBO_W / AA_FBO_H in android_entry.cpp: the EGL buffer
+           is fixed to 400x225 (16:9 landscape) so SurfaceFlinger upscales to
+           the display in hardware instead of the GPU blit writing millions
+           of pixels. */
         private const val DEFAULT_FBO_W = 400
         private const val MIN_FBO_W = 320
         private const val MAX_FBO_W = 1024
@@ -175,11 +175,10 @@ class AfterAshView(
         return value?.toIntOrNull()?.coerceIn(MIN_FBO_W, MAX_FBO_W) ?: DEFAULT_FBO_W
     }
 
-    /** UI thread only: resize the GLES surface to the exact FBO grid
-        (16:9 courtyard, 4:5 portrait ridge). */
+    /** UI thread only: resize the GLES surface to the exact 16:9 FBO grid. */
     fun applyFixedSize() {
         val w = fboWidthFromProp()
-        val h = if (input.ridgeMode) w * 5 / 4 else w * 9 / 16
+        val h = w * 9 / 16
         val frame = holder.surfaceFrame
         if (frame.width() != w || frame.height() != h) {
             holder.setFixedSize(w, h)
@@ -200,7 +199,6 @@ class AfterAshView(
         private var accNanos = 0L
         private var propTick = 0
         private var lastPropW = DEFAULT_FBO_W
-        private var lastRidge = false
 
         override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
             /* The render thread is the frame: display priority keeps it on a
@@ -223,7 +221,6 @@ class AfterAshView(
             frames = 0
             accNanos = 0L
             lastPropW = fboWidthFromProp()
-            lastRidge = input.ridgeMode
             startPump()
         }
 
@@ -259,9 +256,8 @@ class AfterAshView(
             if (++propTick >= 30) {
                 propTick = 0
                 val propW = fboWidthFromProp()
-                if (propW != lastPropW || input.ridgeMode != lastRidge) {
+                if (propW != lastPropW) {
                     lastPropW = propW
-                    lastRidge = input.ridgeMode
                     post { applyFixedSize() }
                 }
             }
